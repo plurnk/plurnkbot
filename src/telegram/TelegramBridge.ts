@@ -4,7 +4,11 @@
 // proposal approvals, full-chat transcript hoovering, DM workspace/session switching, and replies.
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { isValidWorkspaceId } from "../Config.ts";
+import {
+    isValidWorkspaceId,
+    type GroupProposalPolicy,
+    type GroupWakePolicy,
+} from "../Config.ts";
 import HttpError from "../HttpError.ts";
 import {
     buildPlurnkMcpResourceUri,
@@ -12,6 +16,7 @@ import {
 } from "../mcp/PlurnkbotMcpServer.ts";
 import type {
     AcpBridgePort,
+    AcpProposalPolicy,
     AgentLoopStateEvent,
     AgentProposalRequest,
     AgentReplyEvent,
@@ -26,6 +31,7 @@ import {
     isSupportedMediaMimeType,
     type TelegramBotCommand,
     type TelegramChatRole,
+    type TelegramGroupProfile,
     type TelegramInboundEvent,
     type TelegramInlineKeyboard,
     type TelegramMediaItem,
@@ -84,6 +90,9 @@ export interface TelegramBridgeOptions {
     readonly ownerAdminCheckTtlMs?: number;
     readonly mcpAlias?: string | null;
     readonly maxMediaBytes?: number;
+    readonly allowPublicGroups?: boolean;
+    readonly groupWake?: GroupWakePolicy;
+    readonly groupProposals?: GroupProposalPolicy;
     readonly now?: () => number;
     readonly onError?: (stage: string, error: unknown) => void;
 }
@@ -259,6 +268,10 @@ interface PendingProposalRecord {
     readonly chatId: string;
     readonly messageId: string;
     readonly summaryHtml: string;
+    readonly groupNotice?: {
+        readonly chatId: string;
+        readonly messageId: string;
+    };
     readonly proposal: AgentProposalRequest;
     settled: boolean;
 }
@@ -287,6 +300,9 @@ export default class TelegramBridge {
     readonly #ownerAdminCheckTtlMs: number;
     readonly #mcpAlias: string | null;
     readonly #maxMediaBytes: number;
+    readonly #allowPublicGroups: boolean;
+    readonly #groupWake: GroupWakePolicy;
+    readonly #groupProposals: GroupProposalPolicy;
     readonly #now: () => number;
     readonly #onError: TelegramBridgeOptions["onError"];
     readonly #pendingByKey = new Map<string, Promise<void>>();
@@ -315,6 +331,9 @@ export default class TelegramBridge {
                 : null;
         this.#mcpAlias = normalizedAlias;
         this.#maxMediaBytes = options.maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
+        this.#allowPublicGroups = options.allowPublicGroups ?? false;
+        this.#groupWake = options.groupWake ?? "all";
+        this.#groupProposals = options.groupProposals ?? "review";
         this.#now = options.now ?? (() => Date.now());
         this.#onError = options.onError;
     }
@@ -527,7 +546,10 @@ export default class TelegramBridge {
                 if (spooled === null) {
                     return;
                 }
-                if (event.isMention || event.isReplyToBot || event.isCommand) {
+                if (
+                    (event.isMention || event.isReplyToBot || event.isCommand) &&
+                    this.#canWakeGroup(spooled.workspace, event.sender)
+                ) {
                     this.#enqueue(sessionKey, "group-wake", () =>
                         this.#dispatchGroupWake(spooled.workspace, event, spooled.hoovered),
                     );
@@ -567,9 +589,16 @@ export default class TelegramBridge {
             );
         }
 
+        const isGroupTarget = target.chatId !== proposal.ownerTgid;
+        const workspace = isGroupTarget
+            ? await this.#store.getWorkspaceByOwnerAndId(proposal.ownerTgid, proposal.workspaceId)
+            : null;
         const webUrl =
             this.#backend.buildWebSessionUrl?.(proposal.workspaceId, proposal.sessionName) ?? null;
-        const lines = ["<b>Approval requested</b>", `<code>${escapeTelegramHtml(proposal.title)}</code>`];
+        const header = isGroupTarget
+            ? `<b>Approval requested</b> (<i>${escapeTelegramHtml(workspace?.label ?? proposal.workspaceId)}</i> · <code>#${escapeTelegramHtml(proposal.sessionName)}</code>)`
+            : "<b>Approval requested</b>";
+        const lines = [header, `<code>${escapeTelegramHtml(proposal.title)}</code>`];
         if (proposal.description.length > 0 && proposal.description !== proposal.title) {
             lines.push(escapeTelegramHtml(proposal.description.slice(0, 400)));
         }
@@ -590,23 +619,80 @@ export default class TelegramBridge {
                       ],
                   ];
 
-        const messageId = await this.#telegram.sendMessage(target.chatId, summaryHtml, {
-            format: "html",
-            inlineKeyboard,
-            ...(target.threadId !== null ? { threadId: target.threadId } : {}),
-            ...(proposal.replyToMessageId !== undefined
-                ? { replyToMessageId: proposal.replyToMessageId }
-                : {}),
-        });
-        if (messageId === null) {
+        // Approval cards and Approve/Reject buttons are sent exclusively to the owner's private DM.
+        let dmMessageId: string | null;
+        try {
+            dmMessageId = await this.#telegram.sendMessage(proposal.ownerTgid, summaryHtml, {
+                format: "html",
+                inlineKeyboard,
+                ...(!isGroupTarget && proposal.replyToMessageId !== undefined
+                    ? { replyToMessageId: proposal.replyToMessageId }
+                    : {}),
+            });
+        } catch (error) {
+            if (!isGroupTarget) {
+                throw error;
+            }
+            this.#onError?.("proposal-dm-delivery", error);
+            const fallbackText =
+                webUrl !== null
+                    ? `⏳ Owner approval required — open a private DM with @${this.#botHandle} (/start) to receive Telegram approval cards, or review in Web.`
+                    : `⏳ Owner approval required — open a private DM with @${this.#botHandle} (/start) to receive Telegram approval cards.`;
+            const fallbackId = await this.#telegram
+                .sendMessage(target.chatId, fallbackText, {
+                    ...(webUrl !== null
+                        ? { inlineKeyboard: [[{ text: "🌐 Review in Web", url: webUrl }]] }
+                        : {}),
+                    ...(target.threadId !== null ? { threadId: target.threadId } : {}),
+                    ...(proposal.replyToMessageId !== undefined
+                        ? { replyToMessageId: proposal.replyToMessageId }
+                        : {}),
+                })
+                .catch(() => null);
+            if (fallbackId !== null) {
+                const onFallbackAbort = (): void => {
+                    void this.#telegram
+                        ?.editMessageText?.(
+                            target.chatId,
+                            fallbackId,
+                            "<i>Approval resolved elsewhere or expired.</i>",
+                            { format: "html", inlineKeyboard: [] },
+                        )
+                        .catch(() => undefined);
+                };
+                if (proposal.signal.aborted) {
+                    onFallbackAbort();
+                } else {
+                    proposal.signal.addEventListener("abort", onFallbackAbort, { once: true });
+                }
+            }
+            return;
+        }
+        if (dmMessageId === null) {
             throw new Error("Telegram did not return a message_id for proposal card.");
+        }
+
+        let groupNotice: PendingProposalRecord["groupNotice"];
+        if (isGroupTarget) {
+            const noticeId = await this.#telegram
+                .sendMessage(target.chatId, "⏳ Waiting for owner approval in private DM…", {
+                    ...(target.threadId !== null ? { threadId: target.threadId } : {}),
+                    ...(proposal.replyToMessageId !== undefined
+                        ? { replyToMessageId: proposal.replyToMessageId }
+                        : {}),
+                })
+                .catch(() => null);
+            if (noticeId !== null) {
+                groupNotice = { chatId: target.chatId, messageId: noticeId };
+            }
         }
 
         const record: PendingProposalRecord = {
             ownerTgid: proposal.ownerTgid,
-            chatId: target.chatId,
-            messageId,
+            chatId: proposal.ownerTgid,
+            messageId: dmMessageId,
             summaryHtml,
+            ...(groupNotice !== undefined ? { groupNotice } : {}),
             proposal,
             settled: false,
         };
@@ -624,6 +710,16 @@ export default class TelegramBridge {
                     { format: "html", inlineKeyboard: [] },
                 )
                 .catch(() => undefined);
+            if (record.groupNotice !== undefined) {
+                void this.#telegram
+                    ?.editMessageText?.(
+                        record.groupNotice.chatId,
+                        record.groupNotice.messageId,
+                        "<i>Approval resolved elsewhere or expired.</i>",
+                        { format: "html", inlineKeyboard: [] },
+                    )
+                    .catch(() => undefined);
+            }
         };
         if (proposal.signal.aborted) {
             onAbort();
@@ -745,6 +841,10 @@ export default class TelegramBridge {
             existingChatRow !== null &&
             existingChatRow.active;
         if (isInPlaceBotRoleChange) {
+            if (this.#isDisallowedPublicGroup(event.group)) {
+                await this.#pauseGroupForPublicVisibility(event.group);
+                return;
+            }
             if (
                 !this.#canReadAllGroupMessages &&
                 event.botRole !== undefined &&
@@ -777,6 +877,15 @@ export default class TelegramBridge {
             await this.#telegram.sendMessage(
                 event.group.chatId,
                 `Only a group administrator can link @${this.#botHandle} to a Plurnk workspace.`,
+            );
+            return;
+        }
+
+        const publicUsername = this.#publicGroupUsername(event.group);
+        if (!this.#allowPublicGroups && publicUsername !== null) {
+            await this.#telegram.sendMessage(
+                event.group.chatId,
+                this.#publicGroupRefusalMessage(publicUsername),
             );
             return;
         }
@@ -821,8 +930,12 @@ export default class TelegramBridge {
                 ? " Tip: run /bind to link this group to an existing Plurnk workspace instead."
                 : "";
         const hasFullVisibility = this.#canReadAllGroupMessages || event.botRole === "admin";
+        const wakeClause =
+            this.#groupWake === "owners"
+                ? `wake only when the workspace owner mentions (@${this.#botHandle}) or replies to me`
+                : `wake when mentioned (@${this.#botHandle}) or replied to`;
         const visibilityNote = hasFullVisibility
-            ? `I remember group messages in the room's session transcript and wake when mentioned (@${this.#botHandle}) or replied to.`
+            ? `I remember group messages in the room's session transcript and ${wakeClause}.`
             : `Telegram Privacy Mode is enabled and I am a regular member, so I can only see /commands and direct replies to my messages (not untagged room messages or plain @${this.#botHandle} mentions). Promote me to admin (no moderation permissions needed) or disable Privacy Mode in @BotFather for full room memory and @mentions.`;
         await this.#telegram.sendMessage(
             event.group.chatId,
@@ -904,6 +1017,10 @@ export default class TelegramBridge {
                 this.#backend.discoverRemoteWorkspaces === true
                     ? "/bind [workspaceId] — bind this group to an existing Plurnk workspace\n"
                     : "";
+            const wakeHelpLine =
+                this.#groupWake === "owners"
+                    ? `Workspace owner: mention @${this.#botHandle} or reply to one of my messages to prompt Plurnk.`
+                    : `Mention @${this.#botHandle} or reply to one of my messages to prompt Plurnk.`;
             await this.#telegram.sendMessage(
                 event.group.chatId,
                 `${boundSummary}\n\n` +
@@ -911,7 +1028,7 @@ export default class TelegramBridge {
                     bindLine +
                     "/status — show current workspace and topic session\n" +
                     "/help — show this message\n\n" +
-                    `Mention @${this.#botHandle} or reply to one of my messages to prompt Plurnk.`,
+                    wakeHelpLine,
                 { replyToMessageId: event.messageId, ...threadSendOpt },
             );
             return;
@@ -967,6 +1084,15 @@ export default class TelegramBridge {
                 await this.#telegram.sendMessage(
                     event.group.chatId,
                     "Only a group administrator can bind this group to a Plurnk workspace.",
+                    { replyToMessageId: event.messageId, ...threadSendOpt },
+                );
+                return;
+            }
+            const publicUsername = this.#publicGroupUsername(event.group);
+            if (!this.#allowPublicGroups && publicUsername !== null) {
+                await this.#telegram.sendMessage(
+                    event.group.chatId,
+                    this.#publicGroupRefusalMessage(publicUsername),
                     { replyToMessageId: event.messageId, ...threadSendOpt },
                 );
                 return;
@@ -1206,6 +1332,10 @@ export default class TelegramBridge {
     ): Promise<{ readonly workspace: BoundWorkspace; readonly hoovered: HooverReceipt } | null> {
         const workspace = await this.#store.getWorkspaceByChatId(event.group.chatId);
         if (workspace === null || !workspace.active) return null;
+        if (this.#isDisallowedPublicGroup(event.group)) {
+            await this.#pauseGroupForPublicVisibility(event.group);
+            return null;
+        }
 
         const sessionName = sessionNameForThread(event.threadId);
         if (event.threadId !== null && event.topicTitle !== null) {
@@ -1267,6 +1397,9 @@ export default class TelegramBridge {
         if (!event.isMention && !event.isReplyToBot && !event.isCommand) {
             return;
         }
+        if (!this.#canWakeGroup(spooled.workspace, event.sender)) {
+            return;
+        }
         await this.#dispatchGroupWake(spooled.workspace, event, spooled.hoovered);
     }
 
@@ -1281,6 +1414,9 @@ export default class TelegramBridge {
         );
         const workspace = latest ?? initialWorkspace;
         if (!workspace.active) {
+            return;
+        }
+        if (!this.#canWakeGroup(workspace, event.sender)) {
             return;
         }
 
@@ -1385,6 +1521,7 @@ export default class TelegramBridge {
             promptParts.push("", `User attached ${attachments.map((a) => a.name).join(", ")}.`);
         }
 
+        const proposalPolicy = this.#resolveProposalPolicy(workspace);
         try {
             await this.#acpBridge.promptSession({
                 ownerTgid: workspace.ownerTgid,
@@ -1398,6 +1535,7 @@ export default class TelegramBridge {
                 actor: formatTelegramActor(event.sender),
                 text: promptParts.join("\n"),
                 ...(attachments.length > 0 ? { attachments } : {}),
+                ...(proposalPolicy !== undefined ? { proposalPolicy } : {}),
                 messageId: `tg-${event.group.chatId}-${event.messageId}`,
                 replyToMessageId: event.messageId,
             });
@@ -1439,9 +1577,9 @@ export default class TelegramBridge {
                 });
                 return;
             }
-            if (event.from.tgid !== record.ownerTgid) {
+            if (event.from.tgid !== record.ownerTgid || event.chatId !== record.ownerTgid) {
                 await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
-                    text: "Only the workspace owner can approve or reject proposals.",
+                    text: "Only the workspace owner can approve or reject proposals from private DM.",
                     showAlert: true,
                 });
                 return;
@@ -1469,6 +1607,18 @@ export default class TelegramBridge {
                     { format: "html", inlineKeyboard: [] },
                 )
                 .catch(() => undefined);
+            if (record.groupNotice !== undefined) {
+                const groupStatus =
+                    decision === "allow" ? "✅ Approved by owner." : "❌ Rejected by owner.";
+                await this.#telegram
+                    .editMessageText?.(
+                        record.groupNotice.chatId,
+                        record.groupNotice.messageId,
+                        groupStatus,
+                        { inlineKeyboard: [] },
+                    )
+                    .catch(() => undefined);
+            }
             return;
         }
 
@@ -1476,6 +1626,14 @@ export default class TelegramBridge {
             if (event.chatId === null || event.chatId === event.from.tgid) {
                 await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
                     text: "Group binding is only available in group chats.",
+                    showAlert: true,
+                });
+                return;
+            }
+            const publicUsername = this.#publicGroupUsername({ username: event.chatUsername });
+            if (!this.#allowPublicGroups && publicUsername !== null) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: this.#publicGroupRefusalMessage(publicUsername).slice(0, 180),
                     showAlert: true,
                 });
                 return;
@@ -1897,6 +2055,7 @@ export default class TelegramBridge {
             return;
         }
 
+        const proposalPolicy = this.#resolveProposalPolicy(active);
         try {
             await this.#acpBridge.promptSession({
                 ownerTgid,
@@ -1910,6 +2069,7 @@ export default class TelegramBridge {
                 actor: formatTelegramActor(event.sender),
                 text: dmPromptText,
                 ...(attachments.length > 0 ? { attachments } : {}),
+                ...(proposalPolicy !== undefined ? { proposalPolicy } : {}),
                 messageId: `dm-${event.chatId}-${event.messageId}`,
                 replyToMessageId: event.messageId,
             });
@@ -2272,6 +2432,56 @@ export default class TelegramBridge {
         }
         await this.#pauseGroupForOwnerDemotion(chatId);
         return false;
+    }
+
+    #publicGroupUsername(group: { readonly username?: string | null }): string | null {
+        if (typeof group.username !== "string") {
+            return null;
+        }
+        const cleaned = group.username.trim().replace(/^@+/u, "");
+        return cleaned.length > 0 ? cleaned : null;
+    }
+
+    #isDisallowedPublicGroup(group: { readonly username?: string | null }): boolean {
+        return !this.#allowPublicGroups && this.#publicGroupUsername(group) !== null;
+    }
+
+    #publicGroupRefusalMessage(username: string): string {
+        return (
+            `Public Telegram groups (@${username}) are disabled on @${this.#botHandle} ` +
+            "(PLURNKBOT_ALLOW_PUBLIC_GROUPS=0). Use a private group instead, or opt in explicitly on a hardened daemon."
+        );
+    }
+
+    async #pauseGroupForPublicVisibility(group: TelegramGroupProfile): Promise<void> {
+        await this.#store.deactivateWorkspaceByChatId(group.chatId);
+        this.#transcripts.clearChat(group.chatId);
+        this.#clearOwnerAdminCacheForChat(group.chatId);
+        const username = this.#publicGroupUsername(group);
+        if (this.#telegram !== null) {
+            const label = username !== null ? ` (@${username})` : "";
+            await this.#telegram
+                .sendMessage(
+                    group.chatId,
+                    `This group now has a public handle${label}, so @${this.#botHandle} has paused live delivery ` +
+                        "(PLURNKBOT_ALLOW_PUBLIC_GROUPS=0). Remove the public handle or opt in explicitly on a hardened daemon to resume.",
+                )
+                .catch(() => undefined);
+        }
+    }
+
+    #canWakeGroup(workspace: BoundWorkspace, sender: TelegramParticipant): boolean {
+        if (this.#groupWake === "all") {
+            return true;
+        }
+        return sender.tgid === workspace.ownerTgid;
+    }
+
+    #resolveProposalPolicy(workspace: BoundWorkspace): AcpProposalPolicy | undefined {
+        if (workspace.kind !== "group" && workspace.chatId === null) {
+            return undefined;
+        }
+        return this.#groupProposals === "inherit" ? undefined : this.#groupProposals;
     }
 
     #formatUserFailure(error: unknown, fallback: string): string {

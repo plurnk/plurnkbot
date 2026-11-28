@@ -12,7 +12,7 @@ Talk to your own Plurnk workspaces from Telegram DMs, private groups, and Forum 
   - `/bind` in any Telegram group lets you attach that group to an existing Plurnk workspace (e.g. a repo workspace) via inline buttons, or create a new one.
   - `/sessions` switches the active DM session (`#dm`, `#main`, etc.) on the fly.
 - **Forum Topics ↔ Plurnk sessions:** Enable Topics in a Telegram group and each topic maps 1:1 to a dedicated Plurnk session (`#topic-<id>`), with topic titles carried into context.
-- **Inline proposal approvals:** Approve or reject gated Plurnk actions directly inside Telegram (`✅ Approve` / `❌ Reject`, plus optional `🌐 Review in Web`), raced natively with `plurnk-web`.
+- **Private-DM proposal approvals:** Approve or reject gated Plurnk actions directly inside your private Telegram DM (`✅ Approve` / `❌ Reject`, plus optional `🌐 Review in Web`), raced natively with `plurnk-web` — group chats see only a neutral status line with zero leaked command details or approval buttons.
 - **Multimodal media & lazy voice/image recall:** Photos, voice notes (`audio/ogg`), audio files, PDFs, static stickers, and text documents sent in DMs, `@mentions`, or replied-to wakes flow natively over ACP `session/prompt` into `session://<session>/attachments/...`. Untagged group media is indexed with zero downloads or daemon wakes and linked in `session://<session>/transcript/YYYY-MM-DD.jsonl` as lazy MCP resource URIs (`<plurnkbot:///resources/...>`) fetched on demand only when the model reads them.
 - **Telegram-native polish:** Safe Markdown → HTML formatting, continuous topic-aware typing indicators, `👀` wake reactions, full-chat transcript hoovering into `session://<session>/transcript/YYYY-MM-DD.jsonl`, and structured durable actor attribution.
 - **Optional proactive MCP tools & media resources:** Expose loopback `/mcp` (`send_message`, `react`, `room_info`, plus chat-scoped `telegram://media/{messageId}` resources) so Plurnk agents can proactively message, react, or lazily inspect earlier group media.
@@ -59,6 +59,29 @@ Then configure `plurnk-service` with:
 ```bash
 PLURNK_MCP_plurnkbot='{"type":"streamable-http","url":"http://127.0.0.1:3500/mcp","headers":{"Authorization":"Bearer YOUR_MCP_TOKEN","X-Plurnk-Workspace":"${PLURNK_WORKSPACE}"}}'
 ```
+
+## Security & Trust Boundaries
+
+> **Warning:** Self-hosted `plurnkbot` bridges Telegram straight into your local `plurnk-service` daemon with whatever host capabilities (`sh`/`js`/`python3`, local filesystem access, local `stdio` MCP servers) that daemon exposes. **Connect your personal full-authority daemon only to your private DM and private groups whose members you trust.**
+
+### Built-in bridge guardrails
+
+- **Owner-only DMs & admin-gated groups:** Direct messages and group linking/rebinding (`/bind`) are restricted to `PLURNKBOT_OWNER_TGIDS`, and group admins must remain admins (demotion pauses delivery automatically).
+- **Public `@username` groups blocked by default (`PLURNKBOT_ALLOW_PUBLIC_GROUPS=0`):** Public Telegram supergroups with a `@username` handle are refused on join and `/bind`, and any private group later converted to a public `@username` group is immediately paused.
+- **Private-DM-only approval cards:** `✅ Approve` / `❌ Reject` buttons and command/target descriptions are sent **only** to the owner's private DM (start a DM with `/start` first). Group chats receive only a neutral `⏳ Waiting for owner approval in private DM…` status line, and approval callbacks reject both non-owners and non-DM chats.
+- **No accidental YOLO in groups (`PLURNKBOT_GROUP_PROPOSALS=review`):** Every prompt targeting a **group-bound workspace** — whether triggered from the group or from your DM after `/use` — stamps per-loop `proposalPolicy: "review"` (or `"reject"` for strictly read-only groups), overriding daemon-wide `PLURNK_SERVICE_PROPOSALS=accept`. Your personal non-group DM workspaces still inherit your daemon/workspace policy cleanly.
+- **Optional owner-only group wakes (`PLURNKBOT_GROUP_WAKE=owners`):** Defaults to `all` (any member of a bound private group can `@mention` or reply to wake the model). Set `PLURNKBOT_GROUP_WAKE=owners` to restrict wakes (and LLM credit spend) strictly to the workspace owner while still spooling room transcripts silently.
+
+### Honest caveats (what bridge defaults do *not* stop)
+
+- **Standing `allow_always` rules:** Under `review`, workspace-level standing `allow_always` rules in `plurnk-service` still auto-accept. Avoid `/bind`-ing a group chat to an existing personal repo workspace that has standing `allow_always` approvals (or set `PLURNKBOT_GROUP_PROPOSALS=reject`).
+- **Ungated `read` effects & data exfiltration:** `plurnk-service` executes `read`-effect operations (`PLURNK_SERVICE_EFFECT_READ=accept`) without proposals — including files already in workspace `members`, read-only local `stdio` MCP tools (mail, GitHub, calendar, filesystem), and outbound `https://` `GET` requests. A prompt-injected group message could cause the model to read sensitive data and reply in the room or exfiltrate it over `GET`.
+- **Indirect prompt injection via room transcripts:** Even with `PLURNKBOT_GROUP_WAKE=owners`, untagged messages from group members are hoovered into `session://<session>/transcript/YYYY-MM-DD.jsonl` and enter model context when you prompt that workspace. Treat every group message as untrusted input.
+- **Private invite links:** Telegram's Bot API exposes `chat.username` on public supergroups, not whether a private group's invite link (`t.me/+...`) has been shared publicly. Keep private-group invite links private.
+
+### Hardening for semi-trusted or community groups
+
+If you want a Telegram bot in a group with untrusted participants, point `plurnkbot` at a **dedicated, confined `plurnk-service` daemon** rather than your personal workstation daemon — combining headless workspace confinement (`PLURNK_SERVICE_PROJECT_ROOT_BASE=none`), `PLURNK_SERVICE_PROPOSALS=review`, `PLURNK_MCP_WORKSPACE_TRANSPORTS=streamable-http`, `PLURNK_MCP_PUBLIC_ONLY=1`, `PLURNK_SCHEMES_HTTP_PUBLIC_ONLY=1`, `PLURNK_SKILLS_WORKSPACE_SOURCES=mcp`, `PLURNK_SKILLS_PUBLIC_ONLY=1`, and OS-level isolation as documented in `plurnk-service`'s `ASSURANCE.md`.
 
 ## Configuration
 

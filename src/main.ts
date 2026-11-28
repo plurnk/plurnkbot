@@ -19,8 +19,11 @@ if (process.argv.includes("--help") || process.argv.includes("-h")) {
             "  PLURNK_PUBLIC_URL       Optional https:// plurnk-web origin for Review-in-Web buttons",
             "  PLURNKBOT_BOT_HANDLE    Bot username without @ (auto-discovered via getMe when empty)",
             "  PLURNKBOT_TRANSPORT     polling (default) or webhook",
-            "  PLURNKBOT_MCP_ENABLED   1 to expose loopback /mcp tools (requires PLURNKBOT_MCP_TOKEN)",
-            "  PLURNKBOT_DB_PATH       SQLite state path (default: data/plurnkbot.db)",
+            "  PLURNKBOT_MCP_ENABLED          1 to expose loopback /mcp tools (requires PLURNKBOT_MCP_TOKEN)",
+            "  PLURNKBOT_ALLOW_PUBLIC_GROUPS  1 to allow public @username groups (default: 0)",
+            "  PLURNKBOT_GROUP_WAKE           Group wake policy: all (default) or owners",
+            "  PLURNKBOT_GROUP_PROPOSALS      Group workspace proposals: review (default), reject, or inherit",
+            "  PLURNKBOT_DB_PATH              SQLite state path (default: data/plurnkbot.db)",
             "",
         ].join("\n"),
     );

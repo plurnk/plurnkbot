@@ -5,6 +5,8 @@ import { ConfigurationError, Knob } from "@plurnk/plurnk-meta";
 
 export type Environment = Readonly<Record<string, string | undefined>>;
 export type TelegramTransportMode = "polling" | "webhook";
+export type GroupWakePolicy = "all" | "owners";
+export type GroupProposalPolicy = "review" | "reject" | "inherit";
 
 const BOT_HANDLE_PATTERN = /^[A-Za-z][A-Za-z0-9_]{2,31}$/u;
 const MCP_ALIAS_PATTERN = /^[a-z][a-z0-9_-]{0,62}$/u;
@@ -37,6 +39,9 @@ export interface PlurnkbotConfig {
     readonly mcpEnabled: boolean;
     readonly mcpAlias: string;
     readonly maxMediaBytes: number;
+    readonly allowPublicGroups: boolean;
+    readonly groupWake: GroupWakePolicy;
+    readonly groupProposals: GroupProposalPolicy;
     readonly stopTimeoutMs: number;
     readonly dbPath: string;
     readonly secrets: PlurnkbotSecrets;
@@ -192,6 +197,28 @@ function readMaxMediaBytes(name: string, env: Environment): number {
     return value;
 }
 
+function readGroupWakePolicy(name: string, env: Environment): GroupWakePolicy {
+    const raw = readRequiredText(name, env).toLowerCase();
+    if (raw === "all" || raw === "owners") {
+        return raw;
+    }
+    throw new ConfigurationError(
+        name,
+        `${name} must be "all" or "owners"; got ${JSON.stringify(raw)}.`,
+    );
+}
+
+function readGroupProposalPolicy(name: string, env: Environment): GroupProposalPolicy {
+    const raw = readRequiredText(name, env).toLowerCase();
+    if (raw === "review" || raw === "reject" || raw === "inherit") {
+        return raw;
+    }
+    throw new ConfigurationError(
+        name,
+        `${name} must be "review", "reject", or "inherit"; got ${JSON.stringify(raw)}.`,
+    );
+}
+
 export function readConfig(env: Environment = process.env): PlurnkbotConfig {
     const plurnkUrl = readRequiredHttpOrigin("PLURNK_URL", env);
     const plurnkPublicUrl = readOptionalHttpOrigin("PLURNK_PUBLIC_URL", env);
@@ -214,6 +241,9 @@ export function readConfig(env: Environment = process.env): PlurnkbotConfig {
     const mcpEnabled = Knob.flag("PLURNKBOT_MCP_ENABLED", env);
     const mcpAlias = readMcpAlias("PLURNKBOT_MCP_ALIAS", env);
     const maxMediaBytes = readMaxMediaBytes("PLURNKBOT_MAX_MEDIA_BYTES", env);
+    const allowPublicGroups = Knob.flag("PLURNKBOT_ALLOW_PUBLIC_GROUPS", env);
+    const groupWake = readGroupWakePolicy("PLURNKBOT_GROUP_WAKE", env);
+    const groupProposals = readGroupProposalPolicy("PLURNKBOT_GROUP_PROPOSALS", env);
     const stopTimeoutMs = Knob.integer("PLURNKBOT_STOP_TIMEOUT_MS", 1, env);
     const dbPath = readRequiredText("PLURNKBOT_DB_PATH", env);
 
@@ -246,6 +276,9 @@ export function readConfig(env: Environment = process.env): PlurnkbotConfig {
         mcpEnabled,
         mcpAlias,
         maxMediaBytes,
+        allowPublicGroups,
+        groupWake,
+        groupProposals,
         stopTimeoutMs,
         dbPath,
         secrets,

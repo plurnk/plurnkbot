@@ -358,14 +358,20 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
             signal: ac.signal,
             resolve: () => true,
         });
-        const card = telegram.sent.at(-1)!;
-        assert.equal(card.options?.inlineKeyboard?.length, 1, "local-only card omits Review in Web row");
+        const dmCard = telegram.sent.find(
+            (m) => m.chatId === "1001" && m.text.includes("Approval requested"),
+        )!;
+        const groupPlaceholder = telegram.sent.at(-1)!;
+        assert.equal(dmCard.options?.inlineKeyboard?.length, 1, "local-only DM card omits Review in Web row");
+        assert.equal(groupPlaceholder.chatId, "-100555");
+        assert.equal(groupPlaceholder.options?.inlineKeyboard, undefined);
         assert.equal(GROUP_SESSION_NAME, "chat");
     });
 
     it("{§plurnkbot-telegram-bridge} races session/requestPermission inline via PlurnkAcpBridge, gates callbacks to ownerTgid, and collapses on web abort", async (t) => {
         let agentConn: AgentConnection | null = null;
         const activeSseResponses = new Set<ServerResponse>();
+        const recordedPromptMeta: Array<Record<string, unknown>> = [];
         const acpServer = new AcpServer({
             createAgent: () =>
                 createAcpAgent()
@@ -400,11 +406,16 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
                             },
                         };
                     })
-                    .onRequest(methods.agent.session.prompt, () => ({
-                        stopReason: "end_turn",
-                        messageId: "m-1",
-                        _meta: { plurnk: { loopId: 99 } },
-                    }))
+                    .onRequest(methods.agent.session.prompt, ({ params }) => {
+                        const plurnkMeta = (params._meta as { plurnk?: Record<string, unknown> } | undefined)
+                            ?.plurnk;
+                        recordedPromptMeta.push(plurnkMeta ?? {});
+                        return {
+                            stopReason: "end_turn",
+                            messageId: "m-1",
+                            _meta: { plurnk: { loopId: 99 } },
+                        };
+                    })
                     .onRequest(
                         "_plurnk/action",
                         (raw) => raw as Record<string, unknown>,
@@ -474,12 +485,14 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         });
         t.after(() => acpBridge.stopAll());
 
+        const bridgeErrors: Array<{ stage: string; error: unknown }> = [];
         const bridge = new TelegramBridge({
             botHandle: "plurnkbot",
             store,
             backend,
             telegram,
             acpBridge,
+            onError: (stage, error) => bridgeErrors.push({ stage, error }),
         });
         bridgeRef = bridge;
 
@@ -509,10 +522,12 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
             promptText: "run migration",
         });
 
+        assert.equal(recordedPromptMeta.at(-1)?.proposalPolicy, "review");
         const conn = agentConn as AgentConnection | null;
         assert.ok(conn !== null);
 
-        // 1. Daemon requests permission -> Telegram posts Approve / Reject / Review in Web card
+        // 1. Daemon requests permission -> Telegram sends Approve / Reject / Review in Web card ONLY to owner DM,
+        //    and posts a neutral button-free placeholder in the group topic.
         const permPromise = conn.client.request(methods.client.session.requestPermission, {
             sessionId: "1#topic-42",
             title: "Run git push",
@@ -529,11 +544,20 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         });
 
         await waitFor(
-            () => telegram.sent.some((m) => m.text.includes("Approval requested")),
-            "proposal card delivery",
+            () =>
+                telegram.sent.some((m) => m.chatId === "1001" && m.text.includes("Approval requested")) &&
+                telegram.sent.some((m) => m.chatId === "-100777" && m.text.includes("Waiting for owner approval")),
+            "DM proposal card and neutral group placeholder",
         );
-        const card = telegram.sent.find((m) => m.text.includes("Approval requested"))!;
-        assert.equal(card.options?.threadId, 42);
+        const card = telegram.sent.find((m) => m.chatId === "1001" && m.text.includes("Approval requested"))!;
+        const groupPlaceholder = telegram.sent.find(
+            (m) => m.chatId === "-100777" && m.text.includes("Waiting for owner approval"),
+        )!;
+        assert.match(card.text, /Approval Group/u);
+        assert.equal(card.options?.threadId, undefined);
+        assert.equal(groupPlaceholder.options?.threadId, 42);
+        assert.equal(groupPlaceholder.options?.inlineKeyboard, undefined);
+        assert.ok(!groupPlaceholder.text.includes("git push"), "group placeholder must not leak proposal details");
         const approveBtn = card.options!.inlineKeyboard![0][0];
         const webBtn = card.options!.inlineKeyboard![1][0];
         assert.ok("callbackData" in approveBtn && approveBtn.callbackData.startsWith("prop:a:"));
@@ -551,24 +575,47 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         });
         assert.equal(telegram.answers.at(-1)?.options?.showAlert, true);
 
-        // Owner tap approves and collapses card
+        // Even owner callback claiming a non-DM chatId is refused
         await bridge.processEvent({
             kind: "callback_query",
-            callbackQueryId: "cb-owner",
+            callbackQueryId: "cb-wrong-chat",
             from: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
             chatId: "-100777",
             messageId: card.messageId,
             threadId: 42,
             data: approveBtn.callbackData,
         });
+        assert.equal(telegram.answers.at(-1)?.options?.showAlert, true);
+
+        // Owner tap from private DM approves and collapses BOTH DM card and group placeholder
+        await bridge.processEvent({
+            kind: "callback_query",
+            callbackQueryId: "cb-owner",
+            from: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            chatId: "1001",
+            messageId: card.messageId,
+            threadId: null,
+            data: approveBtn.callbackData,
+        });
         const permOutcome = await permPromise;
         assert.deepEqual(permOutcome, {
             outcome: { outcome: "selected", optionId: "allow" },
         });
-        assert.match(telegram.edits.at(-1)!.text, /Approved/u);
-        assert.deepEqual(telegram.edits.at(-1)!.options?.inlineKeyboard, []);
+        assert.ok(
+            telegram.edits.some((e) => e.chatId === "1001" && /Approved/u.test(e.text)),
+            "DM card must collapse to Approved",
+        );
+        assert.ok(
+            telegram.edits.some(
+                (e) =>
+                    e.chatId === "-100777" &&
+                    e.messageId === groupPlaceholder.messageId &&
+                    /Approved by owner/u.test(e.text),
+            ),
+            "group placeholder must update on owner approval",
+        );
 
-        // 2. Second proposal aborted by daemon -> card collapses cleanly
+        // 2. Second proposal aborted by daemon -> BOTH DM card and group placeholder collapse cleanly
         const ac = new AbortController();
         const secondPerm = conn.client
             .request(
@@ -591,15 +638,68 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
             .catch(() => "aborted");
 
         await waitFor(
-            () => telegram.sent.some((m) => m.text.includes("Delete temp file")),
-            "second proposal card",
+            () => telegram.sent.some((m) => m.chatId === "1001" && m.text.includes("Delete temp file")),
+            "second DM proposal card",
         );
         ac.abort();
         await secondPerm;
         await waitFor(
-            () => telegram.edits.some((e) => e.text.includes("Resolved elsewhere or expired")),
-            "aborted card collapse",
+            () =>
+                telegram.edits.some(
+                    (e) => e.chatId === "1001" && e.text.includes("Resolved elsewhere or expired"),
+                ) &&
+                telegram.edits.some(
+                    (e) => e.chatId === "-100777" && e.text.includes("Approval resolved elsewhere or expired"),
+                ),
+            "aborted DM card and group notice collapse",
         );
+
+        // 3. When owner DM initiation fails (e.g., Telegram 403 before /start), fail closed with button-free hint in group
+        const origSend = telegram.sendMessage.bind(telegram);
+        telegram.sendMessage = async (chatId, text, options) => {
+            if (chatId === "1001") {
+                throw new Error("403 Forbidden: bot can't initiate conversation with a user");
+            }
+            return origSend(chatId, text, options);
+        };
+        const ac3 = new AbortController();
+        const thirdPerm = conn.client
+            .request(
+                methods.client.session.requestPermission,
+                {
+                    sessionId: "1#topic-42",
+                    title: "Secret command",
+                    description: "cat /etc/shadow",
+                    subject: {
+                        type: "tool_call",
+                        toolCall: { toolCallId: "prop-3", title: "Secret command" },
+                    },
+                    options: [
+                        { optionId: "allow", name: "Allow", kind: "allow_once" },
+                        { optionId: "reject", name: "Reject", kind: "reject_once" },
+                    ],
+                },
+                { cancellationSignal: ac3.signal, stopWaitingOnCancel: true },
+            )
+            .catch(() => "aborted");
+
+        await waitFor(
+            () => telegram.sent.some((m) => m.chatId === "-100777" && m.text.includes("open a private DM")),
+            "button-free DM-required fallback notice in group",
+        );
+        const fallbackMsg = telegram.sent.find(
+            (m) => m.chatId === "-100777" && m.text.includes("open a private DM"),
+        )!;
+        assert.ok(!fallbackMsg.text.includes("Secret command"));
+        assert.ok(!fallbackMsg.text.includes("/etc/shadow"));
+        const fallbackButtons = fallbackMsg.options?.inlineKeyboard?.flat() ?? [];
+        assert.ok(
+            fallbackButtons.every((b) => "url" in b),
+            "fallback notice in group must never include Approve/Reject callback buttons",
+        );
+        assert.ok(bridgeErrors.some((e) => e.stage === "proposal-dm-delivery"));
+        ac3.abort();
+        await thirdPerm;
     });
 
     it("{§plurnkbot-telegram-bridge} hydrates Watch snapshot, delivers session/replied directly or via log.read when continued, handles workspace/renamed, and deduplicates replays", async (t) => {

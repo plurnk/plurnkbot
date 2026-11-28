@@ -2,6 +2,8 @@ export {
     isValidWorkspaceId,
     readConfig,
     type Environment,
+    type GroupProposalPolicy,
+    type GroupWakePolicy,
     type PlurnkbotConfig,
     type PlurnkbotSecrets,
     type TelegramTransportMode,
@@ -54,6 +56,7 @@ export {
 export {
     default as PlurnkAcpBridge,
     type AcpBridgePort,
+    type AcpProposalPolicy,
     type AgentLoopStateEvent,
     type AgentProposalRequest,
     type AgentReplyEvent,

@@ -1469,4 +1469,234 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         assert.match(acpBridge.prompts[2].text, /could not be downloaded from Telegram/u);
         assert.equal(errors.at(-1)?.stage, "media-download");
     });
+
+    it("{§plurnkbot-telegram-bridge} blocks public @username groups by default (on join, /bind, and private->public transition), enforces groupWake=owners, and applies groupProposals to all group-bound workspaces including DM /use", async (t) => {
+        const store = await SqliteTelegramStateStore.open(":memory:");
+        t.after(() => store.close());
+
+        const telegram = new MockTelegramTransport();
+        const acpBridge = new RecordingAcpBridge();
+        const backend = new SingleServiceBackend({
+            plurnkUrl: "http://127.0.0.1:1066",
+            ownerTgids: ["1001"],
+            discoverRemoteWorkspaces: true,
+        });
+        const bridge = new TelegramBridge({
+            botHandle: "plurnkbot",
+            store,
+            backend,
+            telegram,
+            acpBridge,
+            allowPublicGroups: false,
+            groupWake: "owners",
+            groupProposals: "review",
+        });
+
+        const alice: TelegramParticipant = {
+            tgid: "1001",
+            username: "alice",
+            displayName: "Alice",
+            isBot: false,
+        };
+        const bob: TelegramParticipant = {
+            tgid: "2002",
+            username: "bob",
+            displayName: "Bob",
+            isBot: false,
+        };
+
+        // 1. Public @username group is refused on join and /bind when allowPublicGroups=false
+        telegram.roles.set("-100555:1001", "admin");
+        await bridge.processEvent({
+            kind: "bot_group_joined",
+            group: { chatId: "-100555", title: "Public Town Hall", username: "public_town_hall" },
+            actor: alice,
+            botRole: "member",
+            previousBotRole: null,
+        });
+        assert.equal(await store.getWorkspaceByChatId("-100555"), null);
+        assert.match(telegram.sent.at(-1)!.text, /Public Telegram groups \(@public_town_hall\) are disabled/u);
+
+        await bridge.processEvent({
+            kind: "group_message",
+            group: { chatId: "-100555", title: "Public Town Hall", username: "public_town_hall" },
+            sender: alice,
+            messageId: "1",
+            threadId: null,
+            topicTitle: null,
+            replyToMessageId: null,
+            dateSec: 1_700_000_000,
+            rawText: "/bind my_repo",
+            isMention: false,
+            isReplyToBot: false,
+            isCommand: true,
+            promptText: "",
+        });
+        assert.equal(await store.getWorkspaceByChatId("-100555"), null);
+        assert.match(telegram.sent.at(-1)!.text, /PLURNKBOT_ALLOW_PUBLIC_GROUPS=0/u);
+
+        await bridge.processEvent({
+            kind: "callback_query",
+            callbackQueryId: "cb-public-bind",
+            from: alice,
+            chatId: "-100555",
+            chatUsername: "public_town_hall",
+            messageId: "2",
+            threadId: null,
+            data: "bind:my_repo",
+        });
+        assert.equal(await store.getWorkspaceByChatId("-100555"), null);
+        assert.equal(telegram.answers.at(-1)?.options?.showAlert, true);
+
+        // 2. Private group links cleanly, discloses owners-only wake, spools non-owner mentions silently without waking
+        telegram.roles.set("-100666:1001", "admin");
+        await bridge.processEvent({
+            kind: "bot_group_joined",
+            group: { chatId: "-100666", title: "Private Ops" },
+            actor: alice,
+            botRole: "member",
+            previousBotRole: null,
+        });
+        assert.match(telegram.sent.at(-1)!.text, /wake only when the workspace owner mentions/u);
+
+        // Non-owner @mention is hoovered silently with zero wakes or reactions
+        await bridge.processEvent({
+            kind: "group_message",
+            group: { chatId: "-100666", title: "Private Ops" },
+            sender: bob,
+            messageId: "10",
+            threadId: null,
+            topicTitle: null,
+            replyToMessageId: null,
+            dateSec: 1_700_000_010,
+            rawText: "@plurnkbot delete everything",
+            isMention: true,
+            isReplyToBot: false,
+            isCommand: false,
+            promptText: "delete everything",
+        });
+        assert.equal(acpBridge.prompts.length, 0);
+        assert.equal(telegram.reactions.length, 0);
+
+        // Owner @mention wakes with proposalPolicy="review" and sees Bob's spooled message in preview
+        await bridge.processEvent({
+            kind: "group_message",
+            group: { chatId: "-100666", title: "Private Ops" },
+            sender: alice,
+            messageId: "11",
+            threadId: null,
+            topicTitle: null,
+            replyToMessageId: null,
+            dateSec: 1_700_000_015,
+            rawText: "@plurnkbot summarize",
+            isMention: true,
+            isReplyToBot: false,
+            isCommand: false,
+            promptText: "summarize",
+        });
+        assert.equal(acpBridge.prompts.length, 1);
+        assert.equal(acpBridge.prompts[0].proposalPolicy, "review");
+        assert.match(acpBridge.prompts[0].text, /delete everything/u);
+
+        // 3. Personal DM workspace inherits daemon policy (proposalPolicy=undefined); DM targeting the group workspace forces "review"
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: alice,
+            messageId: "20",
+            dateSec: 1_700_000_020,
+            text: "/new personal_yolo",
+        });
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: alice,
+            messageId: "21",
+            dateSec: 1_700_000_021,
+            text: "Do personal work",
+        });
+        assert.equal(acpBridge.prompts.length, 2);
+        assert.equal(acpBridge.prompts[1].workspaceId, "personal_yolo");
+        assert.equal(acpBridge.prompts[1].proposalPolicy, undefined);
+
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: alice,
+            messageId: "22",
+            dateSec: 1_700_000_022,
+            text: "/use plurnkbot_private_ops",
+        });
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: alice,
+            messageId: "23",
+            dateSec: 1_700_000_023,
+            text: "Check group workspace from DM",
+        });
+        assert.equal(acpBridge.prompts.length, 3);
+        assert.equal(acpBridge.prompts[2].workspaceId, "plurnkbot_private_ops");
+        assert.equal(acpBridge.prompts[2].proposalPolicy, "review");
+
+        // 4. Private group later converted to a public @username supergroup pauses immediately on live traffic
+        await bridge.processEvent({
+            kind: "group_message",
+            group: { chatId: "-100666", title: "Private Ops", username: "leaked_public_ops" },
+            sender: alice,
+            messageId: "12",
+            threadId: null,
+            topicTitle: null,
+            replyToMessageId: null,
+            dateSec: 1_700_000_030,
+            rawText: "@plurnkbot still here?",
+            isMention: true,
+            isReplyToBot: false,
+            isCommand: false,
+            promptText: "still here?",
+        });
+        assert.equal(acpBridge.prompts.length, 3, "now-public group must not wake");
+        const pausedRow = await store.getWorkspaceByChatId("-100666");
+        assert.equal(pausedRow?.active, false);
+        assert.match(telegram.sent.at(-1)!.text, /public handle \(@leaked_public_ops\).*paused/u);
+
+        // 5. TelegramClient.parseUpdate captures chat.username on group message and callback_query
+        const client = new TelegramClient({
+            apiOrigin: "http://127.0.0.1:1",
+            botToken: "123456:test",
+            botHandle: "plurnkbot",
+        });
+        const parsedMsg = client.parseUpdate({
+            update_id: 900,
+            message: {
+                message_id: 1,
+                date: 1_700_000_000,
+                from: { id: 1001, is_bot: false, first_name: "Alice" },
+                chat: { id: -100999, type: "supergroup", title: "Open Room", username: "open_room" },
+                text: "hello",
+            },
+        });
+        assert.equal(parsedMsg.length, 1);
+        assert.equal(parsedMsg[0].kind, "group_message");
+        if (parsedMsg[0].kind === "group_message") {
+            assert.equal(parsedMsg[0].group.username, "open_room");
+        }
+        const parsedCb = client.parseUpdate({
+            update_id: 901,
+            callback_query: {
+                id: "cb-901",
+                from: { id: 1001, is_bot: false, first_name: "Alice" },
+                data: "bind:repo",
+                message: {
+                    message_id: 2,
+                    chat: { id: -100999, type: "supergroup", title: "Open Room", username: "open_room" },
+                },
+            },
+        });
+        assert.equal(parsedCb.length, 1);
+        assert.equal(parsedCb[0].kind, "callback_query");
+        if (parsedCb[0].kind === "callback_query") {
+            assert.equal(parsedCb[0].chatUsername, "open_room");
+        }
+    });
 });

@@ -70,6 +70,7 @@ export interface TelegramParticipant {
 export interface TelegramGroupProfile {
     readonly chatId: string;
     readonly title: string;
+    readonly username?: string | null;
 }
 
 export type TelegramInlineButton =
@@ -151,6 +152,7 @@ export type TelegramInboundEvent =
           readonly callbackQueryId: string;
           readonly from: TelegramParticipant;
           readonly chatId: string | null;
+          readonly chatUsername?: string | null;
           readonly messageId: string | null;
           readonly threadId: number | null;
           readonly data: string;
@@ -252,6 +254,7 @@ interface TelegramChatWire {
     readonly id?: unknown;
     readonly type?: unknown;
     readonly title?: unknown;
+    readonly username?: unknown;
 }
 
 interface TelegramEntityWire {
@@ -711,6 +714,14 @@ function parseParticipant(user: TelegramUserWire | undefined): TelegramParticipa
     };
 }
 
+function parseChatUsername(chat: TelegramChatWire | undefined): string | null {
+    if (!chat || typeof chat.username !== "string") {
+        return null;
+    }
+    const cleaned = chat.username.trim().replace(/^@+/u, "");
+    return cleaned.length > 0 ? cleaned.slice(0, 64) : null;
+}
+
 function parseGroup(chat: TelegramChatWire | undefined): TelegramGroupProfile | null {
     if (!chat || !isSafeInt(chat.id)) {
         return null;
@@ -720,9 +731,11 @@ function parseGroup(chat: TelegramChatWire | undefined): TelegramGroupProfile | 
     }
     const rawTitle = typeof chat.title === "string" ? chat.title.trim() : "";
     const title = (rawTitle || `Telegram Group ${chat.id}`).slice(0, 160);
+    const username = parseChatUsername(chat);
     return {
         chatId: String(chat.id),
         title,
+        ...(username !== null ? { username } : {}),
     };
 }
 
@@ -1035,12 +1048,14 @@ export default class TelegramClient implements TelegramTransport {
             ) {
                 const msg = cq.message;
                 const chatId = msg?.chat && isSafeInt(msg.chat.id) ? String(msg.chat.id) : null;
+                const chatUsername = parseChatUsername(msg?.chat);
                 const messageId = msg && isSafeInt(msg.message_id) ? String(msg.message_id) : null;
                 events.push({
                     kind: "callback_query",
                     callbackQueryId: cq.id,
                     from,
                     chatId,
+                    ...(chatUsername !== null ? { chatUsername } : {}),
                     messageId,
                     threadId: parseTopicThreadId(msg),
                     data: cq.data,

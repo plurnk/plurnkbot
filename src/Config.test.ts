@@ -24,6 +24,9 @@ describe("{§plurnkbot-configuration} Configuration boundary", () => {
         assert.equal(config.mcpEnabled, false);
         assert.equal(config.mcpAlias, "plurnkbot");
         assert.equal(config.maxMediaBytes, 10 * 1024 * 1024);
+        assert.equal(config.allowPublicGroups, false);
+        assert.equal(config.groupWake, "all");
+        assert.equal(config.groupProposals, "review");
         assert.equal(config.secrets.telegramBotToken, "123456:secret-token");
         assert.equal(config.secrets.plurnkAuthToken, "plurnk-secret");
         assert.equal(config.secrets.mcpToken, "mcp-secret");
@@ -111,6 +114,38 @@ describe("{§plurnkbot-configuration} Configuration boundary", () => {
                 }),
             ConfigurationError,
         );
+        assert.throws(
+            () =>
+                readConfig({
+                    ...process.env,
+                    PLURNKBOT_GROUP_WAKE: "admins",
+                }),
+            ConfigurationError,
+        );
+        assert.throws(
+            () =>
+                readConfig({
+                    ...process.env,
+                    PLURNKBOT_GROUP_PROPOSALS: "accept",
+                }),
+            ConfigurationError,
+        );
+
+        const hardened = readConfig({
+            ...process.env,
+            PLURNKBOT_ALLOW_PUBLIC_GROUPS: "1",
+            PLURNKBOT_GROUP_WAKE: "owners",
+            PLURNKBOT_GROUP_PROPOSALS: "reject",
+        });
+        assert.equal(hardened.allowPublicGroups, true);
+        assert.equal(hardened.groupWake, "owners");
+        assert.equal(hardened.groupProposals, "reject");
+
+        const inherited = readConfig({
+            ...process.env,
+            PLURNKBOT_GROUP_PROPOSALS: "inherit",
+        });
+        assert.equal(inherited.groupProposals, "inherit");
     });
 
     it("{§plurnkbot-configuration} validates workspace identifiers safely", () => {

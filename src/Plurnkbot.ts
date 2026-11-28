@@ -213,6 +213,9 @@ export default class Plurnkbot {
                 transcripts,
                 mcpAlias: this.#config.mcpEnabled ? this.#config.mcpAlias : null,
                 maxMediaBytes: this.#config.maxMediaBytes,
+                allowPublicGroups: this.#config.allowPublicGroups,
+                groupWake: this.#config.groupWake,
+                groupProposals: this.#config.groupProposals,
                 ...(canReadAllGroupMessages !== undefined ? { canReadAllGroupMessages } : {}),
                 onError: (stage, error) => {
                     this.#onDiagnostic?.({

@@ -57,6 +57,8 @@ export interface PromptAttachment {
     readonly uri?: string;
 }
 
+export type AcpProposalPolicy = "review" | "accept" | "reject";
+
 export interface PromptSessionRequest extends PlurnkTargetCoords {
     readonly workspaceId: string;
     readonly workspacePath?: string;
@@ -64,6 +66,7 @@ export interface PromptSessionRequest extends PlurnkTargetCoords {
     readonly actor: ExteriorActorPayload;
     readonly text: string;
     readonly attachments?: readonly PromptAttachment[];
+    readonly proposalPolicy?: AcpProposalPolicy;
     readonly messageId: string;
     readonly replyToMessageId?: string;
 }
@@ -292,6 +295,9 @@ class ServiceConnection {
                 plurnk: {
                     messageId: request.messageId,
                     actor: request.actor,
+                    ...(request.proposalPolicy !== undefined
+                        ? { proposalPolicy: request.proposalPolicy }
+                        : {}),
                 },
             },
         });
