@@ -34,8 +34,8 @@ flowchart LR
 - **`src/telegram/TelegramFormatting.ts`**: Deterministic Markdown → Telegram HTML converter.
 - **`src/telegram/TelegramStateStore.ts`**: Storage seam + built-in `@possumtech/sqlrite` store backed by `migrations/001-initial.sql` and `sql/telegram.sql`.
 - **`src/telegram/PlurnkBackend.ts`**: Runtime seam + built-in `SingleServiceBackend`.
-- **`src/telegram/NotificationsClient.ts`**: Reconnecting SSE consumer for `GET /notifications` with optional bearer auth and `log/entry` reply projection.
-- **`src/telegram/PlurnkAcpBridge.ts`**: ACP v2 client managing persistent connections per owner, `session/new`, `session/prompt`, `session/requestPermission` racing, and `_plurnk/action` verbs (`op.exec`, `entry.read`, `workspace.list`, `workspace.create`, `workspace.sessions`).
+- **`src/telegram/NotificationsClient.ts`**: Reconnecting Watch-mode SSE consumer for `GET /notifications` (`notifications/snapshot`, `Last-Event-ID` replay, `session/replied`) with optional bearer auth and reply-body extraction helpers.
+- **`src/telegram/PlurnkAcpBridge.ts`**: ACP v2 client managing persistent connections per owner, `session/new`, `session/prompt`, `session/requestPermission` racing, `session/replied` delivery with deduplication, and `_plurnk/action` verbs (`op.exec`, `entry.read`, `log.read`, `workspace.list`, `workspace.create`, `workspace.sessions`).
 - **`src/telegram/TranscriptStore.ts`**: Full-chat JSONL transcript spooling and ACP `session://` flushing.
 - **`src/telegram/TelegramBridge.ts`**: Update deduplication, per-chat/session serialization, `/workspaces`, `/use`, `/sessions`, `/session`, `/new`, `/bind`, `/status`, `/help`, forum topic routing, inline approval lifecycle, and typing heartbeats.
 - **`src/mcp/PlurnkbotMcpServer.ts`**: Optional loopback-only Streamable HTTP `/mcp` server exposing `send_message`, `react`, and `room_info`.

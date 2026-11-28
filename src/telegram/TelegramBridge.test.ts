@@ -2,7 +2,16 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { readConfig } from "../Config.ts";
 import Plurnkbot from "../Plurnkbot.ts";
-import { projectAgentReply, SseParser } from "./NotificationsClient.ts";
+import {
+    buildNotificationsUrl,
+    extractLogEntryReply,
+    parseLogCoordinate,
+    parseNotificationsSnapshot,
+    parseSessionReplied,
+    projectAgentReply,
+    SseParser,
+    SUBSCRIBED_NOTIFICATION_EVENTS,
+} from "./NotificationsClient.ts";
 import type {
     AcpBridgePort,
     CreateWorkspaceRequest,
@@ -234,13 +243,71 @@ describe("{§plurnkbot-telegram-bridge} Telegram client, SSE parser, and transcr
         );
     });
 
-    it("{§plurnkbot-telegram-bridge} parses SSE frames and projects agent replies without echoing internal traffic", () => {
+    it("{§plurnkbot-telegram-bridge} builds Watch-plane notifications URL, parses snapshot/replied frames, and extracts full log replies", () => {
+        const url = new URL(buildNotificationsUrl("http://127.0.0.1:1066"));
+        assert.equal(url.pathname, "/notifications");
+        assert.deepEqual(url.searchParams.getAll("event"), [...SUBSCRIBED_NOTIFICATION_EVENTS]);
+        assert.ok(!url.searchParams.getAll("event").includes("log/entry"));
+
         const parser = new SseParser();
         const frames = parser.push(
-            'id: 42\nevent: log/entry\ndata: {"id":42,"event":"log/entry","timestamp":1,"workspaceId":7,"sessionId":3,"data":{}}\n\n',
+            'id: ep-1:42\nevent: session/replied\ndata: {"id":42,"event":"session/replied","timestamp":1,"workspaceId":7,"sessionId":3,"data":{"sessionId":3,"loopId":4,"loopSeq":1,"reply":{"id":9,"coordinate":"1/1/2","completion":200,"at":1,"excerpt":"All set!","continued":false}}}\n\n',
         );
         assert.equal(frames.length, 1);
-        assert.equal(frames[0].id, "42");
+        assert.equal(frames[0].id, "ep-1:42");
+        assert.equal(frames[0].event, "session/replied");
+
+        const snapshot = parseNotificationsSnapshot({
+            id: 0,
+            event: "notifications/snapshot",
+            timestamp: 1,
+            workspaceId: null,
+            sessionId: null,
+            data: {
+                reason: "initial",
+                epoch: "ep-1",
+                latestId: 12,
+                workspaces: [{ id: 7, name: "plurnkbot", projectRoot: "/srv/bot", projectLabel: "bot" }],
+                sessions: [{ workspaceId: 7, id: 3, name: "chat" }],
+                omitted: 0,
+            },
+        });
+        assert.deepEqual(snapshot, {
+            reason: "initial",
+            epoch: "ep-1",
+            latestId: 12,
+            workspaces: [{ id: 7, name: "plurnkbot", projectRoot: "/srv/bot", projectLabel: "bot" }],
+            sessions: [{ workspaceId: 7, id: 3, name: "chat" }],
+            omitted: 0,
+        });
+
+        const parsedEnvelope = JSON.parse(frames[0].data) as { data: unknown };
+        const replied = parseSessionReplied(parsedEnvelope.data);
+        assert.deepEqual(replied, {
+            sessionId: 3,
+            loopId: 4,
+            loopSeq: 1,
+            reply: {
+                id: 9,
+                coordinate: "1/1/2",
+                completion: 200,
+                at: 1,
+                excerpt: "All set!",
+                continued: false,
+            },
+        });
+        assert.deepEqual(parseLogCoordinate("1/2/3"), { loopSeq: 1, turnSeq: 2, sequence: 3 });
+        assert.equal(parseLogCoordinate("1/2/0"), null);
+        assert.equal(parseLogCoordinate("bad"), null);
+
+        assert.deepEqual(
+            extractLogEntryReply({
+                id: 9,
+                op: "done",
+                tx: { body: { raw: "Line 1\nLine 2" } },
+            }),
+            { op: "done", text: "Line 1\nLine 2" },
+        );
 
         const projected = projectAgentReply({
             id: 9,

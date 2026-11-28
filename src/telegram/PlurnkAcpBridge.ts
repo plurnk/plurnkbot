@@ -12,11 +12,16 @@ import {
     type RequestPermissionResponse,
 } from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import NotificationsClient, {
-    projectAgentReply,
+    extractLogEntryReply,
+    parseLogCoordinate,
+    parseSessionReplied,
     type DaemonNotificationEnvelope,
+    type NotificationsSnapshotPayload,
+    type SessionRepliedPayload,
 } from "./NotificationsClient.ts";
 
 const MAX_TRACKED_LOOPS_PER_TARGET = 256;
+const MAX_DELIVERED_REPLIES_PER_TARGET = 512;
 
 export interface ExteriorActorPayload {
     readonly id: string;
@@ -165,6 +170,7 @@ class ServiceConnection {
     readonly #sessionByAcpId = new Map<string, BoundSession>();
     readonly #sessionIdToName = new Map<number, string>();
     readonly #loopReplyTargets = new Map<string, string>();
+    readonly #deliveredReplyIds = new Set<number>();
     readonly #ensureInFlight = new Map<string, Promise<BoundSession>>();
 
     #connection: ClientConnection | null = null;
@@ -197,10 +203,8 @@ class ServiceConnection {
             ...(options.maxReconnectMs !== undefined
                 ? { maxReconnectMs: options.maxReconnectMs }
                 : {}),
-            onConnect: async () => {
-                await this.refreshCatalog().catch((err: unknown) => {
-                    this.#onError?.(this.#ownerTgid, "catalog-refresh", err);
-                });
+            onSnapshot: (snapshot) => {
+                this.#applyWatchSnapshot(snapshot);
             },
             onResync: async () => {
                 await this.refreshCatalog().catch((err: unknown) => {
@@ -478,6 +482,7 @@ class ServiceConnection {
             await conn.closed.catch(() => undefined);
         }
         this.#loopReplyTargets.clear();
+        this.#deliveredReplyIds.clear();
     }
 
     async #loadCatalog(): Promise<void> {
@@ -800,6 +805,59 @@ class ServiceConnection {
         return conn;
     }
 
+    #applyWatchSnapshot(snapshot: NotificationsSnapshotPayload): void {
+        for (const ws of snapshot.workspaces) {
+            if (ws.name.length > 0) {
+                this.#renameWorkspace(ws.id, ws.name);
+            }
+        }
+        for (const session of snapshot.sessions) {
+            const workspaceName = this.#workspaceIdToName.get(session.workspaceId);
+            if (workspaceName === undefined || session.name.length === 0) {
+                continue;
+            }
+            this.#recordSession({
+                workspaceId: session.workspaceId,
+                workspaceName,
+                sessionId: session.id,
+                sessionName: session.name,
+                acpSessionId: `${session.workspaceId}#${session.name}`,
+            });
+        }
+    }
+
+    #renameWorkspace(workspaceId: number, newName: string): void {
+        const previousName = this.#workspaceIdToName.get(workspaceId);
+        this.#workspaceIdToName.set(workspaceId, newName);
+        if (previousName === undefined || previousName === newName) {
+            return;
+        }
+        const rekeyed: BoundSession[] = [];
+        for (const [key, bound] of this.#sessionByKey) {
+            if (bound.workspaceId === workspaceId) {
+                this.#sessionByKey.delete(key);
+                rekeyed.push({
+                    ...bound,
+                    workspaceName: newName,
+                });
+            }
+        }
+        for (const bound of rekeyed) {
+            this.#recordSession(bound);
+        }
+        const oldPrefix = `${previousName}#`;
+        const loopUpdates: Array<readonly [string, string, string]> = [];
+        for (const [key, replyToMessageId] of this.#loopReplyTargets) {
+            if (key.startsWith(oldPrefix)) {
+                loopUpdates.push([key, `${newName}#${key.slice(oldPrefix.length)}`, replyToMessageId]);
+            }
+        }
+        for (const [oldKey, newKey, replyToMessageId] of loopUpdates) {
+            this.#loopReplyTargets.delete(oldKey);
+            this.#loopReplyTargets.set(newKey, replyToMessageId);
+        }
+    }
+
     async #handleNotification(envelope: DaemonNotificationEnvelope): Promise<void> {
         if (envelope.event === "workspace/created" && isRecord(envelope.data)) {
             if (
@@ -807,7 +865,18 @@ class ServiceConnection {
                 typeof envelope.data.name === "string" &&
                 envelope.data.name.length > 0
             ) {
-                this.#workspaceIdToName.set(envelope.data.id, envelope.data.name);
+                this.#renameWorkspace(envelope.data.id, envelope.data.name);
+            }
+            return;
+        }
+
+        if (envelope.event === "workspace/renamed" && isRecord(envelope.data)) {
+            if (
+                typeof envelope.data.id === "number" &&
+                typeof envelope.data.name === "string" &&
+                envelope.data.name.length > 0
+            ) {
+                this.#renameWorkspace(envelope.data.id, envelope.data.name);
             }
             return;
         }
@@ -815,43 +884,71 @@ class ServiceConnection {
         if (envelope.event === "session/created" && isRecord(envelope.data)) {
             if (
                 typeof envelope.data.workspaceId === "number" &&
-                typeof envelope.data.workspaceName === "string" &&
                 typeof envelope.data.id === "number" &&
-                typeof envelope.data.name === "string"
+                typeof envelope.data.name === "string" &&
+                envelope.data.name.length > 0
             ) {
-                this.#recordSession({
-                    workspaceId: envelope.data.workspaceId,
-                    workspaceName: envelope.data.workspaceName,
-                    sessionId: envelope.data.id,
-                    sessionName: envelope.data.name,
-                    acpSessionId: `${envelope.data.workspaceId}#${envelope.data.name}`,
-                });
+                const workspaceName =
+                    typeof envelope.data.workspaceName === "string" &&
+                    envelope.data.workspaceName.length > 0
+                        ? envelope.data.workspaceName
+                        : this.#workspaceIdToName.get(envelope.data.workspaceId);
+                if (workspaceName !== undefined) {
+                    this.#recordSession({
+                        workspaceId: envelope.data.workspaceId,
+                        workspaceName,
+                        sessionId: envelope.data.id,
+                        sessionName: envelope.data.name,
+                        acpSessionId: `${envelope.data.workspaceId}#${envelope.data.name}`,
+                    });
+                }
             }
             return;
         }
 
         if (envelope.workspaceId === null) return;
 
-        if (envelope.event === "log/entry" && isRecord(envelope.data)) {
-            const reply = projectAgentReply(envelope.data.entry);
-            if (reply === null) return;
+        if (envelope.event === "session/replied") {
+            const replied = parseSessionReplied(envelope.data);
+            if (replied === null) return;
+            if (this.#deliveredReplyIds.has(replied.reply.id)) return;
 
             let workspaceName = this.#workspaceIdToName.get(envelope.workspaceId);
-            if (workspaceName === undefined) {
+            let sessionName = this.#sessionIdToName.get(replied.sessionId);
+            if (workspaceName === undefined || sessionName === undefined) {
                 await this.refreshCatalog().catch(() => undefined);
                 workspaceName = this.#workspaceIdToName.get(envelope.workspaceId);
+                sessionName = this.#sessionIdToName.get(replied.sessionId);
             }
-            if (workspaceName === undefined) return;
+            if (workspaceName === undefined || sessionName === undefined) return;
 
-            const replyKey = `${workspaceName}#${reply.sessionName}:${reply.loopId}`;
+            let text = replied.reply.excerpt;
+            let op: "send" | "done" | "fail" = replied.reply.completion === 499 ? "fail" : "done";
+            if (replied.reply.continued) {
+                const full = await this.#readFullReply(
+                    envelope.workspaceId,
+                    workspaceName,
+                    sessionName,
+                    replied,
+                );
+                if (full !== null) {
+                    text = full.text;
+                    op = full.op;
+                }
+            }
+            if (text.trim().length === 0) return;
+            if (this.#deliveredReplyIds.has(replied.reply.id)) return;
+            this.#rememberDeliveredReply(replied.reply.id);
+
+            const replyKey = `${workspaceName}#${sessionName}:${replied.loopId}`;
             const replyToMessageId = this.#loopReplyTargets.get(replyKey);
             try {
                 await this.#onReply({
                     ownerTgid: this.#ownerTgid,
                     workspaceId: workspaceName,
-                    sessionName: reply.sessionName,
-                    text: reply.text,
-                    op: reply.op,
+                    sessionName,
+                    text,
+                    op,
                     ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
                 });
             } catch (error) {
@@ -864,17 +961,24 @@ class ServiceConnection {
             (envelope.event === "loop/started" || envelope.event === "loop/terminated") &&
             isRecord(envelope.data)
         ) {
+            const numericSessionId =
+                typeof envelope.data.sessionId === "number"
+                    ? envelope.data.sessionId
+                    : envelope.sessionId;
             let workspaceName = this.#workspaceIdToName.get(envelope.workspaceId);
-            if (workspaceName === undefined) {
-                await this.refreshCatalog().catch(() => undefined);
-                workspaceName = this.#workspaceIdToName.get(envelope.workspaceId);
-            }
-            const rawSessionName =
+            let rawSessionName =
                 typeof envelope.data.sessionName === "string" && envelope.data.sessionName.length > 0
                     ? envelope.data.sessionName
-                    : envelope.sessionId !== null
-                      ? this.#sessionIdToName.get(envelope.sessionId)
+                    : numericSessionId !== null
+                      ? this.#sessionIdToName.get(numericSessionId)
                       : undefined;
+            if (workspaceName === undefined || rawSessionName === undefined) {
+                await this.refreshCatalog().catch(() => undefined);
+                workspaceName = this.#workspaceIdToName.get(envelope.workspaceId);
+                if (rawSessionName === undefined && numericSessionId !== null) {
+                    rawSessionName = this.#sessionIdToName.get(numericSessionId);
+                }
+            }
             if (workspaceName !== undefined && rawSessionName !== undefined) {
                 this.#onLoopState?.({
                     ownerTgid: this.#ownerTgid,
@@ -894,6 +998,62 @@ class ServiceConnection {
                         this.#loopReplyTargets.delete(key);
                     }
                 }
+            }
+        }
+    }
+
+    async #readFullReply(
+        workspaceId: number,
+        workspaceName: string,
+        sessionName: string,
+        replied: SessionRepliedPayload,
+    ): Promise<{ readonly op: "send" | "done" | "fail"; readonly text: string } | null> {
+        try {
+            const conn = await this.#getConnection();
+            const coord = parseLogCoordinate(replied.reply.coordinate);
+            const params: Record<string, number> =
+                coord !== null
+                    ? {
+                          loopSeq: coord.loopSeq,
+                          turnSeq: coord.turnSeq,
+                          sequence: coord.sequence,
+                          limit: 1,
+                      }
+                    : {
+                          loopId: replied.loopId,
+                          limit: 50,
+                      };
+            const res = await conn.agent.request<{ readonly entries?: unknown }>(
+                "_plurnk/action",
+                {
+                    kind: "log.read",
+                    workspaceId,
+                    workspace: workspaceName,
+                    session: sessionName,
+                    params,
+                },
+            );
+            if (!Array.isArray(res?.entries)) {
+                return null;
+            }
+            const exact = res.entries.find(
+                (item) => isRecord(item) && item.id === replied.reply.id,
+            );
+            const chosen = exact ?? (coord !== null ? res.entries[0] : undefined);
+            return extractLogEntryReply(chosen);
+        } catch (error) {
+            this.#onError?.(this.#ownerTgid, "reply-read", error);
+            return null;
+        }
+    }
+
+    #rememberDeliveredReply(replyId: number): void {
+        this.#deliveredReplyIds.delete(replyId);
+        this.#deliveredReplyIds.add(replyId);
+        if (this.#deliveredReplyIds.size > MAX_DELIVERED_REPLIES_PER_TARGET) {
+            const oldest = this.#deliveredReplyIds.values().next().value;
+            if (oldest !== undefined) {
+                this.#deliveredReplyIds.delete(oldest);
             }
         }
     }

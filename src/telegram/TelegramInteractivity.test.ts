@@ -600,4 +600,317 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
             "aborted card collapse",
         );
     });
+
+    it("{§plurnkbot-telegram-bridge} hydrates Watch snapshot, delivers session/replied directly or via log.read when continued, handles workspace/renamed, and deduplicates replays", async (t) => {
+        const logReadRequests: Array<Record<string, unknown>> = [];
+        const activeSseResponses = new Set<ServerResponse>();
+        let resolveSseReady!: (entry: { readonly res: ServerResponse; readonly url: string }) => void;
+        const sseReady = new Promise<{ readonly res: ServerResponse; readonly url: string }>(
+            (resolve) => {
+                resolveSseReady = resolve;
+            },
+        );
+
+        const acpServer = new AcpServer({
+            createAgent: () =>
+                createAcpAgent()
+                    .onRequest(methods.agent.initialize, () => ({
+                        protocolVersion: PROTOCOL_VERSION,
+                        info: { name: "mock-plurnk", version: "1.0.0" },
+                        capabilities: {},
+                    }))
+                    .onRequest(methods.agent.session.list, () => ({
+                        sessions: [],
+                        _meta: { plurnk: { workspaces: [] } },
+                    }))
+                    .onRequest(methods.agent.session.new, ({ params }) => {
+                        const p = (
+                            params._meta as {
+                                plurnk?: { workspaceName?: string; sessionName?: string };
+                            }
+                        )?.plurnk;
+                        const wsName = p?.workspaceName ?? "alpha";
+                        const sessName = p?.sessionName ?? "chat";
+                        return {
+                            sessionId: `1#${sessName}`,
+                            _meta: {
+                                plurnk: {
+                                    sessionId: 7,
+                                    workspace: { id: 1, name: wsName },
+                                    session: { id: 7, name: sessName },
+                                },
+                            },
+                        };
+                    })
+                    .onRequest(methods.agent.session.prompt, () => ({
+                        stopReason: "end_turn",
+                        messageId: "m-watch-1",
+                        _meta: { plurnk: { loopId: 44 } },
+                    }))
+                    .onRequest(
+                        "_plurnk/action",
+                        (raw) => raw as Record<string, unknown>,
+                        async ({ params }) => {
+                            if (params.kind === "log.read") {
+                                logReadRequests.push(params);
+                                return {
+                                    entries: [
+                                        {
+                                            id: 202,
+                                            op: "done",
+                                            tx: {
+                                                body: {
+                                                    raw: "First line of report\nSecond line with **bold** detail",
+                                                },
+                                            },
+                                        },
+                                    ],
+                                };
+                            }
+                            return { results: [{ status: 200 }] };
+                        },
+                    ),
+        });
+        const acpHandler = createNodeHttpHandler(acpServer);
+        const mockDaemon = createServer((req: IncomingMessage, res: ServerResponse) => {
+            if (req.url?.startsWith("/acp")) {
+                void acpHandler(req, res);
+                return;
+            }
+            if (req.url?.startsWith("/notifications")) {
+                activeSseResponses.add(res);
+                res.once("close", () => activeSseResponses.delete(res));
+                res.writeHead(200, {
+                    "Content-Type": "text/event-stream; charset=utf-8",
+                    "Cache-Control": "no-store",
+                });
+                res.write(": connected\n\n");
+                resolveSseReady({ res, url: req.url });
+                return;
+            }
+            res.writeHead(200).end("ok");
+        });
+        await new Promise<void>((resolve) => mockDaemon.listen(0, "127.0.0.1", () => resolve()));
+        const daemonPort = (mockDaemon.address() as AddressInfo).port;
+        t.after(async () => {
+            for (const sseRes of activeSseResponses) sseRes.destroy();
+            activeSseResponses.clear();
+            await acpServer.close();
+            await new Promise<void>((resolve) => {
+                mockDaemon.close(() => resolve());
+                mockDaemon.closeAllConnections();
+            });
+        });
+
+        const replies: Array<{
+            workspaceId: string;
+            sessionName: string;
+            text: string;
+            op: string;
+            replyToMessageId?: string;
+        }> = [];
+        const loopStates: Array<{ workspaceId: string; sessionName: string; state: string }> = [];
+
+        const acpBridge = new PlurnkAcpBridge({
+            onReply: (reply) => {
+                replies.push({
+                    workspaceId: reply.workspaceId,
+                    sessionName: reply.sessionName,
+                    text: reply.text,
+                    op: reply.op,
+                    ...(reply.replyToMessageId !== undefined
+                        ? { replyToMessageId: reply.replyToMessageId }
+                        : {}),
+                });
+            },
+            onLoopState: (event) => {
+                loopStates.push({
+                    workspaceId: event.workspaceId,
+                    sessionName: event.sessionName,
+                    state: event.state,
+                });
+            },
+        });
+        t.after(() => acpBridge.stopAll());
+
+        const waitFor = async (predicate: () => boolean, label: string): Promise<void> => {
+            const deadline = Date.now() + 5000;
+            while (!predicate()) {
+                if (Date.now() > deadline) {
+                    throw new Error(`Timed out waiting for: ${label}`);
+                }
+                await new Promise((r) => setTimeout(r, 15));
+            }
+        };
+
+        await acpBridge.promptSession({
+            ownerTgid: "1001",
+            origin: `http://127.0.0.1:${daemonPort}`,
+            workspaceId: "alpha",
+            sessionName: "chat",
+            actor: { id: "1001", handle: "alice", name: "Alice" },
+            text: "Status?",
+            messageId: "msg-1",
+            replyToMessageId: "77",
+        });
+
+        const { res: sse, url: sseUrl } = await sseReady;
+        assert.ok(!sseUrl.includes("log%2Fentry"));
+
+        // 1. Watch snapshot hydrates workspace 2 + session 8 without delivering historical replies
+        const snapshotFrame = JSON.stringify({
+            id: 0,
+            event: "notifications/snapshot",
+            timestamp: Date.now(),
+            workspaceId: null,
+            sessionId: null,
+            data: {
+                reason: "initial",
+                epoch: "ep-1",
+                latestId: 10,
+                workspaces: [
+                    { id: 1, name: "alpha", projectRoot: null, projectLabel: null },
+                    { id: 2, name: "beta", projectRoot: "/srv/beta", projectLabel: "beta" },
+                ],
+                sessions: [
+                    {
+                        workspaceId: 2,
+                        id: 8,
+                        name: "dm",
+                        reply: {
+                            id: 100,
+                            coordinate: "1/1/1",
+                            completion: 200,
+                            at: Date.now() - 60_000,
+                            excerpt: "Historical reply that must not be re-sent",
+                            continued: false,
+                        },
+                    },
+                ],
+                proposals: [],
+                interactions: [],
+                omitted: 0,
+            },
+        });
+        sse.write(`id: ep-1:10\nevent: notifications/snapshot\ndata: ${snapshotFrame}\n\n`);
+
+        // 2. loop/started with numeric sessionId drives typing state on snapshot-hydrated session
+        sse.write(
+            `id: ep-1:11\nevent: loop/started\ndata: ${JSON.stringify({
+                id: 11,
+                event: "loop/started",
+                timestamp: Date.now(),
+                workspaceId: 2,
+                sessionId: 8,
+                data: { sessionId: 8, loopId: 50, loopSeq: 1 },
+            })}\n\n`,
+        );
+
+        // 3. Short single-line session/replied (continued: false) delivers directly with zero log.read RPC
+        sse.write(
+            `id: ep-1:12\nevent: session/replied\ndata: ${JSON.stringify({
+                id: 12,
+                event: "session/replied",
+                timestamp: Date.now(),
+                workspaceId: 2,
+                sessionId: 8,
+                data: {
+                    sessionId: 8,
+                    loopId: 50,
+                    loopSeq: 1,
+                    reply: {
+                        id: 201,
+                        coordinate: "1/1/1",
+                        completion: 200,
+                        at: Date.now(),
+                        excerpt: "Short reply direct from Watch plane.",
+                        continued: false,
+                    },
+                },
+            })}\n\n`,
+        );
+
+        await waitFor(() => replies.length === 1, "direct session/replied delivery");
+        assert.equal(logReadRequests.length, 0);
+        assert.deepEqual(replies[0], {
+            workspaceId: "beta",
+            sessionName: "dm",
+            text: "Short reply direct from Watch plane.",
+            op: "done",
+        });
+        assert.deepEqual(loopStates, [{ workspaceId: "beta", sessionName: "dm", state: "started" }]);
+
+        // 4. workspace/renamed re-keys cached workspace + loop reply targets cleanly
+        sse.write(
+            `id: ep-1:13\nevent: workspace/renamed\ndata: ${JSON.stringify({
+                id: 13,
+                event: "workspace/renamed",
+                timestamp: Date.now(),
+                workspaceId: 1,
+                sessionId: null,
+                data: { id: 1, name: "alpha-renamed" },
+            })}\n\n`,
+        );
+
+        // 5. Multi-line session/replied (continued: true) resolves full body via log.read and preserves replyToMessageId
+        const longRepliedEnvelope = JSON.stringify({
+            id: 14,
+            event: "session/replied",
+            timestamp: Date.now(),
+            workspaceId: 1,
+            sessionId: 7,
+            data: {
+                sessionId: 7,
+                loopId: 44,
+                loopSeq: 2,
+                reply: {
+                    id: 202,
+                    coordinate: "2/1/3",
+                    completion: 200,
+                    at: Date.now(),
+                    excerpt: "First line of report",
+                    continued: true,
+                },
+            },
+        });
+        sse.write(`id: ep-1:14\nevent: session/replied\ndata: ${longRepliedEnvelope}\n\n`);
+        // Replay duplicate reply id 202 -> must be deduplicated!
+        sse.write(`id: ep-1:14\nevent: session/replied\ndata: ${longRepliedEnvelope}\n\n`);
+        sse.write(
+            `id: ep-1:15\nevent: loop/terminated\ndata: ${JSON.stringify({
+                id: 15,
+                event: "loop/terminated",
+                timestamp: Date.now(),
+                workspaceId: 1,
+                sessionId: 7,
+                data: { sessionId: 7, loopId: 44, loopSeq: 2 },
+            })}\n\n`,
+        );
+
+        await waitFor(
+            () => loopStates.some((e) => e.state === "terminated"),
+            "loop/terminated after continued session/replied",
+        );
+        assert.equal(replies.length, 2, "duplicate replay of reply id 202 must be ignored");
+        assert.equal(logReadRequests.length, 1);
+        assert.deepEqual(logReadRequests[0], {
+            kind: "log.read",
+            workspaceId: 1,
+            workspace: "alpha-renamed",
+            session: "chat",
+            params: { loopSeq: 2, turnSeq: 1, sequence: 3, limit: 1 },
+        });
+        assert.deepEqual(replies[1], {
+            workspaceId: "alpha-renamed",
+            sessionName: "chat",
+            text: "First line of report\nSecond line with **bold** detail",
+            op: "done",
+            replyToMessageId: "77",
+        });
+        assert.deepEqual(loopStates.at(-1), {
+            workspaceId: "alpha-renamed",
+            sessionName: "chat",
+            state: "terminated",
+        });
+    });
 });

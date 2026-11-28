@@ -1,12 +1,14 @@
 // {§plurnkbot-telegram-bridge}
-// Authenticated SSE client for per-tenant plurnk-service GET /notifications and log/entry reply projection.
-const SUBSCRIBED_EVENTS = [
+// SSE Watch client for plurnk-service GET /notifications (notifications/snapshot + Last-Event-ID
+// replay + session/replied) and reply body extraction helpers.
+export const SUBSCRIBED_NOTIFICATION_EVENTS = Object.freeze([
     "workspace/created",
+    "workspace/renamed",
     "session/created",
-    "log/entry",
+    "session/replied",
     "loop/started",
     "loop/terminated",
-] as const;
+] as const);
 
 const STABLE_CONNECTION_MS = 10_000;
 const DEFAULT_INITIAL_RECONNECT_MS = 250;
@@ -25,6 +27,55 @@ export interface NotificationsResyncPayload {
     readonly reason: string;
     readonly epoch: string;
     readonly latestId: number;
+}
+
+export interface NotificationsSnapshotWorkspace {
+    readonly id: number;
+    readonly name: string;
+    readonly projectRoot: string | null;
+    readonly projectLabel: string | null;
+}
+
+export interface NotificationsSnapshotSession {
+    readonly workspaceId: number;
+    readonly id: number;
+    readonly name: string;
+}
+
+export interface NotificationsSnapshotPayload {
+    readonly reason: string;
+    readonly epoch: string;
+    readonly latestId: number;
+    readonly workspaces: readonly NotificationsSnapshotWorkspace[];
+    readonly sessions: readonly NotificationsSnapshotSession[];
+    readonly omitted: number;
+}
+
+export interface SessionReplySummary {
+    readonly id: number;
+    readonly coordinate: string;
+    readonly completion: 200 | 499;
+    readonly at: number;
+    readonly excerpt: string;
+    readonly continued: boolean;
+}
+
+export interface SessionRepliedPayload {
+    readonly sessionId: number;
+    readonly loopId: number;
+    readonly loopSeq: number;
+    readonly reply: SessionReplySummary;
+}
+
+export interface LogCoordinate {
+    readonly loopSeq: number;
+    readonly turnSeq: number;
+    readonly sequence: number;
+}
+
+export interface ExtractedLogReply {
+    readonly op: "send" | "done" | "fail";
+    readonly text: string;
 }
 
 export interface SseFrame {
@@ -49,6 +100,7 @@ export interface NotificationsClientOptions {
     readonly initialReconnectMs?: number;
     readonly maxReconnectMs?: number;
     readonly onEvent: (envelope: DaemonNotificationEnvelope) => void | Promise<void>;
+    readonly onSnapshot?: (snapshot: NotificationsSnapshotPayload) => void | Promise<void>;
     readonly onResync?: (resync: NotificationsResyncPayload) => void | Promise<void>;
     readonly onConnect?: () => void | Promise<void>;
     readonly onError?: (error: unknown) => void;
@@ -130,6 +182,127 @@ function extractRepliedToList(parsedRx: unknown): readonly unknown[] | null {
         return parsedRx.receipt.repliedTo;
     }
     return null;
+}
+
+export function extractLogEntryReply(rawEntry: unknown): ExtractedLogReply | null {
+    if (!isRecord(rawEntry)) return null;
+    const op = rawEntry.op;
+    if (op !== "send" && op !== "done" && op !== "fail") {
+        return null;
+    }
+    const attrs = asAttrRecord(rawEntry.attrs);
+    const parsedTx = parseJsonOrValue(rawEntry.tx);
+    const parsedRx = parseJsonOrValue(rawEntry.rx);
+    const text = extractEntryText(parsedTx, attrs, parsedRx);
+    if (text.trim().length === 0) {
+        return null;
+    }
+    return { op, text };
+}
+
+export function parseLogCoordinate(coordinate: string): LogCoordinate | null {
+    const match = /^([1-9]\d*)\/([1-9]\d*)\/([1-9]\d*)$/u.exec(coordinate.trim());
+    if (match === null) return null;
+    const loopSeq = Number(match[1]);
+    const turnSeq = Number(match[2]);
+    const sequence = Number(match[3]);
+    if (
+        !Number.isSafeInteger(loopSeq) ||
+        !Number.isSafeInteger(turnSeq) ||
+        !Number.isSafeInteger(sequence)
+    ) {
+        return null;
+    }
+    return { loopSeq, turnSeq, sequence };
+}
+
+export function parseSessionReplied(raw: unknown): SessionRepliedPayload | null {
+    if (!isRecord(raw)) return null;
+    const sessionId = raw.sessionId;
+    const loopId = raw.loopId;
+    const loopSeq = raw.loopSeq;
+    const reply = raw.reply;
+    if (
+        typeof sessionId !== "number" ||
+        typeof loopId !== "number" ||
+        typeof loopSeq !== "number" ||
+        !isRecord(reply)
+    ) {
+        return null;
+    }
+    const id = reply.id;
+    const coordinate = reply.coordinate;
+    const completion = reply.completion;
+    const at = reply.at;
+    const excerpt = reply.excerpt;
+    const continued = reply.continued;
+    if (
+        typeof id !== "number" ||
+        typeof coordinate !== "string" ||
+        coordinate.length === 0 ||
+        (completion !== 200 && completion !== 499) ||
+        typeof at !== "number" ||
+        typeof excerpt !== "string" ||
+        typeof continued !== "boolean"
+    ) {
+        return null;
+    }
+    return {
+        sessionId,
+        loopId,
+        loopSeq,
+        reply: { id, coordinate, completion, at, excerpt, continued },
+    };
+}
+
+export function parseNotificationsSnapshot(raw: unknown): NotificationsSnapshotPayload | null {
+    const candidate = isRecord(raw) && isRecord(raw.data) ? raw.data : raw;
+    if (!isRecord(candidate)) return null;
+    if (
+        typeof candidate.reason !== "string" ||
+        typeof candidate.epoch !== "string" ||
+        typeof candidate.latestId !== "number" ||
+        !Array.isArray(candidate.workspaces) ||
+        !Array.isArray(candidate.sessions)
+    ) {
+        return null;
+    }
+    const workspaces: NotificationsSnapshotWorkspace[] = [];
+    for (const item of candidate.workspaces) {
+        if (!isRecord(item) || typeof item.id !== "number" || typeof item.name !== "string") {
+            continue;
+        }
+        workspaces.push({
+            id: item.id,
+            name: item.name,
+            projectRoot: typeof item.projectRoot === "string" ? item.projectRoot : null,
+            projectLabel: typeof item.projectLabel === "string" ? item.projectLabel : null,
+        });
+    }
+    const sessions: NotificationsSnapshotSession[] = [];
+    for (const item of candidate.sessions) {
+        if (
+            !isRecord(item) ||
+            typeof item.workspaceId !== "number" ||
+            typeof item.id !== "number" ||
+            typeof item.name !== "string"
+        ) {
+            continue;
+        }
+        sessions.push({
+            workspaceId: item.workspaceId,
+            id: item.id,
+            name: item.name,
+        });
+    }
+    return {
+        reason: candidate.reason,
+        epoch: candidate.epoch,
+        latestId: candidate.latestId,
+        workspaces,
+        sessions,
+        omitted: typeof candidate.omitted === "number" ? candidate.omitted : 0,
+    };
 }
 
 export function projectAgentReply(rawEntry: unknown): ProjectedAgentReply | null {
@@ -294,7 +467,7 @@ export class SseParser {
 
 export function buildNotificationsUrl(daemonOrigin: string): string {
     const url = new URL("/notifications", daemonOrigin);
-    for (const eventName of SUBSCRIBED_EVENTS) {
+    for (const eventName of SUBSCRIBED_NOTIFICATION_EVENTS) {
         url.searchParams.append("event", eventName);
     }
     return url.toString();
@@ -320,18 +493,19 @@ function parseEnvelope(raw: unknown): DaemonNotificationEnvelope | null {
 }
 
 function parseResync(raw: unknown): NotificationsResyncPayload | null {
-    if (!isRecord(raw)) return null;
+    const candidate = isRecord(raw) && isRecord(raw.data) ? raw.data : raw;
+    if (!isRecord(candidate)) return null;
     if (
-        typeof raw.reason !== "string" ||
-        typeof raw.epoch !== "string" ||
-        typeof raw.latestId !== "number"
+        typeof candidate.reason !== "string" ||
+        typeof candidate.epoch !== "string" ||
+        typeof candidate.latestId !== "number"
     ) {
         return null;
     }
     return {
-        reason: raw.reason,
-        epoch: raw.epoch,
-        latestId: raw.latestId,
+        reason: candidate.reason,
+        epoch: candidate.epoch,
+        latestId: candidate.latestId,
     };
 }
 
@@ -342,6 +516,7 @@ export default class NotificationsClient {
     readonly #initialReconnectMs: number;
     readonly #maxReconnectMs: number;
     readonly #onEvent: NotificationsClientOptions["onEvent"];
+    readonly #onSnapshot: NotificationsClientOptions["onSnapshot"];
     readonly #onResync: NotificationsClientOptions["onResync"];
     readonly #onConnect: NotificationsClientOptions["onConnect"];
     readonly #onError: NotificationsClientOptions["onError"];
@@ -365,6 +540,7 @@ export default class NotificationsClient {
         this.#initialReconnectMs = options.initialReconnectMs ?? DEFAULT_INITIAL_RECONNECT_MS;
         this.#maxReconnectMs = options.maxReconnectMs ?? DEFAULT_MAX_RECONNECT_MS;
         this.#onEvent = options.onEvent;
+        this.#onSnapshot = options.onSnapshot;
         this.#onResync = options.onResync;
         this.#onConnect = options.onConnect;
         this.#onError = options.onError;
@@ -530,6 +706,13 @@ export default class NotificationsClient {
         try {
             parsed = JSON.parse(frame.data) as unknown;
         } catch {
+            return;
+        }
+        if (frame.event === "notifications/snapshot") {
+            const snapshot = parseNotificationsSnapshot(parsed);
+            if (snapshot !== null) {
+                await this.#onSnapshot?.(snapshot);
+            }
             return;
         }
         if (frame.event === "notifications/resync") {
