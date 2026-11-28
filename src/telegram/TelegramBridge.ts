@@ -18,6 +18,7 @@ import type { PlurnkBackend } from "./PlurnkBackend.ts";
 import {
     extractTelegramUpdateId,
     type TelegramBotCommand,
+    type TelegramChatRole,
     type TelegramInboundEvent,
     type TelegramInlineKeyboard,
     type TelegramParticipant,
@@ -54,6 +55,8 @@ const MAX_DEDUP_UPDATE_IDS = 10000;
 const MAX_WORKSPACE_ID_LENGTH = 63;
 const MAX_CALLBACK_DATA_BYTES = 64;
 const MAX_CALLBACK_TOKENS = 512;
+const DEFAULT_OWNER_ADMIN_CHECK_TTL_MS = 60_000;
+const MAX_ADMIN_CACHE_ENTRIES = 1024;
 const RESERVED_ACTORS = new Set(["_plurnk", ".", "..", "operator", "anonymous", "client", "owner"]);
 
 export interface TelegramBridgeOptions {
@@ -64,6 +67,9 @@ export interface TelegramBridgeOptions {
     readonly acpBridge: AcpBridgePort;
     readonly transcripts?: TranscriptStore;
     readonly typingIntervalMs?: number;
+    readonly canReadAllGroupMessages?: boolean;
+    readonly ownerAdminCheckTtlMs?: number;
+    readonly now?: () => number;
     readonly onError?: (stage: string, error: unknown) => void;
 }
 
@@ -263,12 +269,16 @@ export default class TelegramBridge {
     readonly #acpBridge: AcpBridgePort;
     readonly #transcripts: TranscriptStore;
     readonly #typingIntervalMs: number;
+    readonly #ownerAdminCheckTtlMs: number;
+    readonly #now: () => number;
     readonly #onError: TelegramBridgeOptions["onError"];
     readonly #pendingByKey = new Map<string, Promise<void>>();
     readonly #inFlight = new Set<Promise<void>>();
     readonly #pendingProposals = new Map<string, PendingProposalRecord>();
     readonly #typingHandles = new Map<string, TypingHandle>();
     readonly #callbackTokens = new Map<string, string>();
+    readonly #ownerAdminVerifiedAt = new Map<string, number>();
+    #canReadAllGroupMessages: boolean;
 
     constructor(options: TelegramBridgeOptions) {
         this.#botHandle = options.botHandle;
@@ -279,11 +289,19 @@ export default class TelegramBridge {
         this.#acpBridge = options.acpBridge;
         this.#transcripts = options.transcripts ?? new TranscriptStore({ store: options.store });
         this.#typingIntervalMs = options.typingIntervalMs ?? DEFAULT_TYPING_INTERVAL_MS;
+        this.#canReadAllGroupMessages = options.canReadAllGroupMessages ?? true;
+        this.#ownerAdminCheckTtlMs =
+            options.ownerAdminCheckTtlMs ?? DEFAULT_OWNER_ADMIN_CHECK_TTL_MS;
+        this.#now = options.now ?? (() => Date.now());
         this.#onError = options.onError;
     }
 
     get configured(): boolean {
         return this.#telegram !== null;
+    }
+
+    setCanReadAllGroupMessages(canReadAll: boolean): void {
+        this.#canReadAllGroupMessages = canReadAll;
     }
 
     get botHandle(): string {
@@ -696,7 +714,29 @@ export default class TelegramBridge {
     async #onBotGroupJoined(
         event: Extract<TelegramInboundEvent, { readonly kind: "bot_group_joined" }>,
     ): Promise<void> {
-        if (this.#telegram === null || event.actor === null) return;
+        if (this.#telegram === null) return;
+
+        const existingChatRow = await this.#store.getWorkspaceByChatId(event.group.chatId);
+        const isInPlaceBotRoleChange =
+            (event.previousBotRole === "member" || event.previousBotRole === "admin") &&
+            existingChatRow !== null &&
+            existingChatRow.active;
+        if (isInPlaceBotRoleChange) {
+            if (
+                !this.#canReadAllGroupMessages &&
+                event.botRole !== undefined &&
+                event.botRole !== event.previousBotRole
+            ) {
+                const notice =
+                    event.botRole === "admin"
+                        ? `@${this.#botHandle} now has full group message visibility (admin role) — room messages are remembered in the transcript and @${this.#botHandle} mentions work.`
+                        : `@${this.#botHandle} is now a regular member with Telegram Privacy Mode enabled — I can only see /commands and direct replies to my messages (not untagged messages or plain @${this.#botHandle} mentions).`;
+                await this.#telegram.sendMessage(event.group.chatId, notice);
+            }
+            return;
+        }
+
+        if (event.actor === null) return;
 
         const ownerTgid = await this.#backend.authorizeOwner(event.actor);
         if (ownerTgid === null) {
@@ -718,7 +758,6 @@ export default class TelegramBridge {
             return;
         }
 
-        const existingChatRow = await this.#store.getWorkspaceByChatId(event.group.chatId);
         let workspaceId: string;
         if (existingChatRow !== null && existingChatRow.ownerTgid === ownerTgid) {
             workspaceId = existingChatRow.workspaceId;
@@ -749,6 +788,7 @@ export default class TelegramBridge {
             chatId: event.group.chatId,
             active: true,
         });
+        this.#markOwnerAdminVerified(event.group.chatId, ownerTgid);
 
         const webNote = this.#backend.webHomeUrl
             ? ` Configure in the web UI at ${this.#backend.webHomeUrl}.`
@@ -757,17 +797,36 @@ export default class TelegramBridge {
             this.#backend.discoverRemoteWorkspaces === true
                 ? " Tip: run /bind to link this group to an existing Plurnk workspace instead."
                 : "";
+        const hasFullVisibility = this.#canReadAllGroupMessages || event.botRole === "admin";
+        const visibilityNote = hasFullVisibility
+            ? `I remember group messages in the room's session transcript and wake when mentioned (@${this.#botHandle}) or replied to.`
+            : `Telegram Privacy Mode is enabled and I am a regular member, so I can only see /commands and direct replies to my messages (not untagged room messages or plain @${this.#botHandle} mentions). Promote me to admin (no moderation permissions needed) or disable Privacy Mode in @BotFather for full room memory and @mentions.`;
         await this.#telegram.sendMessage(
             event.group.chatId,
             `@${this.#botHandle} is linked to Plurnk workspace "${workspaceId}". ` +
-                `I remember group messages in the room's session transcript and wake when mentioned (@${this.#botHandle}) or replied to.` +
-                `${bindHint}${webNote}`,
+                `${visibilityNote}${bindHint}${webNote}`,
         );
     }
 
     async #onBotGroupLeft(chatId: string): Promise<void> {
         await this.#store.deactivateWorkspaceByChatId(chatId);
         this.#transcripts.clearChat(chatId);
+        this.#clearOwnerAdminCacheForChat(chatId);
+    }
+
+    async #pauseGroupForOwnerDemotion(chatId: string): Promise<void> {
+        await this.#store.deactivateWorkspaceByChatId(chatId);
+        this.#transcripts.clearChat(chatId);
+        this.#clearOwnerAdminCacheForChat(chatId);
+
+        if (this.#telegram !== null) {
+            await this.#telegram.sendMessage(
+                chatId,
+                `The deploying admin is no longer an administrator here, so @${this.#botHandle} ` +
+                    "has paused live delivery for this group (the previous workspace remains safely preserved). " +
+                    `Another group admin may remove and re-add @${this.#botHandle} to link a fresh workspace.`,
+            );
+        }
     }
 
     async #onMemberUpdated(
@@ -779,25 +838,17 @@ export default class TelegramBridge {
             return;
         }
         if (event.role === "admin") {
+            this.#markOwnerAdminVerified(event.group.chatId, workspace.ownerTgid);
             return;
         }
 
-        await this.#store.deactivateWorkspaceByChatId(event.group.chatId);
-        this.#transcripts.clearChat(event.group.chatId);
-
-        if (this.#telegram !== null) {
-            await this.#telegram.sendMessage(
-                event.group.chatId,
-                `The deploying admin is no longer an administrator here, so @${this.#botHandle} ` +
-                    "has paused live delivery for this group (the previous workspace remains safely preserved). " +
-                    `Another group admin may remove and re-add @${this.#botHandle} to link a fresh workspace.`,
-            );
-        }
+        await this.#pauseGroupForOwnerDemotion(event.group.chatId);
     }
 
     async #onGroupMigrated(oldChatId: string, newChatId: string): Promise<void> {
         await this.#store.migrateWorkspaceChatId(oldChatId, newChatId);
         this.#transcripts.clearChat(oldChatId);
+        this.#clearOwnerAdminCacheForChat(oldChatId);
     }
 
     async #onTopicUpdated(
@@ -989,6 +1040,7 @@ export default class TelegramBridge {
             chatId,
             active: true,
         });
+        this.#markOwnerAdminVerified(chatId, ownerTgid);
         this.#transcripts.clearChat(chatId);
         return null;
     }
@@ -1053,6 +1105,10 @@ export default class TelegramBridge {
         );
         const workspace = latest ?? initialWorkspace;
         if (!workspace.active) {
+            return;
+        }
+
+        if (!(await this.#verifyOwnerStillAdmin(event.group.chatId, workspace.ownerTgid))) {
             return;
         }
 
@@ -1931,6 +1987,54 @@ export default class TelegramBridge {
             return this.#callbackTokens.get(rawData) ?? null;
         }
         return null;
+    }
+
+    #markOwnerAdminVerified(chatId: string, ownerTgid: string): void {
+        const key = `${chatId}:${ownerTgid}`;
+        this.#ownerAdminVerifiedAt.delete(key);
+        this.#ownerAdminVerifiedAt.set(key, this.#now());
+        if (this.#ownerAdminVerifiedAt.size > MAX_ADMIN_CACHE_ENTRIES) {
+            const oldest = this.#ownerAdminVerifiedAt.keys().next().value;
+            if (oldest !== undefined) {
+                this.#ownerAdminVerifiedAt.delete(oldest);
+            }
+        }
+    }
+
+    #clearOwnerAdminCacheForChat(chatId: string): void {
+        const prefix = `${chatId}:`;
+        for (const key of this.#ownerAdminVerifiedAt.keys()) {
+            if (key.startsWith(prefix)) {
+                this.#ownerAdminVerifiedAt.delete(key);
+            }
+        }
+    }
+
+    async #verifyOwnerStillAdmin(chatId: string, ownerTgid: string): Promise<boolean> {
+        if (this.#telegram === null) return true;
+        const key = `${chatId}:${ownerTgid}`;
+        const verifiedAt = this.#ownerAdminVerifiedAt.get(key);
+        if (
+            verifiedAt !== undefined &&
+            this.#ownerAdminCheckTtlMs > 0 &&
+            this.#now() - verifiedAt < this.#ownerAdminCheckTtlMs
+        ) {
+            return true;
+        }
+        let role: TelegramChatRole | null;
+        try {
+            role = await this.#telegram.getChatMember(chatId, ownerTgid);
+        } catch (error) {
+            // Fail-open on transient Telegram API / network blips so a brief outage never pauses a live room.
+            this.#onError?.("owner-admin-check", error);
+            return true;
+        }
+        if (role === "admin") {
+            this.#markOwnerAdminVerified(chatId, ownerTgid);
+            return true;
+        }
+        await this.#pauseGroupForOwnerDemotion(chatId);
+        return false;
     }
 
     #formatUserFailure(error: unknown, fallback: string): string {

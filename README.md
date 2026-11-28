@@ -22,7 +22,9 @@ Talk to your own Plurnk workspaces from Telegram DMs, private groups, and Forum 
 ### 1. Create a Telegram bot
 
 1. Message `@BotFather` and run `/newbot` to get your `TELEGRAM_BOT_TOKEN`.
-2. *(Recommended for group chats)* In `@BotFather`, run `/setprivacy` → choose your bot → **Disable** so Plurnk can hoover untagged group messages into the room transcript (it still only wakes and runs inference when mentioned, replied to, or commanded).
+2. *(Recommended for group chats)* In `@BotFather`, run `/setprivacy` → choose your bot → **Disable** so Plurnk can join groups as a regular non-admin member, wake on `@mentions`, and hoover untagged group messages into the room transcript (it still only wakes and runs inference when mentioned, replied to, or commanded).
+   - *Permissions note:* Telegram displays *"This bot is able to manage a group or channel"* for any bot with BotFather's **Allow Groups** enabled, even when zero admin rights are requested. `plurnkbot` requests **no** default admin permissions and contains zero moderation API calls (it cannot delete, ban, pin, or alter group settings).
+   - If you prefer to leave Privacy Mode **Enabled** for per-group opt-in, Telegram restricts regular-member bots to `/commands` and direct replies (blocking untagged chatter and plain `@mentions`); promoting the bot to admin with all destructive permissions unchecked restores full room visibility. `plurnkbot` detects `can_read_all_group_messages` via `getMe` and adjusts its group disclosure honestly in either mode.
 3. Find your numeric Telegram user ID (e.g. via `@userinfobot`).
 
 ### 2. Run against your local `plurnk-service`

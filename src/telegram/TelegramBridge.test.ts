@@ -860,4 +860,199 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         );
         assert.equal(errors.at(-1)?.stage, "dm-service");
     });
+
+    it("{§plurnkbot-telegram-bridge} reflects Telegram Privacy Mode truthfully on join/role transitions and enforces cached lazy owner-admin verification on non-admin wakes", async (t) => {
+        // 1. Verify getMe() parses can_read_all_group_messages and parseUpdate() captures botRole/previousBotRole
+        const client = new TelegramClient({
+            apiOrigin: "https://api.telegram.test",
+            botToken: "123:tok",
+            botHandle: "plurnkbot",
+            fetchImpl: async () =>
+                new Response(
+                    JSON.stringify({
+                        ok: true,
+                        result: {
+                            id: 999,
+                            is_bot: true,
+                            first_name: "Plurnk",
+                            username: "plurnkbot",
+                            can_read_all_group_messages: false,
+                        },
+                    }),
+                    { status: 200, headers: { "Content-Type": "application/json" } },
+                ),
+        });
+        const profile = await client.getMe();
+        assert.equal(profile.canReadAllGroupMessages, false);
+
+        const roleTransition = client.parseUpdate({
+            update_id: 77,
+            my_chat_member: {
+                chat: { id: -100500, type: "supergroup", title: "Privacy Lab" },
+                from: { id: 2002, is_bot: false, first_name: "OtherAdmin", username: "other" },
+                old_chat_member: {
+                    status: "member",
+                    user: { id: 999, is_bot: true, first_name: "Plurnk", username: "plurnkbot" },
+                },
+                new_chat_member: {
+                    status: "administrator",
+                    user: { id: 999, is_bot: true, first_name: "Plurnk", username: "plurnkbot" },
+                },
+            },
+        });
+        assert.equal(roleTransition.length, 1);
+        assert.equal(roleTransition[0].kind, "bot_group_joined");
+        if (roleTransition[0].kind === "bot_group_joined") {
+            assert.equal(roleTransition[0].botRole, "admin");
+            assert.equal(roleTransition[0].previousBotRole, "member");
+        }
+
+        // 2. Privacy Mode ON: truthful join disclosure + in-place bot promotion/demotion handling
+        const store = await SqliteTelegramStateStore.open(":memory:");
+        t.after(() => store.close());
+
+        let getChatMemberCalls = 0;
+        let failRoleCheck = false;
+        const telegram = new MockTelegramTransport();
+        const origGetChatMember = telegram.getChatMember.bind(telegram);
+        telegram.getChatMember = async (chatId: string, tgid: string) => {
+            getChatMemberCalls += 1;
+            if (failRoleCheck) {
+                throw new Error("temporary Telegram network hiccup");
+            }
+            return await origGetChatMember(chatId, tgid);
+        };
+        telegram.roles.set("-100500:1001", "admin");
+        telegram.roles.set("-100501:1001", "admin");
+
+        const acpBridge = new RecordingAcpBridge();
+        const backend = new SingleServiceBackend({
+            plurnkUrl: "http://127.0.0.1:1066",
+            ownerTgids: ["1001"],
+            discoverRemoteWorkspaces: false,
+        });
+        const errors: Array<{ stage: string; message: string }> = [];
+        let fakeNow = 1_000_000;
+        const bridge = new TelegramBridge({
+            botHandle: "plurnkbot",
+            store,
+            backend,
+            telegram,
+            acpBridge,
+            canReadAllGroupMessages: false,
+            ownerAdminCheckTtlMs: 60_000,
+            now: () => fakeNow,
+            onError: (stage, error) => {
+                errors.push({ stage, message: error instanceof Error ? error.message : String(error) });
+            },
+        });
+        t.after(() => bridge.drain());
+
+        const alice = { tgid: "1001", username: "alice", displayName: "Alice", isBot: false };
+        const otherAdmin = { tgid: "2002", username: "other", displayName: "Other", isBot: false };
+
+        // Fresh join as regular member with Privacy Mode ON -> honest restriction disclosure
+        await bridge.processEvent({
+            kind: "bot_group_joined",
+            group: { chatId: "-100500", title: "Privacy Lab" },
+            actor: alice,
+            botRole: "member",
+            previousBotRole: null,
+        });
+        assert.match(
+            telegram.sent.at(-1)?.text ?? "",
+            /Telegram Privacy Mode is enabled and I am a regular member/u,
+        );
+
+        // In-place promotion to admin (even by another admin) announces upgraded visibility without re-linking or refusing
+        await bridge.processEvent({
+            kind: "bot_group_joined",
+            group: { chatId: "-100500", title: "Privacy Lab" },
+            actor: otherAdmin,
+            botRole: "admin",
+            previousBotRole: "member",
+        });
+        assert.match(telegram.sent.at(-1)?.text ?? "", /now has full group message visibility/u);
+
+        // In-place demotion back to regular member announces privacy restriction cleanly
+        await bridge.processEvent({
+            kind: "bot_group_joined",
+            group: { chatId: "-100500", title: "Privacy Lab" },
+            actor: otherAdmin,
+            botRole: "member",
+            previousBotRole: "admin",
+        });
+        assert.match(
+            telegram.sent.at(-1)?.text ?? "",
+            /now a regular member with Telegram Privacy Mode enabled/u,
+        );
+
+        // When Privacy Mode is OFF, in-place bot promotion stays silent (no noisy spam)
+        bridge.setCanReadAllGroupMessages(true);
+        const sentBefore = telegram.sent.length;
+        await bridge.processEvent({
+            kind: "bot_group_joined",
+            group: { chatId: "-100500", title: "Privacy Lab" },
+            actor: otherAdmin,
+            botRole: "admin",
+            previousBotRole: "member",
+        });
+        assert.equal(telegram.sent.length, sentBefore);
+
+        // Fresh join directly as admin even with Privacy Mode ON announces full visibility
+        bridge.setCanReadAllGroupMessages(false);
+        await bridge.processEvent({
+            kind: "bot_group_joined",
+            group: { chatId: "-100501", title: "Admin Room" },
+            actor: alice,
+            botRole: "admin",
+            previousBotRole: null,
+        });
+        assert.match(
+            telegram.sent.at(-1)?.text ?? "",
+            /remember group messages in the room's session transcript/u,
+        );
+
+        // 3. Cached lazy owner-admin check on group wakes
+        const callsAfterJoin = getChatMemberCalls;
+        const wakeMsg = (messageId: string, text: string) => ({
+            kind: "group_message" as const,
+            group: { chatId: "-100500", title: "Privacy Lab" },
+            sender: otherAdmin,
+            messageId,
+            threadId: null,
+            topicTitle: null,
+            replyToMessageId: null,
+            dateSec: 1_700_000_100,
+            rawText: `@plurnkbot ${text}`,
+            isMention: true,
+            isReplyToBot: false,
+            isCommand: false,
+            promptText: text,
+        });
+
+        // Within 60s TTL -> uses cached admin verification (0 extra getChatMember calls)
+        await bridge.processEvent(wakeMsg("1", "first ping"));
+        assert.equal(getChatMemberCalls, callsAfterJoin);
+        assert.equal(acpBridge.prompts.length, 1);
+
+        // After TTL expires, transient getChatMember error fails open (logs warning, does NOT deactivate room)
+        fakeNow += 61_000;
+        failRoleCheck = true;
+        await bridge.processEvent(wakeMsg("2", "transient network blip"));
+        assert.equal(getChatMemberCalls, callsAfterJoin + 1);
+        assert.equal(acpBridge.prompts.length, 2);
+        assert.equal(errors.at(-1)?.stage, "owner-admin-check");
+        assert.equal((await store.getWorkspaceByChatId("-100500"))?.active, true);
+
+        // Owner silently demoted (no chat_member push) -> next wake detects demotion, pauses room, no 👀 or prompt!
+        failRoleCheck = false;
+        telegram.roles.set("-100500:1001", "member");
+        const reactionsBefore = telegram.reactions.length;
+        await bridge.processEvent(wakeMsg("3", "after owner demotion"));
+        assert.equal(acpBridge.prompts.length, 2, "must not prompt Plurnk after owner demotion");
+        assert.equal(telegram.reactions.length, reactionsBefore, "must not react 👀 after owner demotion");
+        assert.equal((await store.getWorkspaceByChatId("-100500"))?.active, false);
+        assert.match(telegram.sent.at(-1)?.text ?? "", /paused live delivery/u);
+    });
 });

@@ -453,6 +453,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         });
 
         const telegram = new InteractiveMockTelegram();
+        telegram.roles.set("-100777:1001", "admin");
         const backend = new SingleServiceBackend({
             plurnkUrl: `http://127.0.0.1:${daemonPort}`,
             ownerTgids: ["1001"],

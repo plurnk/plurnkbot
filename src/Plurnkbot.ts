@@ -154,7 +154,7 @@ export default class Plurnkbot {
             );
         }
 
-        const { telegram, botHandle } = await this.#resolveTelegram();
+        const { telegram, botHandle, canReadAllGroupMessages } = await this.#resolveTelegram();
         this.#botHandle = botHandle;
 
         let openedStore: TelegramStateStore | null = null;
@@ -211,6 +211,7 @@ export default class Plurnkbot {
                 telegram,
                 acpBridge,
                 transcripts,
+                ...(canReadAllGroupMessages !== undefined ? { canReadAllGroupMessages } : {}),
                 onError: (stage, error) => {
                     this.#onDiagnostic?.({
                         level: "warn",
@@ -360,12 +361,15 @@ export default class Plurnkbot {
     async #resolveTelegram(): Promise<{
         readonly telegram: TelegramTransport;
         readonly botHandle: string;
+        readonly canReadAllGroupMessages?: boolean;
     }> {
         if (this.#providedTelegram !== undefined) {
             let botHandle = this.#config.botHandle;
+            let canReadAllGroupMessages: boolean | undefined;
             if (botHandle === null && this.#providedTelegram.getMe !== undefined) {
                 const profile = await this.#providedTelegram.getMe();
                 botHandle = profile.username;
+                canReadAllGroupMessages = profile.canReadAllGroupMessages;
             }
             if (botHandle === null) {
                 throw new ConfigurationError(
@@ -373,7 +377,11 @@ export default class Plurnkbot {
                     "PLURNKBOT_BOT_HANDLE must be set when TelegramTransport does not implement getMe().",
                 );
             }
-            return { telegram: this.#providedTelegram, botHandle };
+            return {
+                telegram: this.#providedTelegram,
+                botHandle,
+                ...(canReadAllGroupMessages !== undefined ? { canReadAllGroupMessages } : {}),
+            };
         }
 
         const botToken = this.#config.secrets.telegramBotToken;
@@ -385,6 +393,7 @@ export default class Plurnkbot {
         }
 
         let botHandle = this.#config.botHandle;
+        let canReadAllGroupMessages: boolean | undefined;
         if (botHandle === null) {
             const profile = await fetchTelegramBotProfile({
                 apiOrigin: this.#config.telegramApiOrigin,
@@ -392,6 +401,7 @@ export default class Plurnkbot {
                 ...(this.#fetchImpl !== undefined ? { fetchImpl: this.#fetchImpl } : {}),
             });
             botHandle = profile.username;
+            canReadAllGroupMessages = profile.canReadAllGroupMessages;
         }
 
         const telegram = new TelegramClient({
@@ -401,7 +411,20 @@ export default class Plurnkbot {
             publicOrigin: this.#config.publicOrigin,
             ...(this.#fetchImpl !== undefined ? { fetchImpl: this.#fetchImpl } : {}),
         });
-        return { telegram, botHandle };
+        if (
+            canReadAllGroupMessages === undefined &&
+            (this.#config.transport === "polling" || this.#config.telegramSetWebhook)
+        ) {
+            const profile = await telegram.getMe().catch(() => null);
+            if (profile?.canReadAllGroupMessages !== undefined) {
+                canReadAllGroupMessages = profile.canReadAllGroupMessages;
+            }
+        }
+        return {
+            telegram,
+            botHandle,
+            ...(canReadAllGroupMessages !== undefined ? { canReadAllGroupMessages } : {}),
+        };
     }
 
     async #startHttpServer(): Promise<string> {

@@ -59,6 +59,8 @@ export type TelegramInboundEvent =
           readonly kind: "bot_group_joined";
           readonly group: TelegramGroupProfile;
           readonly actor: TelegramParticipant | null;
+          readonly botRole?: TelegramChatRole;
+          readonly previousBotRole?: TelegramChatRole | null;
       }
     | {
           readonly kind: "bot_group_left";
@@ -140,6 +142,7 @@ export interface TelegramBotProfile {
     readonly id: string;
     readonly username: string;
     readonly firstName: string;
+    readonly canReadAllGroupMessages?: boolean;
 }
 
 export interface TelegramGetUpdatesOptions {
@@ -199,6 +202,7 @@ interface TelegramUserWire {
     readonly first_name?: unknown;
     readonly last_name?: unknown;
     readonly username?: unknown;
+    readonly can_read_all_group_messages?: unknown;
 }
 
 interface TelegramChatWire {
@@ -222,6 +226,7 @@ interface TelegramChatMemberWire {
 interface TelegramChatMemberUpdatedWire {
     readonly chat?: TelegramChatWire;
     readonly from?: TelegramUserWire;
+    readonly old_chat_member?: TelegramChatMemberWire;
     readonly new_chat_member?: TelegramChatMemberWire;
 }
 
@@ -578,6 +583,9 @@ export default class TelegramClient implements TelegramTransport {
                 typeof user.first_name === "string" && user.first_name.trim().length > 0
                     ? user.first_name.trim()
                     : user.username.trim(),
+            ...(typeof user.can_read_all_group_messages === "boolean"
+                ? { canReadAllGroupMessages: user.can_read_all_group_messages }
+                : {}),
         };
     }
 
@@ -625,10 +633,16 @@ export default class TelegramClient implements TelegramTransport {
                 const nextRole = mapMemberRole(update.my_chat_member.new_chat_member);
                 if (nextRole !== null) {
                     const actor = parseParticipant(update.my_chat_member.from);
+                    const prevRole =
+                        update.my_chat_member.old_chat_member !== undefined
+                            ? mapMemberRole(update.my_chat_member.old_chat_member)
+                            : undefined;
                     events.push({
                         kind: "bot_group_joined",
                         group,
                         actor: actor !== null && !actor.isBot ? actor : null,
+                        botRole: nextRole,
+                        ...(prevRole !== undefined ? { previousBotRole: prevRole } : {}),
                     });
                 } else {
                     events.push({
