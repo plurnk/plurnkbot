@@ -333,7 +333,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         // Reply routes back to topic 42 in markdown format
         await app.telegramBridge.deliverAcpReply({
             ownerTgid: "1001",
-            workspaceId: "tg-100555",
+            workspaceId: "plurnkbot_dev_forum",
             sessionName: "topic-42",
             text: "Release 2.0 is **green**.",
             op: "done",
@@ -348,7 +348,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         await app.telegramBridge.deliverProposal({
             requestId: "local-prop-1",
             ownerTgid: "1001",
-            workspaceId: "tg-100555",
+            workspaceId: "plurnkbot_dev_forum",
             sessionName: "topic-42",
             title: "Run tests",
             description: "npm test",

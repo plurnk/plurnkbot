@@ -2,6 +2,7 @@
 // Telegram ingress coordinator: webhook and long-polling update ingestion, admin-verified group
 // workspace binding (/bind), owner-demotion detach, forum topic sessions (#topic-<T>), inline
 // proposal approvals, full-chat transcript hoovering, DM workspace/session switching, and replies.
+import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isValidWorkspaceId } from "../Config.ts";
 import HttpError from "../HttpError.ts";
@@ -50,6 +51,9 @@ const DEFAULT_TYPING_INTERVAL_MS = 4000;
 const MAX_TYPING_DURATION_MS = 5 * 60 * 1000;
 const MAX_WEBHOOK_BODY_BYTES = 256 * 1024;
 const MAX_DEDUP_UPDATE_IDS = 10000;
+const MAX_WORKSPACE_ID_LENGTH = 63;
+const MAX_CALLBACK_DATA_BYTES = 64;
+const MAX_CALLBACK_TOKENS = 512;
 const RESERVED_ACTORS = new Set(["_plurnk", ".", "..", "operator", "anonymous", "client", "owner"]);
 
 export interface TelegramBridgeOptions {
@@ -74,6 +78,58 @@ export function workspaceIdForGroup(chatId: string): string {
         throw new RangeError(`Cannot derive workspace id from chatId ${JSON.stringify(chatId)}.`);
     }
     return `tg-${digits.slice(0, 56)}`;
+}
+
+export function defaultDmWorkspaceId(botHandle: string): string {
+    const cleaned = botHandle.trim().replace(/^@+/u, "").toLowerCase();
+    if (cleaned.length > 0 && isValidWorkspaceId(cleaned)) {
+        return cleaned;
+    }
+    return DEFAULT_PERSONAL_WORKSPACE_ID;
+}
+
+export function slugifyWorkspaceSegment(title: string): string {
+    return title
+        .normalize("NFKD")
+        .replace(/\p{M}+/gu, "")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/gu, "_")
+        .replace(/^_+|_+$/gu, "");
+}
+
+export function deriveGroupWorkspaceId(
+    botHandle: string,
+    groupTitle: string,
+    chatId: string,
+    existingIds: Iterable<string> = [],
+): string {
+    const prefix = defaultDmWorkspaceId(botHandle);
+    const digits = chatId.replace(/[^0-9]/gu, "");
+    const slug = slugifyWorkspaceSegment(groupTitle);
+    const rawBody = slug.length > 0 ? slug : digits.length > 0 ? digits : "group";
+    const trimBody = (value: string, limit: number): string => {
+        const sliced = value.slice(0, limit).replace(/_+$/u, "");
+        return sliced.length > 0 ? sliced : value.slice(0, Math.max(1, limit));
+    };
+    const maxBodyLen = Math.max(1, MAX_WORKSPACE_ID_LENGTH - prefix.length - 1);
+    const base = `${prefix}_${trimBody(rawBody, maxBodyLen)}`;
+
+    const taken = new Set<string>();
+    for (const id of existingIds) {
+        taken.add(id.toLowerCase());
+    }
+    if (!taken.has(base.toLowerCase())) {
+        return base;
+    }
+    for (let n = 2; n < 10_000; n += 1) {
+        const suffix = `_${n}`;
+        const bodyLimit = Math.max(1, MAX_WORKSPACE_ID_LENGTH - prefix.length - 1 - suffix.length);
+        const candidate = `${prefix}_${trimBody(rawBody, bodyLimit)}${suffix}`;
+        if (!taken.has(candidate.toLowerCase())) {
+            return candidate;
+        }
+    }
+    return workspaceIdForGroup(chatId);
 }
 
 export function sessionNameForThread(threadId: number | null): string {
@@ -212,6 +268,7 @@ export default class TelegramBridge {
     readonly #inFlight = new Set<Promise<void>>();
     readonly #pendingProposals = new Map<string, PendingProposalRecord>();
     readonly #typingHandles = new Map<string, TypingHandle>();
+    readonly #callbackTokens = new Map<string, string>();
 
     constructor(options: TelegramBridgeOptions) {
         this.#botHandle = options.botHandle;
@@ -661,10 +718,27 @@ export default class TelegramBridge {
             return;
         }
 
-        const workspaceId = workspaceIdForGroup(event.group.chatId);
         const existingChatRow = await this.#store.getWorkspaceByChatId(event.group.chatId);
-        if (existingChatRow !== null && existingChatRow.ownerTgid !== ownerTgid) {
-            await this.#store.detachChatIdFromWorkspace(event.group.chatId);
+        let workspaceId: string;
+        if (existingChatRow !== null && existingChatRow.ownerTgid === ownerTgid) {
+            workspaceId = existingChatRow.workspaceId;
+        } else {
+            if (existingChatRow !== null) {
+                await this.#store.detachChatIdFromWorkspace(event.group.chatId);
+            }
+            const existingIds = new Set<string>();
+            for (const ws of await this.#store.listWorkspacesByOwner(ownerTgid)) {
+                existingIds.add(ws.workspaceId);
+            }
+            for (const ws of await this.#discoverRemoteWorkspaces(ownerTgid)) {
+                existingIds.add(ws.name);
+            }
+            workspaceId = deriveGroupWorkspaceId(
+                this.#botHandle,
+                event.group.title,
+                event.group.chatId,
+                existingIds,
+            );
         }
 
         await this.#store.upsertWorkspace({
@@ -865,7 +939,7 @@ export default class TelegramBridge {
                         const prefix = current?.workspaceId === ws.name ? "✓ " : "";
                         return {
                             text: `${prefix}${ws.name}`.slice(0, 32),
-                            callbackData: `bind:${ws.name}`,
+                            callbackData: this.#encodeCallbackData("bind", ws.name),
                         };
                     }),
                 );
@@ -1009,7 +1083,18 @@ export default class TelegramBridge {
             service = await this.#backend.ensureService(workspace.ownerTgid, workspace.workspaceId);
         } catch (error) {
             this.#stopTyping(typingKey);
-            throw error;
+            this.#onError?.("group-service", error);
+            await this.#telegram
+                ?.sendMessage(
+                    event.group.chatId,
+                    this.#formatUserFailure(
+                        error,
+                        "Could not reach Plurnk right now. Try again shortly.",
+                    ),
+                    { replyToMessageId: event.messageId, ...threadSendOpt },
+                )
+                .catch(() => undefined);
+            return;
         }
 
         try {
@@ -1064,11 +1149,16 @@ export default class TelegramBridge {
         } catch (error) {
             this.#stopTyping(typingKey);
             this.#onError?.("group-prompt", error);
-            await this.#telegram?.sendMessage(
-                event.group.chatId,
-                "Could not dispatch your message to Plurnk right now. Try again shortly.",
-                { replyToMessageId: event.messageId, ...threadSendOpt },
-            );
+            await this.#telegram
+                ?.sendMessage(
+                    event.group.chatId,
+                    this.#formatUserFailure(
+                        error,
+                        "Could not dispatch your message to Plurnk right now. Try again shortly.",
+                    ),
+                    { replyToMessageId: event.messageId, ...threadSendOpt },
+                )
+                .catch(() => undefined);
         }
     }
 
@@ -1127,7 +1217,7 @@ export default class TelegramBridge {
             return;
         }
 
-        if (event.data.startsWith("bind:")) {
+        if (event.data.startsWith("bind:") || event.data.startsWith("bind~")) {
             if (event.chatId === null || event.chatId === event.from.tgid) {
                 await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
                     text: "Group binding is only available in group chats.",
@@ -1158,7 +1248,14 @@ export default class TelegramBridge {
                 });
                 return;
             }
-            const targetId = event.data.slice(5).trim();
+            const targetId = this.#decodeCallbackData("bind", event.data);
+            if (targetId === null) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "This menu expired. Run /bind again.",
+                    showAlert: true,
+                });
+                return;
+            }
             const existing = await this.#store.getWorkspaceByChatId(event.chatId);
             const label = existing?.label ?? targetId;
             const errorMessage = await this.#bindGroupToWorkspace(
@@ -1190,7 +1287,7 @@ export default class TelegramBridge {
             return;
         }
 
-        if (event.data.startsWith("ws:")) {
+        if (event.data.startsWith("ws:") || event.data.startsWith("ws~")) {
             if (event.chatId === null || event.chatId !== event.from.tgid) {
                 await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
                     text: "Workspace switching is only available in private DM.",
@@ -1206,7 +1303,14 @@ export default class TelegramBridge {
                 });
                 return;
             }
-            const targetId = event.data.slice(3).trim();
+            const targetId = this.#decodeCallbackData("ws", event.data);
+            if (targetId === null) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "This menu expired. Run /workspaces again.",
+                    showAlert: true,
+                });
+                return;
+            }
             const target = await this.#selectDmWorkspace(ownerTgid, targetId);
             if (target === null) {
                 await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
@@ -1231,7 +1335,7 @@ export default class TelegramBridge {
             return;
         }
 
-        if (event.data.startsWith("sess:")) {
+        if (event.data.startsWith("sess:") || event.data.startsWith("sess~")) {
             if (event.chatId === null || event.chatId !== event.from.tgid) {
                 await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
                     text: "Session switching is only available in private DM.",
@@ -1247,7 +1351,14 @@ export default class TelegramBridge {
                 });
                 return;
             }
-            const sessionName = event.data.slice(5).trim();
+            const sessionName = this.#decodeCallbackData("sess", event.data);
+            if (sessionName === null) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "This menu expired. Run /sessions again.",
+                    showAlert: true,
+                });
+                return;
+            }
             if (!SESSION_NAME_PATTERN.test(sessionName)) {
                 await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
                     text: "Invalid session name.",
@@ -1480,7 +1591,18 @@ export default class TelegramBridge {
             service = await this.#backend.ensureService(ownerTgid, active.workspaceId);
         } catch (error) {
             this.#stopTyping(dmTypingKey);
-            throw error;
+            this.#onError?.("dm-service", error);
+            await this.#telegram
+                ?.sendMessage(
+                    event.chatId,
+                    this.#formatUserFailure(
+                        error,
+                        "Could not reach Plurnk right now. Try again shortly.",
+                    ),
+                    { replyToMessageId: event.messageId },
+                )
+                .catch(() => undefined);
+            return;
         }
 
         try {
@@ -1501,11 +1623,16 @@ export default class TelegramBridge {
         } catch (error) {
             this.#stopTyping(dmTypingKey);
             this.#onError?.("dm-prompt", error);
-            await this.#telegram?.sendMessage(
-                event.chatId,
-                "Could not dispatch your message to Plurnk right now. Try again shortly.",
-                { replyToMessageId: event.messageId },
-            );
+            await this.#telegram
+                ?.sendMessage(
+                    event.chatId,
+                    this.#formatUserFailure(
+                        error,
+                        "Could not dispatch your message to Plurnk right now. Try again shortly.",
+                    ),
+                    { replyToMessageId: event.messageId },
+                )
+                .catch(() => undefined);
         }
     }
 
@@ -1622,8 +1749,8 @@ export default class TelegramBridge {
 
         const created = await this.#store.upsertWorkspace({
             ownerTgid,
-            workspaceId: DEFAULT_PERSONAL_WORKSPACE_ID,
-            label: "Personal",
+            workspaceId: defaultDmWorkspaceId(this.#botHandle),
+            label: "Direct Messages",
             kind: "personal",
             chatId: null,
             active: true,
@@ -1742,7 +1869,7 @@ export default class TelegramBridge {
             const pair = limited.slice(i, i + 2).map((ws) => {
                 const prefix = ws.workspaceId === activeWorkspaceId ? "✓ " : "";
                 const label = `${prefix}${ws.label}`.slice(0, 32);
-                return { text: label, callbackData: `ws:${ws.workspaceId}` };
+                return { text: label, callbackData: this.#encodeCallbackData("ws", ws.workspaceId) };
             });
             rows.push(pair);
         }
@@ -1766,7 +1893,7 @@ export default class TelegramBridge {
             rows.push(
                 limited.slice(i, i + 2).map((name) => ({
                     text: `${name === activeSessionName ? "✓ " : ""}#${name}`.slice(0, 32),
-                    callbackData: `sess:${name}`,
+                    callbackData: this.#encodeCallbackData("sess", name),
                 })),
             );
         }
@@ -1774,6 +1901,50 @@ export default class TelegramBridge {
             text: `Sessions on workspace "${workspaceId}":\n${lines.join("\n")}\n\nTap a session below or use /session <name> to switch.`,
             inlineKeyboard: rows,
         };
+    }
+
+    #encodeCallbackData(prefix: "ws" | "bind" | "sess", value: string): string {
+        const direct = `${prefix}:${value}`;
+        if (Buffer.byteLength(direct, "utf8") <= MAX_CALLBACK_DATA_BYTES) {
+            return direct;
+        }
+        const token = `${prefix}~${randomBytes(8).toString("base64url")}`;
+        this.#callbackTokens.delete(token);
+        this.#callbackTokens.set(token, value);
+        if (this.#callbackTokens.size > MAX_CALLBACK_TOKENS) {
+            const oldest = this.#callbackTokens.keys().next().value;
+            if (oldest !== undefined) {
+                this.#callbackTokens.delete(oldest);
+            }
+        }
+        return token;
+    }
+
+    #decodeCallbackData(prefix: "ws" | "bind" | "sess", rawData: string): string | null {
+        const directPrefix = `${prefix}:`;
+        if (rawData.startsWith(directPrefix)) {
+            const value = rawData.slice(directPrefix.length).trim();
+            return value.length > 0 ? value : null;
+        }
+        const tokenPrefix = `${prefix}~`;
+        if (rawData.startsWith(tokenPrefix)) {
+            return this.#callbackTokens.get(rawData) ?? null;
+        }
+        return null;
+    }
+
+    #formatUserFailure(error: unknown, fallback: string): string {
+        if (
+            error instanceof HttpError &&
+            (error.status === 429 ||
+                error.status === 502 ||
+                error.status === 503 ||
+                error.status === 504) &&
+            error.message.trim().length > 0
+        ) {
+            return error.message.trim();
+        }
+        return fallback;
     }
 
     #startTyping(key: string, chatId: string, threadId: number | null): void {

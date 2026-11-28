@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { readConfig } from "../Config.ts";
+import HttpError from "../HttpError.ts";
 import Plurnkbot from "../Plurnkbot.ts";
 import {
     buildNotificationsUrl,
@@ -25,9 +26,12 @@ import type {
 } from "./PlurnkAcpBridge.ts";
 import { buildWebSessionUrl, SingleServiceBackend } from "./PlurnkBackend.ts";
 import TelegramBridge, {
+    defaultDmWorkspaceId,
+    deriveGroupWorkspaceId,
     DM_SESSION_NAME,
     GROUP_SESSION_NAME,
     sessionNameForThread,
+    slugifyWorkspaceSegment,
     threadIdFromSessionName,
     workspaceIdForGroup,
 } from "./TelegramBridge.ts";
@@ -241,6 +245,51 @@ describe("{§plurnkbot-telegram-bridge} Telegram client, SSE parser, and transcr
             buildWebSessionUrl("https://bot.example.com/", "plurnkbot", "topic-42"),
             "https://bot.example.com/~/plurnkbot#topic-42",
         );
+        assert.equal(
+            buildWebSessionUrl("https://bot.example.com/", "~/ptl/plurnkbot", "main"),
+            "https://bot.example.com/~/~%2Fptl%2Fplurnkbot#main".replace(/%2F/gu, "/"),
+        );
+
+        // Workspace naming helpers: lowercase <botHandle>_<title>, gentle disambiguation, 63-char bound
+        assert.equal(defaultDmWorkspaceId("@PlurnkDevBot"), "plurnkdevbot");
+        assert.equal(slugifyWorkspaceSegment("Superintelligence"), "superintelligence");
+        assert.equal(slugifyWorkspaceSegment("Café Ops — Team #1!"), "cafe_ops_team_1");
+        assert.equal(slugifyWorkspaceSegment("🚀🔥"), "");
+        assert.equal(
+            deriveGroupWorkspaceId("plurnkdevbot", "Superintelligence", "-5152762948"),
+            "plurnkdevbot_superintelligence",
+        );
+        assert.equal(
+            deriveGroupWorkspaceId("plurnkdevbot", "Superintelligence", "-5152762949", [
+                "PLURNKDEVBOT_SUPERINTELLIGENCE",
+            ]),
+            "plurnkdevbot_superintelligence_2",
+        );
+        assert.equal(
+            deriveGroupWorkspaceId("plurnkdevbot", "Superintelligence", "-5152762950", [
+                "plurnkdevbot_superintelligence",
+                "plurnkdevbot_superintelligence_2",
+            ]),
+            "plurnkdevbot_superintelligence_3",
+        );
+        assert.equal(
+            deriveGroupWorkspaceId("plurnkdevbot", "🚀🔥", "-5152762948"),
+            "plurnkdevbot_5152762948",
+        );
+        const veryLongBase = deriveGroupWorkspaceId(
+            "plurnkdevbot",
+            "a".repeat(90),
+            "-100",
+        );
+        assert.equal(veryLongBase.length, 63);
+        const veryLongDisambiguated = deriveGroupWorkspaceId(
+            "plurnkdevbot",
+            "a".repeat(90),
+            "-101",
+            [veryLongBase],
+        );
+        assert.ok(veryLongDisambiguated.length <= 63);
+        assert.ok(veryLongDisambiguated.endsWith("_2"));
     });
 
     it("{§plurnkbot-telegram-bridge} builds Watch-plane notifications URL, parses snapshot/replied frames, and extracts full log replies", () => {
@@ -641,5 +690,174 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         assert.equal(dup.status, 200);
         assert.equal(((await dup.json()) as { duplicate: boolean }).duplicate, true);
         assert.equal(workspaceIdForGroup("-100123"), "tg-100123");
+        await app.telegramBridge.drain();
+        assert.match(telegram.sent.at(-1)?.text ?? "", /"plurnkbot_ops_room"/u);
+    });
+
+    it("{§plurnkbot-telegram-bridge} defaults fresh DM to <botHandle>, disambiguates duplicate group titles, preserves workspace on re-join, compacts >64-byte callback_data, and replies on ensureService failure", async (t) => {
+        const store = await SqliteTelegramStateStore.open(":memory:");
+        t.after(() => store.close());
+
+        const telegram = new MockTelegramTransport();
+        telegram.roles.set("-1001:1001", "admin");
+        telegram.roles.set("-1002:1001", "admin");
+        const acpBridge = new RecordingAcpBridge();
+        const longRemoteName = "plurnkbot_" + "x".repeat(52);
+        acpBridge.remoteWorkspaces = [];
+
+        let failEnsureService: Error | null = null;
+        const errors: Array<{ stage: string; message: string }> = [];
+        const baseBackend = new SingleServiceBackend({
+            plurnkUrl: "http://127.0.0.1:1066",
+            ownerTgids: ["1001"],
+            publicUrl: "https://plurnk.example.com",
+        });
+        const backend = {
+            discoverRemoteWorkspaces: true,
+            webHomeUrl: baseBackend.webHomeUrl,
+            authorizeOwner: (p: Parameters<typeof baseBackend.authorizeOwner>[0]) =>
+                baseBackend.authorizeOwner(p),
+            buildWebSessionUrl: (w: string, s: string) => baseBackend.buildWebSessionUrl(w, s),
+            ensureService: async (ownerTgid: string) => {
+                if (failEnsureService !== null) {
+                    throw failEnsureService;
+                }
+                return await baseBackend.ensureService(ownerTgid);
+            },
+        };
+
+        const bridge = new TelegramBridge({
+            botHandle: "PlurnkDevBot",
+            store,
+            backend,
+            telegram,
+            acpBridge,
+            onError: (stage, error) => {
+                errors.push({
+                    stage,
+                    message: error instanceof Error ? error.message : String(error),
+                });
+            },
+        });
+        t.after(() => bridge.drain());
+
+        const alice = { tgid: "1001", username: "alice", displayName: "Alice", isBot: false };
+
+        // 1. Fresh DM defaults to lowercase botHandle ("plurnkdevbot")
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: alice,
+            messageId: "1",
+            dateSec: 1_700_000_000,
+            text: "/status",
+        });
+        assert.match(telegram.sent.at(-1)?.text ?? "", /Workspace: plurnkdevbot \(Direct Messages\)/u);
+
+        // 2. Two distinct groups with the same title disambiguate cleanly; re-joining first preserves its original ID
+        await bridge.processEvent({
+            kind: "bot_group_joined",
+            group: { chatId: "-1001", title: "Superintelligence" },
+            actor: alice,
+        });
+        assert.equal((await store.getWorkspaceByChatId("-1001"))?.workspaceId, "plurnkdevbot_superintelligence");
+
+        await bridge.processEvent({
+            kind: "bot_group_joined",
+            group: { chatId: "-1002", title: "Superintelligence" },
+            actor: alice,
+        });
+        assert.equal((await store.getWorkspaceByChatId("-1002"))?.workspaceId, "plurnkdevbot_superintelligence_2");
+
+        await bridge.processEvent({ kind: "bot_group_left", chatId: "-1001" });
+        assert.equal((await store.getWorkspaceByChatId("-1001"))?.active, false);
+
+        await bridge.processEvent({
+            kind: "bot_group_joined",
+            group: { chatId: "-1001", title: "Superintelligence" },
+            actor: alice,
+        });
+        const rejoined = await store.getWorkspaceByChatId("-1001");
+        assert.equal(rejoined?.workspaceId, "plurnkdevbot_superintelligence");
+        assert.equal(rejoined?.active, true);
+
+        // 3. Long remote workspace (> 64 bytes with prefix) compacts callback_data and still resolves on tap
+        acpBridge.remoteWorkspaces = [
+            { id: 9, name: longRemoteName, projectRoot: null, projectLabel: "Very Long Workspace" },
+        ];
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: alice,
+            messageId: "2",
+            dateSec: 1_700_000_010,
+            text: "/workspaces",
+        });
+        const wsMenu = telegram.sent.at(-1)!;
+        const buttons = wsMenu.options?.inlineKeyboard?.flat() ?? [];
+        const longBtn = buttons.find((b) => "text" in b && b.text.includes("Very Long Workspace"));
+        assert.ok(longBtn && "callbackData" in longBtn);
+        assert.ok(
+            Buffer.byteLength(longBtn.callbackData, "utf8") <= 64,
+            `callback_data must be <= 64 bytes, got ${Buffer.byteLength(longBtn.callbackData, "utf8")}`,
+        );
+        assert.ok(longBtn.callbackData.startsWith("ws~"));
+
+        await bridge.processEvent({
+            kind: "callback_query",
+            callbackQueryId: "cb-long-ws",
+            from: alice,
+            chatId: "1001",
+            messageId: wsMenu.messageId,
+            threadId: null,
+            data: longBtn.callbackData,
+        });
+        assert.equal((await store.getDmPreference("1001"))?.activeWorkspaceId, longRemoteName);
+
+        // 4. ensureService failure on group wake and DM surfaces user-facing error instead of silent 👀 hang
+        failEnsureService = new HttpError(
+            502,
+            "daemon-exited",
+            "Bad Gateway",
+            "Your Plurnk workspace daemon exited during startup.",
+            { retryable: true },
+        );
+        await bridge.processEvent({
+            kind: "group_message",
+            group: { chatId: "-1001", title: "Superintelligence" },
+            sender: alice,
+            messageId: "30",
+            threadId: null,
+            topicTitle: null,
+            replyToMessageId: null,
+            dateSec: 1_700_000_020,
+            rawText: "@PlurnkDevBot hello?",
+            isMention: true,
+            isReplyToBot: false,
+            isCommand: false,
+            promptText: "hello?",
+        });
+        assert.equal(telegram.sent.at(-1)?.chatId, "-1001");
+        assert.equal(
+            telegram.sent.at(-1)?.text,
+            "Your Plurnk workspace daemon exited during startup.",
+        );
+        assert.equal(telegram.sent.at(-1)?.options?.replyToMessageId, "30");
+        assert.equal(errors.at(-1)?.stage, "group-service");
+
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: alice,
+            messageId: "31",
+            dateSec: 1_700_000_025,
+            text: "ping",
+        });
+        assert.equal(telegram.sent.at(-1)?.chatId, "1001");
+        assert.equal(
+            telegram.sent.at(-1)?.text,
+            "Your Plurnk workspace daemon exited during startup.",
+        );
+        assert.equal(errors.at(-1)?.stage, "dm-service");
     });
 });

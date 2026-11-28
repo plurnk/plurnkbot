@@ -74,7 +74,8 @@ export function buildWebSessionUrl(
     sessionName: string,
 ): string {
     const origin = publicOrigin.replace(/\/+$/u, "");
-    return `${origin}/~/${encodeURIComponent(workspaceId)}#${encodeURIComponent(sessionName)}`;
+    const encodedWorkspace = workspaceId.split("/").map(encodeURIComponent).join("/");
+    return `${origin}/~/${encodedWorkspace}#${encodeURIComponent(sessionName)}`;
 }
 
 export interface SingleServiceBackendOptions {
