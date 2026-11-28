@@ -1,0 +1,107 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { ConfigurationError } from "@plurnk/plurnk-meta";
+import { isValidWorkspaceId, readConfig } from "./Config.ts";
+
+describe("{§plurnkbot-configuration} Configuration boundary", () => {
+    it("{§plurnkbot-configuration} reads clean defaults from .env.defaults for single-user polling", () => {
+        const config = readConfig({
+            ...process.env,
+            PLURNKBOT_OWNER_TGIDS: "1001, 2002, 1001",
+            PLURNKBOT_BOT_HANDLE: "@my_local_bot",
+            TELEGRAM_BOT_TOKEN: "123456:secret-token",
+            PLURNK_AUTH_TOKEN: "plurnk-secret",
+            PLURNKBOT_MCP_TOKEN: "mcp-secret",
+        });
+
+        assert.equal(config.plurnkUrl, "http://127.0.0.1:1066");
+        assert.equal(config.plurnkPublicUrl, null);
+        assert.deepEqual(config.ownerTgids, ["1001", "2002"]);
+        assert.equal(config.botHandle, "my_local_bot");
+        assert.equal(config.transport, "polling");
+        assert.equal(config.pollTimeoutSec, 30);
+        assert.equal(config.pollDropPending, false);
+        assert.equal(config.mcpEnabled, false);
+        assert.equal(config.secrets.telegramBotToken, "123456:secret-token");
+        assert.equal(config.secrets.plurnkAuthToken, "plurnk-secret");
+        assert.equal(config.secrets.mcpToken, "mcp-secret");
+    });
+
+    it("{§plurnkbot-configuration} rejects invalid origins, handles, owner IDs, poll timeouts, and missing webhook origin", () => {
+        assert.throws(
+            () =>
+                readConfig({
+                    ...process.env,
+                    PLURNK_URL: "http://127.0.0.1:1066/trailing",
+                }),
+            ConfigurationError,
+        );
+        assert.throws(
+            () =>
+                readConfig({
+                    ...process.env,
+                    PLURNK_PUBLIC_URL: "ftp://example.com",
+                }),
+            ConfigurationError,
+        );
+        assert.throws(
+            () =>
+                readConfig({
+                    ...process.env,
+                    PLURNKBOT_OWNER_TGIDS: "not-a-number",
+                }),
+            ConfigurationError,
+        );
+        assert.throws(
+            () =>
+                readConfig({
+                    ...process.env,
+                    PLURNKBOT_BOT_HANDLE: "1bad",
+                }),
+            ConfigurationError,
+        );
+        assert.throws(
+            () =>
+                readConfig({
+                    ...process.env,
+                    PLURNKBOT_TRANSPORT: "sse",
+                }),
+            ConfigurationError,
+        );
+        assert.throws(
+            () =>
+                readConfig({
+                    ...process.env,
+                    PLURNKBOT_POLL_TIMEOUT_SEC: "99",
+                }),
+            ConfigurationError,
+        );
+        assert.throws(
+            () =>
+                readConfig({
+                    ...process.env,
+                    PLURNKBOT_TRANSPORT: "webhook",
+                    PLURNKBOT_PUBLIC_ORIGIN: "",
+                }),
+            ConfigurationError,
+        );
+        assert.throws(
+            () =>
+                readConfig({
+                    ...process.env,
+                    PLURNKBOT_PORT: "70000",
+                }),
+            ConfigurationError,
+        );
+    });
+
+    it("{§plurnkbot-configuration} validates workspace identifiers safely", () => {
+        assert.equal(isValidWorkspaceId("plurnkbot"), true);
+        assert.equal(isValidWorkspaceId("plurnk.web"), true);
+        assert.equal(isValidWorkspaceId("tg-100123"), true);
+        assert.equal(isValidWorkspaceId(""), false);
+        assert.equal(isValidWorkspaceId(".."), false);
+        assert.equal(isValidWorkspaceId("foo..bar"), false);
+        assert.equal(isValidWorkspaceId("bad/path"), false);
+    });
+});

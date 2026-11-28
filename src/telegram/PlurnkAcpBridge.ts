@@ -1,0 +1,1030 @@
+// {§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam}
+// ACP v2 + /notifications SSE bridge connecting Telegram chats to one or more plurnk-service daemons
+// with optional bearer authentication, live workspace/session discovery, and inline proposal gating.
+import { randomBytes } from "node:crypto";
+import { createHttpStream } from "@agentclientprotocol/sdk/experimental/http-client";
+import {
+    client as createAcpClient,
+    methods,
+    PROTOCOL_VERSION,
+    RequestError,
+    type ClientConnection,
+    type RequestPermissionResponse,
+} from "@agentclientprotocol/sdk/experimental/v2/unstable";
+import NotificationsClient, {
+    projectAgentReply,
+    type DaemonNotificationEnvelope,
+} from "./NotificationsClient.ts";
+
+const MAX_TRACKED_LOOPS_PER_TARGET = 256;
+
+export interface ExteriorActorPayload {
+    readonly id: string;
+    readonly handle?: string;
+    readonly name?: string;
+}
+
+export interface PlurnkTargetCoords {
+    readonly ownerTgid: string;
+    readonly origin: string;
+    readonly getAuthToken?: () => Promise<string | null>;
+}
+
+export interface RemoteWorkspaceSummary {
+    readonly id: number;
+    readonly name: string;
+    readonly projectRoot: string | null;
+    readonly projectLabel: string | null;
+}
+
+export interface RemoteSessionSummary {
+    readonly id: number;
+    readonly name: string;
+}
+
+export interface PromptSessionRequest extends PlurnkTargetCoords {
+    readonly workspaceId: string;
+    readonly workspacePath?: string;
+    readonly sessionName: string;
+    readonly actor: ExteriorActorPayload;
+    readonly text: string;
+    readonly messageId: string;
+    readonly replyToMessageId?: string;
+}
+
+export interface PromptSessionReceipt {
+    readonly messageId: string;
+    readonly loopId: number | null;
+    readonly acpSessionId: string;
+}
+
+export interface EntryAppendRequest extends PlurnkTargetCoords {
+    readonly workspaceId: string;
+    readonly workspacePath?: string;
+    readonly sessionName: string;
+    readonly entryUri: string;
+    readonly text: string;
+}
+
+export interface TranscriptReadRequest extends PlurnkTargetCoords {
+    readonly workspaceId: string;
+    readonly workspacePath?: string;
+    readonly sessionName: string;
+    readonly glob: string;
+    readonly maxBytes: number;
+}
+
+export interface CreateWorkspaceRequest extends PlurnkTargetCoords {
+    readonly name: string;
+    readonly projectRoot?: string;
+}
+
+export interface ListSessionsRequest extends PlurnkTargetCoords {
+    readonly workspaceId: string;
+}
+
+export interface AgentReplyEvent {
+    readonly ownerTgid: string;
+    readonly workspaceId: string;
+    readonly sessionName: string;
+    readonly text: string;
+    readonly op: "send" | "done" | "fail";
+    readonly replyToMessageId?: string;
+}
+
+export interface AgentProposalRequest {
+    readonly requestId: string;
+    readonly ownerTgid: string;
+    readonly workspaceId: string;
+    readonly sessionName: string;
+    readonly title: string;
+    readonly description: string;
+    readonly op: string | null;
+    readonly target: string | null;
+    readonly logEntryId: number | null;
+    readonly replyToMessageId?: string;
+    readonly signal: AbortSignal;
+    resolve(decision: "allow" | "reject"): boolean;
+}
+
+export interface AgentLoopStateEvent {
+    readonly ownerTgid: string;
+    readonly workspaceId: string;
+    readonly sessionName: string;
+    readonly state: "started" | "terminated";
+}
+
+export interface AcpBridgePort {
+    promptSession(request: PromptSessionRequest): Promise<PromptSessionReceipt>;
+    appendSessionEntry(request: EntryAppendRequest): Promise<void>;
+    readSessionTranscripts?(request: TranscriptReadRequest): Promise<Record<string, string>>;
+    listWorkspaces?(target: PlurnkTargetCoords): Promise<readonly RemoteWorkspaceSummary[]>;
+    createWorkspace?(request: CreateWorkspaceRequest): Promise<RemoteWorkspaceSummary>;
+    listSessions?(request: ListSessionsRequest): Promise<readonly RemoteSessionSummary[]>;
+    stopOwner(ownerTgid: string): Promise<void>;
+    stopAll(): Promise<void>;
+}
+
+export interface PlurnkAcpBridgeOptions {
+    readonly getAuthToken?: (ownerTgid: string) => Promise<string | null>;
+    readonly onReply: (reply: AgentReplyEvent) => Promise<void> | void;
+    readonly onProposal?: (proposal: AgentProposalRequest) => Promise<void> | void;
+    readonly onLoopState?: (event: AgentLoopStateEvent) => void;
+    readonly onError?: (ownerTgid: string, stage: string, error: unknown) => void;
+    readonly fetchImpl?: typeof globalThis.fetch;
+    readonly initialReconnectMs?: number;
+    readonly maxReconnectMs?: number;
+}
+
+interface BoundSession {
+    readonly workspaceId: number;
+    readonly workspaceName: string;
+    readonly sessionId: number;
+    readonly sessionName: string;
+    readonly acpSessionId: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+class ServiceConnection {
+    readonly #ownerTgid: string;
+    readonly #origin: string;
+    readonly #getAuthToken: (() => Promise<string | null>) | undefined;
+    readonly #fetchImpl: typeof globalThis.fetch;
+    readonly #onReply: PlurnkAcpBridgeOptions["onReply"];
+    readonly #onProposal: PlurnkAcpBridgeOptions["onProposal"];
+    readonly #onLoopState: PlurnkAcpBridgeOptions["onLoopState"];
+    readonly #onError: PlurnkAcpBridgeOptions["onError"];
+    readonly #notifications: NotificationsClient;
+    readonly #stopController = new AbortController();
+
+    readonly #workspaceIdToName = new Map<number, string>();
+    readonly #sessionByKey = new Map<string, BoundSession>();
+    readonly #sessionByAcpId = new Map<string, BoundSession>();
+    readonly #sessionIdToName = new Map<number, string>();
+    readonly #loopReplyTargets = new Map<string, string>();
+    readonly #ensureInFlight = new Map<string, Promise<BoundSession>>();
+
+    #connection: ClientConnection | null = null;
+    #connectInFlight: Promise<ClientConnection> | null = null;
+    #catalogInFlight: Promise<void> | null = null;
+    #stopped = false;
+
+    constructor(
+        ownerTgid: string,
+        origin: string,
+        getAuthToken: (() => Promise<string | null>) | undefined,
+        options: PlurnkAcpBridgeOptions,
+    ) {
+        this.#ownerTgid = ownerTgid;
+        this.#origin = origin.replace(/\/+$/u, "");
+        this.#getAuthToken = getAuthToken;
+        this.#fetchImpl = options.fetchImpl ?? globalThis.fetch;
+        this.#onReply = options.onReply;
+        this.#onProposal = options.onProposal;
+        this.#onLoopState = options.onLoopState;
+        this.#onError = options.onError;
+
+        this.#notifications = new NotificationsClient({
+            daemonOrigin: this.#origin,
+            ...(this.#getAuthToken !== undefined ? { getBearerToken: this.#getAuthToken } : {}),
+            fetchImpl: this.#fetchImpl,
+            ...(options.initialReconnectMs !== undefined
+                ? { initialReconnectMs: options.initialReconnectMs }
+                : {}),
+            ...(options.maxReconnectMs !== undefined
+                ? { maxReconnectMs: options.maxReconnectMs }
+                : {}),
+            onConnect: async () => {
+                await this.refreshCatalog().catch((err: unknown) => {
+                    this.#onError?.(this.#ownerTgid, "catalog-refresh", err);
+                });
+            },
+            onResync: async () => {
+                await this.refreshCatalog().catch((err: unknown) => {
+                    this.#onError?.(this.#ownerTgid, "catalog-resync", err);
+                });
+            },
+            onEvent: async (envelope) => {
+                await this.#handleNotification(envelope);
+            },
+            onError: (error) => {
+                this.#onError?.(this.#ownerTgid, "notifications", error);
+            },
+        });
+        this.#notifications.start();
+    }
+
+    get origin(): string {
+        return this.#origin;
+    }
+
+    async prompt(request: PromptSessionRequest): Promise<PromptSessionReceipt> {
+        await this.#notifications.waitUntilConnected(500);
+        const bound = await this.#ensureSession(
+            request.workspaceId,
+            request.workspacePath,
+            request.sessionName,
+        );
+        const conn = await this.#getConnection();
+        const response = await conn.agent.request(methods.agent.session.prompt, {
+            sessionId: bound.acpSessionId,
+            prompt: [{ type: "text", text: request.text }],
+            _meta: {
+                plurnk: {
+                    messageId: request.messageId,
+                    actor: request.actor,
+                },
+            },
+        });
+        const meta =
+            isRecord(response._meta) && isRecord(response._meta.plurnk)
+                ? response._meta.plurnk
+                : null;
+        const loopId = typeof meta?.loopId === "number" ? meta.loopId : null;
+        if (loopId !== null && request.replyToMessageId !== undefined) {
+            this.#trackLoopReply(
+                bound.workspaceName,
+                bound.sessionName,
+                loopId,
+                request.replyToMessageId,
+            );
+        }
+        return {
+            messageId:
+                typeof response.messageId === "string" && response.messageId.length > 0
+                    ? response.messageId
+                    : request.messageId,
+            loopId,
+            acpSessionId: bound.acpSessionId,
+        };
+    }
+
+    async appendSessionEntry(request: EntryAppendRequest): Promise<void> {
+        const bound = await this.#ensureSession(
+            request.workspaceId,
+            request.workspacePath,
+            request.sessionName,
+        );
+        const conn = await this.#getConnection();
+        const statement = `await plurnk.edit(${JSON.stringify({
+            path: request.entryUri,
+            range: "-1",
+            text: request.text,
+        })});\n`;
+        const outcome = await conn.agent.request<{
+            readonly results?: ReadonlyArray<{
+                readonly status?: unknown;
+                readonly problem?: { readonly detail?: unknown };
+            }>;
+        }>("_plurnk/action", {
+            kind: "op.exec",
+            workspaceId: bound.workspaceId,
+            workspace: bound.workspaceName,
+            session: bound.sessionName,
+            params: { text: statement },
+        });
+        const first = Array.isArray(outcome?.results) ? outcome.results[0] : undefined;
+        const status = typeof first?.status === "number" ? first.status : 0;
+        if (status !== 200 && status !== 201 && status !== 304) {
+            const detail =
+                typeof first?.problem?.detail === "string"
+                    ? first.problem.detail
+                    : `status ${status || "unknown"}`;
+            throw new Error(`Failed to append ${request.entryUri}: ${detail}`);
+        }
+    }
+
+    async readSessionTranscripts(
+        request: TranscriptReadRequest,
+    ): Promise<Record<string, string>> {
+        const bound = await this.#ensureSession(
+            request.workspaceId,
+            request.workspacePath,
+            request.sessionName,
+        );
+        const conn = await this.#getConnection();
+        const found = await conn.agent.request<{
+            readonly results?: ReadonlyArray<{
+                readonly status?: unknown;
+                readonly results?: unknown;
+            }>;
+        }>("_plurnk/action", {
+            kind: "op.exec",
+            workspaceId: bound.workspaceId,
+            workspace: bound.workspaceName,
+            session: bound.sessionName,
+            params: {
+                text: `await plurnk.find(${JSON.stringify({ path: request.glob })});\n`,
+            },
+        });
+        const first = Array.isArray(found?.results) ? found.results[0] : undefined;
+        if (first?.status !== 200 || !Array.isArray(first.results)) {
+            return {};
+        }
+
+        const paths: string[] = [];
+        for (const item of first.results) {
+            const candidate = Array.isArray(item) ? item[0] : item;
+            if (
+                isRecord(candidate) &&
+                typeof candidate.path === "string" &&
+                candidate.path.endsWith(".jsonl")
+            ) {
+                paths.push(candidate.path);
+            }
+        }
+        paths.sort();
+
+        const out: Record<string, string> = {};
+        let remainingBytes = request.maxBytes;
+        for (const target of paths) {
+            if (remainingBytes <= 0) break;
+            const readRes = await conn.agent.request<{
+                readonly status?: unknown;
+                readonly entry?: {
+                    readonly channels?: Readonly<Record<string, { readonly content?: unknown }>>;
+                } | null;
+            }>("_plurnk/action", {
+                kind: "entry.read",
+                workspaceId: bound.workspaceId,
+                workspace: bound.workspaceName,
+                session: bound.sessionName,
+                params: { target },
+            });
+            if (readRes?.status !== 200 || !isRecord(readRes.entry)) {
+                continue;
+            }
+            const channels = isRecord(readRes.entry.channels) ? readRes.entry.channels : null;
+            const bodyChannel =
+                channels !== null && isRecord(channels.body)
+                    ? channels.body
+                    : channels !== null && isRecord(channels[""])
+                      ? channels[""]
+                      : null;
+            const content = typeof bodyChannel?.content === "string" ? bodyChannel.content : null;
+            if (content === null) continue;
+
+            const size = Buffer.byteLength(content, "utf8");
+            if (size <= remainingBytes) {
+                const filename = target.slice(target.lastIndexOf("/") + 1);
+                if (filename.length > 0) {
+                    out[filename] = content;
+                    remainingBytes -= size;
+                }
+            }
+        }
+        return out;
+    }
+
+    async listWorkspaces(): Promise<readonly RemoteWorkspaceSummary[]> {
+        const conn = await this.#getConnection();
+        const res = await conn.agent.request<{ readonly workspaces?: unknown }>("_plurnk/action", {
+            kind: "workspace.list",
+            params: { archived: false },
+        });
+        if (!Array.isArray(res?.workspaces)) {
+            return [];
+        }
+        const out: RemoteWorkspaceSummary[] = [];
+        for (const item of res.workspaces) {
+            if (!isRecord(item)) continue;
+            if (typeof item.id !== "number" || typeof item.name !== "string" || item.name.length === 0) {
+                continue;
+            }
+            this.#workspaceIdToName.set(item.id, item.name);
+            out.push({
+                id: item.id,
+                name: item.name,
+                projectRoot: typeof item.projectRoot === "string" ? item.projectRoot : null,
+                projectLabel: typeof item.projectLabel === "string" ? item.projectLabel : null,
+            });
+        }
+        return out;
+    }
+
+    async createWorkspace(
+        name: string,
+        projectRoot?: string,
+    ): Promise<RemoteWorkspaceSummary> {
+        const conn = await this.#getConnection();
+        const res = await conn.agent.request<{
+            readonly workspaceId?: unknown;
+            readonly workspaceName?: unknown;
+            readonly projectRoot?: unknown;
+            readonly projectLabel?: unknown;
+        }>("_plurnk/action", {
+            kind: "workspace.create",
+            params: {
+                name,
+                ...(projectRoot !== undefined ? { projectRoot } : {}),
+            },
+        });
+        if (typeof res?.workspaceId !== "number" || typeof res?.workspaceName !== "string") {
+            throw new Error(`Plurnk workspace.create for ${name} returned incomplete metadata.`);
+        }
+        this.#workspaceIdToName.set(res.workspaceId, res.workspaceName);
+        return {
+            id: res.workspaceId,
+            name: res.workspaceName,
+            projectRoot: typeof res.projectRoot === "string" ? res.projectRoot : null,
+            projectLabel: typeof res.projectLabel === "string" ? res.projectLabel : null,
+        };
+    }
+
+    async listSessions(workspaceName: string): Promise<readonly RemoteSessionSummary[]> {
+        const conn = await this.#getConnection();
+        const res = await conn.agent.request<{ readonly sessions?: unknown }>("_plurnk/action", {
+            kind: "workspace.sessions",
+            workspace: workspaceName,
+            params: { archived: false },
+        });
+        if (!Array.isArray(res?.sessions)) {
+            return [];
+        }
+        const out: RemoteSessionSummary[] = [];
+        for (const item of res.sessions) {
+            if (!isRecord(item)) continue;
+            if (typeof item.id !== "number" || typeof item.name !== "string" || item.name.length === 0) {
+                continue;
+            }
+            out.push({ id: item.id, name: item.name });
+        }
+        return out;
+    }
+
+    async refreshCatalog(): Promise<void> {
+        if (this.#catalogInFlight !== null) {
+            return await this.#catalogInFlight;
+        }
+        const task = this.#loadCatalog().finally(() => {
+            this.#catalogInFlight = null;
+        });
+        this.#catalogInFlight = task;
+        return await task;
+    }
+
+    async stop(): Promise<void> {
+        this.#stopped = true;
+        this.#stopController.abort();
+        await this.#notifications.stop();
+        const conn = this.#connection;
+        this.#connection = null;
+        this.#connectInFlight = null;
+        if (conn !== null) {
+            conn.close();
+            await conn.closed.catch(() => undefined);
+        }
+        this.#loopReplyTargets.clear();
+    }
+
+    async #loadCatalog(): Promise<void> {
+        const conn = await this.#getConnection();
+        const listed = await conn.agent.request(methods.agent.session.list, {});
+        const meta =
+            isRecord(listed._meta) && isRecord(listed._meta.plurnk) ? listed._meta.plurnk : null;
+        if (meta !== null && Array.isArray(meta.workspaces)) {
+            for (const ws of meta.workspaces) {
+                if (isRecord(ws) && typeof ws.id === "number" && typeof ws.name === "string") {
+                    this.#workspaceIdToName.set(ws.id, ws.name);
+                }
+            }
+        }
+        for (const info of listed.sessions) {
+            const sessionMeta =
+                isRecord(info._meta) && isRecord(info._meta.plurnk) ? info._meta.plurnk : null;
+            if (sessionMeta === null) continue;
+            if (
+                typeof sessionMeta.workspaceId === "number" &&
+                typeof sessionMeta.workspaceName === "string" &&
+                typeof sessionMeta.sessionId === "number" &&
+                typeof sessionMeta.sessionName === "string"
+            ) {
+                this.#recordSession({
+                    workspaceId: sessionMeta.workspaceId,
+                    workspaceName: sessionMeta.workspaceName,
+                    sessionId: sessionMeta.sessionId,
+                    sessionName: sessionMeta.sessionName,
+                    acpSessionId: info.sessionId,
+                });
+            }
+        }
+    }
+
+    async #ensureSession(
+        workspaceName: string,
+        workspacePath: string | undefined,
+        sessionName: string,
+    ): Promise<BoundSession> {
+        const key = `${workspaceName}#${sessionName}`;
+        const existing = this.#sessionByKey.get(key);
+        if (existing !== undefined) {
+            return existing;
+        }
+        const pending = this.#ensureInFlight.get(key);
+        if (pending !== undefined) {
+            return await pending;
+        }
+        const task = this.#createOrBindSession(workspaceName, workspacePath, sessionName).finally(
+            () => {
+                this.#ensureInFlight.delete(key);
+            },
+        );
+        this.#ensureInFlight.set(key, task);
+        return await task;
+    }
+
+    async #createOrBindSession(
+        workspaceName: string,
+        workspacePath: string | undefined,
+        sessionName: string,
+    ): Promise<BoundSession> {
+        const conn = await this.#getConnection();
+        const created = await conn.agent.request(methods.agent.session.new, {
+            cwd: workspacePath ?? "/",
+            _meta: {
+                plurnk: {
+                    workspaceName,
+                    sessionName,
+                    ...(workspacePath !== undefined ? { projectRoot: workspacePath } : {}),
+                    interactive: false,
+                },
+            },
+        });
+        const meta =
+            isRecord(created._meta) && isRecord(created._meta.plurnk) ? created._meta.plurnk : null;
+        const workspaceMeta = meta !== null && isRecord(meta.workspace) ? meta.workspace : null;
+        const sessionMeta = meta !== null && isRecord(meta.session) ? meta.session : null;
+
+        const hashIdx = created.sessionId.indexOf("#");
+        const parsedWsId = hashIdx > 0 ? Number(created.sessionId.slice(0, hashIdx)) : Number.NaN;
+        const workspaceId =
+            typeof workspaceMeta?.id === "number"
+                ? workspaceMeta.id
+                : Number.isSafeInteger(parsedWsId) && parsedWsId > 0
+                  ? parsedWsId
+                  : null;
+        const resolvedWorkspaceName =
+            typeof workspaceMeta?.name === "string" && workspaceMeta.name.length > 0
+                ? workspaceMeta.name
+                : workspaceName;
+        const sessionId =
+            typeof sessionMeta?.id === "number"
+                ? sessionMeta.id
+                : typeof meta?.sessionId === "number"
+                  ? meta.sessionId
+                  : null;
+        const resolvedSessionName =
+            typeof sessionMeta?.name === "string" && sessionMeta.name.length > 0
+                ? sessionMeta.name
+                : sessionName;
+
+        if (workspaceId === null || sessionId === null) {
+            throw new Error(
+                `Plurnk session/new response for ${workspaceName}#${sessionName} omitted workspace/session IDs.`,
+            );
+        }
+
+        const bound: BoundSession = {
+            workspaceId,
+            workspaceName: resolvedWorkspaceName,
+            sessionId,
+            sessionName: resolvedSessionName,
+            acpSessionId: created.sessionId,
+        };
+        this.#recordSession(bound);
+        return bound;
+    }
+
+    async #getConnection(): Promise<ClientConnection> {
+        if (this.#stopped) {
+            throw new Error(`PlurnkAcpBridge for ${this.#ownerTgid} has been stopped.`);
+        }
+        if (this.#connection !== null && !this.#connection.signal.aborted) {
+            return this.#connection;
+        }
+        if (this.#connectInFlight !== null) {
+            return await this.#connectInFlight;
+        }
+        const task = this.#openConnection().finally(() => {
+            this.#connectInFlight = null;
+        });
+        this.#connectInFlight = task;
+        return await task;
+    }
+
+    async #openConnection(): Promise<ClientConnection> {
+        const authenticatedFetch: typeof globalThis.fetch = async (input, init) => {
+            const bearerToken =
+                this.#getAuthToken !== undefined ? await this.#getAuthToken() : null;
+            if (bearerToken === null || bearerToken.length === 0) {
+                return await this.#fetchImpl(input, init);
+            }
+            const headers = new Headers(init?.headers);
+            headers.set("Authorization", `Bearer ${bearerToken}`);
+            return await this.#fetchImpl(input, { ...init, headers });
+        };
+
+        const stream = createHttpStream(`${this.#origin}/acp`, {
+            fetch: authenticatedFetch,
+            cookies: "omit",
+        });
+
+        const app = createAcpClient().onConnect((conn) => {
+            void conn.agent.request(methods.agent.initialize, {
+                protocolVersion: PROTOCOL_VERSION,
+                info: { name: "plurnkbot", version: "0.1.0" },
+                capabilities: {},
+            });
+        });
+
+        // Race session/requestPermission natively alongside plurnk-web via plurnk-acp's GateTracker.
+        if (this.#onProposal !== undefined) {
+            const onProposal = this.#onProposal;
+            app.onRequest(
+                methods.client.session.requestPermission,
+                async ({ params, signal }): Promise<RequestPermissionResponse> => {
+                    const allowOption = params.options.find((opt) => opt.kind === "allow_once");
+                    const rejectOption = params.options.find((opt) => opt.kind === "reject_once");
+                    if (allowOption === undefined || rejectOption === undefined) {
+                        throw RequestError.methodNotFound(methods.client.session.requestPermission);
+                    }
+
+                    const resolvedSession = await this.#resolveSessionFromAcpId(params.sessionId);
+                    if (resolvedSession === null) {
+                        throw RequestError.methodNotFound(methods.client.session.requestPermission);
+                    }
+
+                    const plurnkMeta =
+                        isRecord(params._meta) && isRecord(params._meta.plurnk)
+                            ? params._meta.plurnk
+                            : null;
+                    const proposalMeta =
+                        plurnkMeta !== null && isRecord(plurnkMeta.proposal)
+                            ? plurnkMeta.proposal
+                            : null;
+                    const op = typeof proposalMeta?.op === "string" ? proposalMeta.op : null;
+                    const logEntryId =
+                        typeof proposalMeta?.logEntryId === "number"
+                            ? proposalMeta.logEntryId
+                            : null;
+                    const loopId =
+                        typeof proposalMeta?.loopId === "number" ? proposalMeta.loopId : null;
+                    let target: string | null = null;
+                    if (proposalMeta !== null && isRecord(proposalMeta.target)) {
+                        if (typeof proposalMeta.target.pathname === "string") {
+                            target = proposalMeta.target.pathname;
+                        } else if (typeof proposalMeta.target.scheme === "string") {
+                            target = proposalMeta.target.scheme;
+                        }
+                    } else if (
+                        proposalMeta !== null &&
+                        isRecord(proposalMeta.attrs) &&
+                        typeof proposalMeta.attrs.path === "string"
+                    ) {
+                        target = proposalMeta.attrs.path;
+                    }
+
+                    const replyToMessageId =
+                        loopId !== null
+                            ? this.#loopReplyTargets.get(
+                                  `${resolvedSession.workspaceName}#${resolvedSession.sessionName}:${loopId}`,
+                              )
+                            : undefined;
+
+                    const combined = new AbortController();
+                    const abortCombined = (): void => {
+                        if (!combined.signal.aborted) {
+                            combined.abort();
+                        }
+                    };
+                    if (signal.aborted || this.#stopController.signal.aborted) {
+                        throw RequestError.methodNotFound(methods.client.session.requestPermission);
+                    }
+                    signal.addEventListener("abort", abortCombined, { once: true });
+                    this.#stopController.signal.addEventListener("abort", abortCombined, {
+                        once: true,
+                    });
+
+                    const requestId = randomBytes(12).toString("base64url");
+                    return await new Promise<RequestPermissionResponse>((resolvePromise, rejectPromise) => {
+                        let settled = false;
+                        const cleanup = (): void => {
+                            signal.removeEventListener("abort", abortCombined);
+                            this.#stopController.signal.removeEventListener("abort", abortCombined);
+                            combined.signal.removeEventListener("abort", onAbort);
+                        };
+                        const onAbort = (): void => {
+                            if (settled) return;
+                            settled = true;
+                            cleanup();
+                            rejectPromise(
+                                RequestError.methodNotFound(
+                                    methods.client.session.requestPermission,
+                                ),
+                            );
+                        };
+                        combined.signal.addEventListener("abort", onAbort, { once: true });
+
+                        const proposal: AgentProposalRequest = {
+                            requestId,
+                            ownerTgid: this.#ownerTgid,
+                            workspaceId: resolvedSession.workspaceName,
+                            sessionName: resolvedSession.sessionName,
+                            title:
+                                typeof params.title === "string" && params.title.trim().length > 0
+                                    ? params.title.trim()
+                                    : (op ?? "Pending action"),
+                            description:
+                                typeof params.description === "string"
+                                    ? params.description.trim()
+                                    : "",
+                            op,
+                            target,
+                            logEntryId,
+                            ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
+                            signal: combined.signal,
+                            resolve: (decision: "allow" | "reject"): boolean => {
+                                if (settled || combined.signal.aborted) return false;
+                                settled = true;
+                                cleanup();
+                                resolvePromise({
+                                    outcome: {
+                                        outcome: "selected",
+                                        optionId:
+                                            decision === "allow"
+                                                ? allowOption.optionId
+                                                : rejectOption.optionId,
+                                    },
+                                });
+                                return true;
+                            },
+                        };
+
+                        void Promise.resolve(onProposal(proposal)).catch((error: unknown) => {
+                            this.#onError?.(this.#ownerTgid, "proposal-delivery", error);
+                            if (settled) return;
+                            settled = true;
+                            cleanup();
+                            // Never auto-reject on delivery error; leave the gate open in plurnk-web.
+                            rejectPromise(
+                                RequestError.methodNotFound(
+                                    methods.client.session.requestPermission,
+                                ),
+                            );
+                        });
+                    });
+                },
+            );
+        }
+
+        const conn = app.connect(stream);
+        try {
+            await conn.initialized;
+        } catch (error) {
+            conn.close();
+            throw error;
+        }
+        if (this.#stopped) {
+            conn.close();
+            throw new Error(`PlurnkAcpBridge for ${this.#ownerTgid} stopped during initialization.`);
+        }
+        this.#connection = conn;
+        void conn.closed.finally(() => {
+            if (this.#connection === conn) {
+                this.#connection = null;
+            }
+        });
+        return conn;
+    }
+
+    async #handleNotification(envelope: DaemonNotificationEnvelope): Promise<void> {
+        if (envelope.event === "workspace/created" && isRecord(envelope.data)) {
+            if (
+                typeof envelope.data.id === "number" &&
+                typeof envelope.data.name === "string" &&
+                envelope.data.name.length > 0
+            ) {
+                this.#workspaceIdToName.set(envelope.data.id, envelope.data.name);
+            }
+            return;
+        }
+
+        if (envelope.event === "session/created" && isRecord(envelope.data)) {
+            if (
+                typeof envelope.data.workspaceId === "number" &&
+                typeof envelope.data.workspaceName === "string" &&
+                typeof envelope.data.id === "number" &&
+                typeof envelope.data.name === "string"
+            ) {
+                this.#recordSession({
+                    workspaceId: envelope.data.workspaceId,
+                    workspaceName: envelope.data.workspaceName,
+                    sessionId: envelope.data.id,
+                    sessionName: envelope.data.name,
+                    acpSessionId: `${envelope.data.workspaceId}#${envelope.data.name}`,
+                });
+            }
+            return;
+        }
+
+        if (envelope.workspaceId === null) return;
+
+        if (envelope.event === "log/entry" && isRecord(envelope.data)) {
+            const reply = projectAgentReply(envelope.data.entry);
+            if (reply === null) return;
+
+            let workspaceName = this.#workspaceIdToName.get(envelope.workspaceId);
+            if (workspaceName === undefined) {
+                await this.refreshCatalog().catch(() => undefined);
+                workspaceName = this.#workspaceIdToName.get(envelope.workspaceId);
+            }
+            if (workspaceName === undefined) return;
+
+            const replyKey = `${workspaceName}#${reply.sessionName}:${reply.loopId}`;
+            const replyToMessageId = this.#loopReplyTargets.get(replyKey);
+            try {
+                await this.#onReply({
+                    ownerTgid: this.#ownerTgid,
+                    workspaceId: workspaceName,
+                    sessionName: reply.sessionName,
+                    text: reply.text,
+                    op: reply.op,
+                    ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
+                });
+            } catch (error) {
+                this.#onError?.(this.#ownerTgid, "reply-delivery", error);
+            }
+            return;
+        }
+
+        if (
+            (envelope.event === "loop/started" || envelope.event === "loop/terminated") &&
+            isRecord(envelope.data)
+        ) {
+            let workspaceName = this.#workspaceIdToName.get(envelope.workspaceId);
+            if (workspaceName === undefined) {
+                await this.refreshCatalog().catch(() => undefined);
+                workspaceName = this.#workspaceIdToName.get(envelope.workspaceId);
+            }
+            const rawSessionName =
+                typeof envelope.data.sessionName === "string" && envelope.data.sessionName.length > 0
+                    ? envelope.data.sessionName
+                    : envelope.sessionId !== null
+                      ? this.#sessionIdToName.get(envelope.sessionId)
+                      : undefined;
+            if (workspaceName !== undefined && rawSessionName !== undefined) {
+                this.#onLoopState?.({
+                    ownerTgid: this.#ownerTgid,
+                    workspaceId: workspaceName,
+                    sessionName: rawSessionName,
+                    state: envelope.event === "loop/started" ? "started" : "terminated",
+                });
+            }
+            if (
+                envelope.event === "loop/terminated" &&
+                typeof envelope.data.loopId === "number" &&
+                workspaceName !== undefined
+            ) {
+                const suffix = `:${envelope.data.loopId}`;
+                for (const key of this.#loopReplyTargets.keys()) {
+                    if (key.startsWith(`${workspaceName}#`) && key.endsWith(suffix)) {
+                        this.#loopReplyTargets.delete(key);
+                    }
+                }
+            }
+        }
+    }
+
+    async #resolveSessionFromAcpId(
+        acpSessionId: string,
+    ): Promise<{ readonly workspaceName: string; readonly sessionName: string } | null> {
+        const direct = this.#sessionByAcpId.get(acpSessionId);
+        if (direct !== undefined) {
+            return { workspaceName: direct.workspaceName, sessionName: direct.sessionName };
+        }
+        const hashIdx = acpSessionId.indexOf("#");
+        if (hashIdx <= 0 || hashIdx >= acpSessionId.length - 1) {
+            return null;
+        }
+        const wsIdNum = Number(acpSessionId.slice(0, hashIdx));
+        const sessionName = acpSessionId.slice(hashIdx + 1);
+        if (!Number.isSafeInteger(wsIdNum) || wsIdNum <= 0) {
+            return null;
+        }
+        let workspaceName = this.#workspaceIdToName.get(wsIdNum);
+        if (workspaceName === undefined) {
+            await this.refreshCatalog().catch(() => undefined);
+            workspaceName = this.#workspaceIdToName.get(wsIdNum);
+        }
+        if (workspaceName === undefined) {
+            return null;
+        }
+        return { workspaceName, sessionName };
+    }
+
+    #recordSession(bound: BoundSession): void {
+        this.#workspaceIdToName.set(bound.workspaceId, bound.workspaceName);
+        this.#sessionByKey.set(`${bound.workspaceName}#${bound.sessionName}`, bound);
+        this.#sessionByAcpId.set(bound.acpSessionId, bound);
+        this.#sessionIdToName.set(bound.sessionId, bound.sessionName);
+    }
+
+    #trackLoopReply(
+        workspaceName: string,
+        sessionName: string,
+        loopId: number,
+        replyToMessageId: string,
+    ): void {
+        const key = `${workspaceName}#${sessionName}:${loopId}`;
+        this.#loopReplyTargets.delete(key);
+        this.#loopReplyTargets.set(key, replyToMessageId);
+        if (this.#loopReplyTargets.size > MAX_TRACKED_LOOPS_PER_TARGET) {
+            const oldest = this.#loopReplyTargets.keys().next().value;
+            if (oldest !== undefined) {
+                this.#loopReplyTargets.delete(oldest);
+            }
+        }
+    }
+}
+
+export default class PlurnkAcpBridge implements AcpBridgePort {
+    readonly #options: PlurnkAcpBridgeOptions;
+    readonly #connections = new Map<string, ServiceConnection>();
+
+    constructor(options: PlurnkAcpBridgeOptions) {
+        this.#options = options;
+    }
+
+    async promptSession(request: PromptSessionRequest): Promise<PromptSessionReceipt> {
+        const conn = await this.#getOrCreateConnection(request);
+        return await conn.prompt(request);
+    }
+
+    async appendSessionEntry(request: EntryAppendRequest): Promise<void> {
+        const conn = await this.#getOrCreateConnection(request);
+        await conn.appendSessionEntry(request);
+    }
+
+    async readSessionTranscripts(
+        request: TranscriptReadRequest,
+    ): Promise<Record<string, string>> {
+        const conn = await this.#getOrCreateConnection(request);
+        return await conn.readSessionTranscripts(request);
+    }
+
+    async listWorkspaces(target: PlurnkTargetCoords): Promise<readonly RemoteWorkspaceSummary[]> {
+        const conn = await this.#getOrCreateConnection(target);
+        return await conn.listWorkspaces();
+    }
+
+    async createWorkspace(request: CreateWorkspaceRequest): Promise<RemoteWorkspaceSummary> {
+        const conn = await this.#getOrCreateConnection(request);
+        return await conn.createWorkspace(request.name, request.projectRoot);
+    }
+
+    async listSessions(request: ListSessionsRequest): Promise<readonly RemoteSessionSummary[]> {
+        const conn = await this.#getOrCreateConnection(request);
+        return await conn.listSessions(request.workspaceId);
+    }
+
+    async #getOrCreateConnection(target: PlurnkTargetCoords): Promise<ServiceConnection> {
+        const normalizedOrigin = target.origin.replace(/\/+$/u, "");
+        let conn = this.#connections.get(target.ownerTgid);
+        if (conn !== undefined && conn.origin !== normalizedOrigin) {
+            await conn.stop();
+            this.#connections.delete(target.ownerTgid);
+            conn = undefined;
+        }
+        if (conn === undefined) {
+            const authFn =
+                target.getAuthToken ??
+                (this.#options.getAuthToken !== undefined
+                    ? () => this.#options.getAuthToken!(target.ownerTgid)
+                    : undefined);
+            conn = new ServiceConnection(
+                target.ownerTgid,
+                normalizedOrigin,
+                authFn,
+                this.#options,
+            );
+            this.#connections.set(target.ownerTgid, conn);
+        }
+        return conn;
+    }
+
+    async stopOwner(ownerTgid: string): Promise<void> {
+        const conn = this.#connections.get(ownerTgid);
+        if (conn === undefined) return;
+        this.#connections.delete(ownerTgid);
+        await conn.stop();
+    }
+
+    async stopAll(): Promise<void> {
+        const connections = [...this.#connections.values()];
+        this.#connections.clear();
+        await Promise.allSettled(connections.map((conn) => conn.stop()));
+    }
+}

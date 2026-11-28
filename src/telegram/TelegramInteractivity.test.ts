@@ -1,0 +1,603 @@
+import assert from "node:assert/strict";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { describe, it } from "node:test";
+import { createNodeHttpHandler } from "@agentclientprotocol/sdk/experimental/node";
+import { AcpServer } from "@agentclientprotocol/sdk/experimental/server";
+import {
+    agent as createAcpAgent,
+    methods,
+    PROTOCOL_VERSION,
+    type AgentConnection,
+} from "@agentclientprotocol/sdk/experimental/v2/unstable";
+import { readConfig } from "../Config.ts";
+import Plurnkbot from "../Plurnkbot.ts";
+import PlurnkAcpBridge, {
+    type AcpBridgePort,
+    type EntryAppendRequest,
+    type PromptSessionReceipt,
+    type PromptSessionRequest,
+} from "./PlurnkAcpBridge.ts";
+import { SingleServiceBackend } from "./PlurnkBackend.ts";
+import TelegramBridge, {
+    DEFAULT_GROUP_BOT_COMMANDS,
+    DEFAULT_PRIVATE_BOT_COMMANDS,
+    GROUP_SESSION_NAME,
+    sessionNameForThread,
+} from "./TelegramBridge.ts";
+import TelegramClient, {
+    TELEGRAM_WEBHOOK_PATH,
+    type TelegramBotCommand,
+    type TelegramCallbackAnswerOptions,
+    type TelegramChatActionOptions,
+    type TelegramChatRole,
+    type TelegramCommandScope,
+    type TelegramEditOptions,
+    type TelegramInboundEvent,
+    type TelegramParticipant,
+    type TelegramSendOptions,
+    type TelegramTransport,
+} from "./TelegramClient.ts";
+import { markdownToTelegramHtml } from "./TelegramFormatting.ts";
+import { SqliteTelegramStateStore } from "./TelegramStateStore.ts";
+
+class InteractiveMockTelegram implements TelegramTransport {
+    readonly #parser: TelegramClient;
+    readonly roles = new Map<string, TelegramChatRole | null>();
+    readonly sent: Array<{
+        readonly messageId: string;
+        readonly chatId: string;
+        readonly text: string;
+        readonly options?: TelegramSendOptions;
+    }> = [];
+    readonly edits: Array<{
+        readonly chatId: string;
+        readonly messageId: string;
+        readonly text: string;
+        readonly options?: TelegramEditOptions;
+    }> = [];
+    readonly answers: Array<{
+        readonly callbackQueryId: string;
+        readonly options?: TelegramCallbackAnswerOptions;
+    }> = [];
+    readonly actions: Array<{
+        readonly chatId: string;
+        readonly action: string;
+        readonly options?: TelegramChatActionOptions;
+    }> = [];
+    readonly reactions: Array<{
+        readonly chatId: string;
+        readonly messageId: string;
+        readonly emoji: string;
+    }> = [];
+    readonly webhooks: string[] = [];
+    readonly commands: Array<{
+        readonly commands: readonly TelegramBotCommand[];
+        readonly scope?: TelegramCommandScope;
+    }> = [];
+    #nextId = 500;
+
+    constructor(botToken = "test-bot-token", publicOrigin = "https://bot.example.com") {
+        this.#parser = new TelegramClient({
+            apiOrigin: "https://api.telegram.org",
+            botToken,
+            botHandle: "plurnkbot",
+            publicOrigin,
+        });
+    }
+
+    get webhookSecret(): string {
+        return this.#parser.webhookSecret;
+    }
+    verifyWebhookSecret(suppliedToken: string | undefined): void {
+        this.#parser.verifyWebhookSecret(suppliedToken);
+    }
+    async registerWebhook(webhookUrl: string): Promise<void> {
+        this.webhooks.push(webhookUrl);
+    }
+    async registerCommands(
+        commands: readonly TelegramBotCommand[],
+        scope?: TelegramCommandScope,
+    ): Promise<void> {
+        this.commands.push({ commands, ...(scope === undefined ? {} : { scope }) });
+    }
+    parseUpdate(payload: unknown): readonly TelegramInboundEvent[] {
+        return this.#parser.parseUpdate(payload);
+    }
+    async getChatMember(chatId: string, tgid: string): Promise<TelegramChatRole | null> {
+        return this.roles.get(`${chatId}:${tgid}`) ?? null;
+    }
+    async listChatAdministrators(): Promise<readonly TelegramParticipant[]> {
+        return [];
+    }
+    async sendMessage(
+        chatId: string,
+        text: string,
+        options?: TelegramSendOptions,
+    ): Promise<string | null> {
+        this.#nextId += 1;
+        const messageId = String(this.#nextId);
+        this.sent.push({
+            messageId,
+            chatId,
+            text,
+            ...(options === undefined ? {} : { options }),
+        });
+        return messageId;
+    }
+    async editMessageText(
+        chatId: string,
+        messageId: string,
+        text: string,
+        options?: TelegramEditOptions,
+    ): Promise<void> {
+        this.edits.push({
+            chatId,
+            messageId,
+            text,
+            ...(options === undefined ? {} : { options }),
+        });
+    }
+    async answerCallbackQuery(
+        callbackQueryId: string,
+        options?: TelegramCallbackAnswerOptions,
+    ): Promise<void> {
+        this.answers.push({
+            callbackQueryId,
+            ...(options === undefined ? {} : { options }),
+        });
+    }
+    async sendChatAction(
+        chatId: string,
+        action: "typing",
+        options?: TelegramChatActionOptions,
+    ): Promise<void> {
+        this.actions.push({ chatId, action, ...(options === undefined ? {} : { options }) });
+    }
+    async setMessageReaction(chatId: string, messageId: string, emoji: string): Promise<void> {
+        this.reactions.push({ chatId, messageId, emoji });
+    }
+}
+
+class RecordingBridge implements AcpBridgePort {
+    readonly prompts: PromptSessionRequest[] = [];
+    readonly appends: EntryAppendRequest[] = [];
+    async promptSession(request: PromptSessionRequest): Promise<PromptSessionReceipt> {
+        this.prompts.push(request);
+        return {
+            messageId: request.messageId,
+            loopId: this.prompts.length,
+            acpSessionId: `1#${request.sessionName}`,
+        };
+    }
+    async appendSessionEntry(request: EntryAppendRequest): Promise<void> {
+        this.appends.push(request);
+    }
+    async stopOwner(): Promise<void> {}
+    async stopAll(): Promise<void> {}
+}
+
+describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting, Forum Topics, inline proposals, typing, and HTTPS deep-link gating", () => {
+    it("{§plurnkbot-telegram-bridge} renders Markdown safely to Telegram HTML and falls back to plain text on HTTP 400 entity parse errors", async () => {
+        const md = [
+            "## Deploy **Status**",
+            "Hello @alice_dev — see `foo_bar` & <script>alert(1)</script>!",
+            "> Line 1",
+            "> Line 2 with *italic* and ~~old~~ and [docs](https://example.com/docs?a=1&b=2)",
+            "```ts",
+            "const x = a < b && c > d;",
+            "```",
+        ].join("\n");
+        const html = markdownToTelegramHtml(md);
+        assert.match(html, /<b>Deploy <b>Status<\/b><\/b>/u);
+        assert.ok(html.includes("@alice_dev"), "snake_case handles must never italicize");
+        assert.ok(html.includes("<code>foo_bar</code>"));
+        assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert.ok(html.includes("<blockquote>Line 1\nLine 2 with <i>italic</i> and <s>old</s>"));
+        assert.ok(html.includes('<a href="https://example.com/docs?a=1&amp;b=2">docs</a>'));
+        assert.ok(
+            html.includes(
+                '<pre><code class="language-ts">const x = a &lt; b &amp;&amp; c &gt; d;</code></pre>',
+            ),
+        );
+
+        const calls: Array<{ method: string; body: Record<string, unknown> }> = [];
+        let failFirstSend = true;
+        const client = new TelegramClient({
+            apiOrigin: "https://api.telegram.test",
+            botToken: "123:secret",
+            botHandle: "plurnkbot",
+            publicOrigin: "https://bot.example.com",
+            fetchImpl: async (input, init) => {
+                const url = String(input);
+                const method = url.slice(url.lastIndexOf("/") + 1);
+                const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+                calls.push({ method, body });
+                if (method === "sendMessage" && failFirstSend) {
+                    failFirstSend = false;
+                    return new Response(
+                        JSON.stringify({
+                            ok: false,
+                            description: "Bad Request: can't parse entities: Can't find end of entity",
+                        }),
+                        { status: 400, headers: { "Content-Type": "application/json" } },
+                    );
+                }
+                return new Response(JSON.stringify({ ok: true, result: { message_id: 901 } }), {
+                    status: 200,
+                    headers: { "Content-Type": "application/json" },
+                });
+            },
+        });
+
+        const msgId = await client.sendMessage("1001", "**Hello** world", { format: "markdown" });
+        assert.equal(msgId, "901");
+        assert.equal(calls.length, 2);
+        assert.equal(calls[0].body.parse_mode, "HTML");
+        assert.equal(calls[1].body.parse_mode, undefined);
+    });
+
+    it("{§plurnkbot-telegram-bridge} maps Forum Topics to #topic-<T> sessions, ignores implicit topic-root replies, registers commands, and respects local-only Review-in-Web omission", async (t) => {
+        const telegram = new InteractiveMockTelegram();
+        telegram.roles.set("-100555:1001", "admin");
+        const acpBridge = new RecordingBridge();
+
+        const config = readConfig({
+            ...process.env,
+            PLURNKBOT_HOST: "127.0.0.1",
+            PLURNKBOT_PORT: "0",
+            PLURNKBOT_DB_PATH: ":memory:",
+            PLURNKBOT_BOT_HANDLE: "plurnkbot",
+            PLURNKBOT_OWNER_TGIDS: "1001",
+            PLURNKBOT_TRANSPORT: "webhook",
+            PLURNKBOT_PUBLIC_ORIGIN: "https://bot.example.com",
+            PLURNK_PUBLIC_URL: "",
+        });
+
+        const app = new Plurnkbot({ config, telegram, acpBridge });
+        const summary = await app.start();
+        t.after(() => app.stop());
+
+        assert.equal(telegram.commands.length, 2);
+        assert.deepEqual(telegram.commands[0].commands, DEFAULT_PRIVATE_BOT_COMMANDS);
+        assert.deepEqual(telegram.commands[1].commands, DEFAULT_GROUP_BOT_COMMANDS);
+
+        const postUpdate = async (payload: unknown): Promise<void> => {
+            const res = await fetch(`${summary.httpUrl}${TELEGRAM_WEBHOOK_PATH}`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-Telegram-Bot-Api-Secret-Token": telegram.webhookSecret,
+                },
+                body: JSON.stringify(payload),
+            });
+            assert.equal(res.status, 200);
+        };
+
+        await postUpdate({
+            update_id: 1,
+            my_chat_member: {
+                chat: { id: -100555, type: "supergroup", title: "Dev Forum" },
+                from: { id: 1001, is_bot: false, first_name: "Alice", username: "alice" },
+                new_chat_member: {
+                    status: "member",
+                    user: { id: 999, is_bot: true, first_name: "Plurnkbot", username: "plurnkbot" },
+                },
+            },
+        });
+        await app.telegramBridge.drain();
+
+        // Untagged message inside topic 42 with implicit topic-root reply authored by bot must NOT wake
+        await postUpdate({
+            update_id: 2,
+            message: {
+                message_id: 10,
+                message_thread_id: 42,
+                is_topic_message: true,
+                date: 1_700_000_000,
+                from: { id: 2002, is_bot: false, first_name: "Bob", username: "bob" },
+                chat: { id: -100555, type: "supergroup", title: "Dev Forum" },
+                text: "Deploying candidate build now",
+                reply_to_message: {
+                    message_id: 42,
+                    from: { id: 999, is_bot: true, first_name: "Plurnkbot", username: "plurnkbot" },
+                    forum_topic_created: { name: "Release 2.0" },
+                },
+            },
+        });
+        await app.telegramBridge.drain();
+        assert.equal(acpBridge.prompts.length, 0);
+
+        // Tagged message in topic 42 wakes #topic-42 with topic title + typing + 👀
+        await postUpdate({
+            update_id: 3,
+            message: {
+                message_id: 11,
+                message_thread_id: 42,
+                is_topic_message: true,
+                date: 1_700_000_005,
+                from: { id: 2002, is_bot: false, first_name: "Bob", username: "bob" },
+                chat: { id: -100555, type: "supergroup", title: "Dev Forum" },
+                text: "@plurnkbot summarize this topic",
+                entities: [{ type: "mention", offset: 0, length: 10 }],
+            },
+        });
+        await app.telegramBridge.drain();
+
+        assert.equal(acpBridge.prompts.length, 1);
+        assert.equal(acpBridge.prompts[0].sessionName, sessionNameForThread(42));
+        assert.match(acpBridge.prompts[0].text, /Topic: Release 2\.0/u);
+        assert.equal(telegram.actions[0].options?.threadId, 42);
+        assert.equal(telegram.reactions[0].emoji, "👀");
+
+        // Reply routes back to topic 42 in markdown format
+        await app.telegramBridge.deliverAcpReply({
+            ownerTgid: "1001",
+            workspaceId: "tg-100555",
+            sessionName: "topic-42",
+            text: "Release 2.0 is **green**.",
+            op: "done",
+            replyToMessageId: "11",
+        });
+        const replyMsg = telegram.sent.at(-1)!;
+        assert.equal(replyMsg.options?.threadId, 42);
+        assert.equal(replyMsg.options?.format, "markdown");
+
+        // Local-only setup (PLURNK_PUBLIC_URL empty) omits "Review in Web" button on proposal cards!
+        const ac = new AbortController();
+        await app.telegramBridge.deliverProposal({
+            requestId: "local-prop-1",
+            ownerTgid: "1001",
+            workspaceId: "tg-100555",
+            sessionName: "topic-42",
+            title: "Run tests",
+            description: "npm test",
+            op: "exec",
+            target: null,
+            logEntryId: 1,
+            signal: ac.signal,
+            resolve: () => true,
+        });
+        const card = telegram.sent.at(-1)!;
+        assert.equal(card.options?.inlineKeyboard?.length, 1, "local-only card omits Review in Web row");
+        assert.equal(GROUP_SESSION_NAME, "chat");
+    });
+
+    it("{§plurnkbot-telegram-bridge} races session/requestPermission inline via PlurnkAcpBridge, gates callbacks to ownerTgid, and collapses on web abort", async (t) => {
+        let agentConn: AgentConnection | null = null;
+        const activeSseResponses = new Set<ServerResponse>();
+        const acpServer = new AcpServer({
+            createAgent: () =>
+                createAcpAgent()
+                    .onConnect((conn) => {
+                        agentConn = conn;
+                    })
+                    .onRequest(methods.agent.initialize, () => ({
+                        protocolVersion: PROTOCOL_VERSION,
+                        info: { name: "mock-plurnk", version: "1.0.0" },
+                        capabilities: {},
+                    }))
+                    .onRequest(methods.agent.session.list, () => ({
+                        sessions: [],
+                        _meta: { plurnk: { workspaces: [{ id: 1, name: "tg-100777" }] } },
+                    }))
+                    .onRequest(methods.agent.session.new, ({ params }) => {
+                        const p = (
+                            params._meta as {
+                                plurnk?: { workspaceName?: string; sessionName?: string };
+                            }
+                        )?.plurnk;
+                        const wsName = p?.workspaceName ?? "tg-100777";
+                        const sessName = p?.sessionName ?? "chat";
+                        return {
+                            sessionId: `1#${sessName}`,
+                            _meta: {
+                                plurnk: {
+                                    sessionId: 7,
+                                    workspace: { id: 1, name: wsName },
+                                    session: { id: 7, name: sessName },
+                                },
+                            },
+                        };
+                    })
+                    .onRequest(methods.agent.session.prompt, () => ({
+                        stopReason: "end_turn",
+                        messageId: "m-1",
+                        _meta: { plurnk: { loopId: 99 } },
+                    }))
+                    .onRequest(
+                        "_plurnk/action",
+                        (raw) => raw as Record<string, unknown>,
+                        async () => ({ results: [{ status: 200 }] }),
+                    ),
+        });
+        const acpHandler = createNodeHttpHandler(acpServer);
+        const mockDaemon = createServer((req: IncomingMessage, res: ServerResponse) => {
+            if (req.url?.startsWith("/acp")) {
+                void acpHandler(req, res);
+                return;
+            }
+            if (req.url?.startsWith("/notifications")) {
+                activeSseResponses.add(res);
+                res.once("close", () => activeSseResponses.delete(res));
+                res.writeHead(200, {
+                    "Content-Type": "text/event-stream; charset=utf-8",
+                    "Cache-Control": "no-store",
+                });
+                res.write(": connected\n\n");
+                return;
+            }
+            res.writeHead(200).end("ok");
+        });
+        await new Promise<void>((resolve) => mockDaemon.listen(0, "127.0.0.1", () => resolve()));
+        const daemonPort = (mockDaemon.address() as AddressInfo).port;
+        t.after(async () => {
+            for (const sseRes of activeSseResponses) sseRes.destroy();
+            activeSseResponses.clear();
+            await acpServer.close();
+            await new Promise<void>((resolve) => {
+                mockDaemon.close(() => resolve());
+                mockDaemon.closeAllConnections();
+            });
+        });
+
+        const store = await SqliteTelegramStateStore.open(":memory:");
+        t.after(() => store.close());
+        await store.upsertWorkspace({
+            ownerTgid: "1001",
+            workspaceId: "tg-100777",
+            label: "Approval Group",
+            kind: "group",
+            chatId: "-100777",
+            active: true,
+        });
+
+        const telegram = new InteractiveMockTelegram();
+        const backend = new SingleServiceBackend({
+            plurnkUrl: `http://127.0.0.1:${daemonPort}`,
+            ownerTgids: ["1001"],
+            publicUrl: "https://plurnk.example.com",
+        });
+
+        let bridgeRef: TelegramBridge | null = null;
+        const acpBridge = new PlurnkAcpBridge({
+            onReply: async (reply) => {
+                await bridgeRef?.deliverAcpReply(reply);
+            },
+            onProposal: async (proposal) => {
+                await bridgeRef?.deliverProposal(proposal);
+            },
+            onLoopState: (event) => {
+                bridgeRef?.handleLoopState(event);
+            },
+        });
+        t.after(() => acpBridge.stopAll());
+
+        const bridge = new TelegramBridge({
+            botHandle: "plurnkbot",
+            store,
+            backend,
+            telegram,
+            acpBridge,
+        });
+        bridgeRef = bridge;
+
+        const waitFor = async (predicate: () => boolean, label: string): Promise<void> => {
+            const deadline = Date.now() + 5000;
+            while (!predicate()) {
+                if (Date.now() > deadline) {
+                    throw new Error(`Timed out waiting for: ${label}`);
+                }
+                await new Promise((r) => setTimeout(r, 15));
+            }
+        };
+
+        await bridge.processEvent({
+            kind: "group_message",
+            group: { chatId: "-100777", title: "Approval Group" },
+            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            messageId: "50",
+            threadId: 42,
+            topicTitle: "Production",
+            replyToMessageId: null,
+            dateSec: 1_700_000_000,
+            rawText: "@plurnkbot run migration",
+            isMention: true,
+            isReplyToBot: false,
+            isCommand: false,
+            promptText: "run migration",
+        });
+
+        const conn = agentConn as AgentConnection | null;
+        assert.ok(conn !== null);
+
+        // 1. Daemon requests permission -> Telegram posts Approve / Reject / Review in Web card
+        const permPromise = conn.client.request(methods.client.session.requestPermission, {
+            sessionId: "1#topic-42",
+            title: "Run git push",
+            description: "Push release tag v1.2.3",
+            subject: {
+                type: "tool_call",
+                toolCall: { toolCallId: "prop-1", title: "Run git push" },
+            },
+            options: [
+                { optionId: "allow", name: "Allow", kind: "allow_once" },
+                { optionId: "reject", name: "Reject", kind: "reject_once" },
+            ],
+            _meta: { plurnk: { proposal: { op: "exec", loopId: 99, logEntryId: 7 } } },
+        });
+
+        await waitFor(
+            () => telegram.sent.some((m) => m.text.includes("Approval requested")),
+            "proposal card delivery",
+        );
+        const card = telegram.sent.find((m) => m.text.includes("Approval requested"))!;
+        assert.equal(card.options?.threadId, 42);
+        const approveBtn = card.options!.inlineKeyboard![0][0];
+        const webBtn = card.options!.inlineKeyboard![1][0];
+        assert.ok("callbackData" in approveBtn && approveBtn.callbackData.startsWith("prop:a:"));
+        assert.ok("url" in webBtn && webBtn.url === "https://plurnk.example.com/~/tg-100777#topic-42");
+
+        // Non-owner tap is refused with showAlert: true
+        await bridge.processEvent({
+            kind: "callback_query",
+            callbackQueryId: "cb-stranger",
+            from: { tgid: "2002", username: "bob", displayName: "Bob", isBot: false },
+            chatId: "-100777",
+            messageId: card.messageId,
+            threadId: 42,
+            data: approveBtn.callbackData,
+        });
+        assert.equal(telegram.answers.at(-1)?.options?.showAlert, true);
+
+        // Owner tap approves and collapses card
+        await bridge.processEvent({
+            kind: "callback_query",
+            callbackQueryId: "cb-owner",
+            from: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            chatId: "-100777",
+            messageId: card.messageId,
+            threadId: 42,
+            data: approveBtn.callbackData,
+        });
+        const permOutcome = await permPromise;
+        assert.deepEqual(permOutcome, {
+            outcome: { outcome: "selected", optionId: "allow" },
+        });
+        assert.match(telegram.edits.at(-1)!.text, /Approved/u);
+        assert.deepEqual(telegram.edits.at(-1)!.options?.inlineKeyboard, []);
+
+        // 2. Second proposal aborted by daemon -> card collapses cleanly
+        const ac = new AbortController();
+        const secondPerm = conn.client
+            .request(
+                methods.client.session.requestPermission,
+                {
+                    sessionId: "1#topic-42",
+                    title: "Delete temp file",
+                    description: "rm tmp.txt",
+                    subject: {
+                        type: "tool_call",
+                        toolCall: { toolCallId: "prop-2", title: "Delete temp file" },
+                    },
+                    options: [
+                        { optionId: "allow", name: "Allow", kind: "allow_once" },
+                        { optionId: "reject", name: "Reject", kind: "reject_once" },
+                    ],
+                },
+                { cancellationSignal: ac.signal, stopWaitingOnCancel: true },
+            )
+            .catch(() => "aborted");
+
+        await waitFor(
+            () => telegram.sent.some((m) => m.text.includes("Delete temp file")),
+            "second proposal card",
+        );
+        ac.abort();
+        await secondPerm;
+        await waitFor(
+            () => telegram.edits.some((e) => e.text.includes("Resolved elsewhere or expired")),
+            "aborted card collapse",
+        );
+    });
+});

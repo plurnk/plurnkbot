@@ -1,0 +1,42 @@
+# @plurnk/plurnkbot Architecture
+
+`@plurnk/plurnkbot` is designed as **two things that reinforce each other**:
+
+1. **A dead-simple self-hosted Telegram bot** for your own `plurnk-service` daemon — run with `TELEGRAM_BOT_TOKEN` + `PLURNKBOT_OWNER_TGIDS`, using `getUpdates` long-polling behind NAT with zero public domain, reverse proxy, or container orchestration required.
+2. **A clean, embeddable TypeScript library** parameterized over two narrow seams (`PlurnkBackend` and `TelegramStateStore`) so hosted or multi-tenant platforms can embed the exact same Telegram bridge, ACP client, transcript store, formatting engine, and `/mcp` server without forking.
+
+## Data Flow
+
+```mermaid
+flowchart LR
+    TG["Telegram Bot API"]
+    Poller["TelegramPoller (getUpdates)<br/>or Webhook POST /webhooks/telegram"]
+    Bridge["TelegramBridge<br/>commands · topics · proposals · typing"]
+    Store["TelegramStateStore<br/>(SqliteTelegramStateStore)"]
+    Backend["PlurnkBackend<br/>(SingleServiceBackend)"]
+    ACP["PlurnkAcpBridge<br/>ACP v2 + /notifications SSE"]
+    MCP["PlurnkbotMcpServer<br/>Loopback POST /mcp"]
+    PS["plurnk-service<br/>(e.g. 127.0.0.1:1066)"]
+
+    TG <--> Poller <--> Bridge
+    Bridge <--> Store
+    Bridge --> Backend
+    Bridge <--> ACP <--> PS
+    PS -. "optional proactive tools" .-> MCP --> TG
+    MCP <--> Store
+```
+
+## Module Responsibilities
+
+- **`src/Config.ts` + `.env.defaults`**: Pure `@plurnk/plurnk-meta` `Knob` configuration authority for standalone mode.
+- **`src/telegram/TelegramClient.ts`**: Telegram Bot HTTP API client (`getMe`, `getUpdates`, `deleteWebhook`, `setWebhook`, `setMyCommands`, `sendMessage`, `editMessageText`, `answerCallbackQuery`, `sendChatAction`, `setMessageReaction`, `getChatMember`, `getChatAdministrators`), HKDF webhook verification, update parser, and safe HTML fallback.
+- **`src/telegram/TelegramPoller.ts`**: Long-polling loop with offset tracking, exponential backoff, and clean `AbortSignal` teardown.
+- **`src/telegram/TelegramFormatting.ts`**: Deterministic Markdown → Telegram HTML converter.
+- **`src/telegram/TelegramStateStore.ts`**: Storage seam + built-in `@possumtech/sqlrite` store backed by `migrations/001-initial.sql` and `sql/telegram.sql`.
+- **`src/telegram/PlurnkBackend.ts`**: Runtime seam + built-in `SingleServiceBackend`.
+- **`src/telegram/NotificationsClient.ts`**: Reconnecting SSE consumer for `GET /notifications` with optional bearer auth and `log/entry` reply projection.
+- **`src/telegram/PlurnkAcpBridge.ts`**: ACP v2 client managing persistent connections per owner, `session/new`, `session/prompt`, `session/requestPermission` racing, and `_plurnk/action` verbs (`op.exec`, `entry.read`, `workspace.list`, `workspace.create`, `workspace.sessions`).
+- **`src/telegram/TranscriptStore.ts`**: Full-chat JSONL transcript spooling and ACP `session://` flushing.
+- **`src/telegram/TelegramBridge.ts`**: Update deduplication, per-chat/session serialization, `/workspaces`, `/use`, `/sessions`, `/session`, `/new`, `/bind`, `/status`, `/help`, forum topic routing, inline approval lifecycle, and typing heartbeats.
+- **`src/mcp/PlurnkbotMcpServer.ts`**: Optional loopback-only Streamable HTTP `/mcp` server exposing `send_message`, `react`, and `room_info`.
+- **`src/Plurnkbot.ts` + `src/main.ts`**: Standalone composition root and CLI executable.

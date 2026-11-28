@@ -1,0 +1,23 @@
+{
+    "compilerOptions": {
+        "target": "ESNext",
+        "module": "NodeNext",
+        "moduleResolution": "NodeNext",
+        "strict": true,
+        "esModuleInterop": true,
+        "skipLibCheck": true,
+        "noEmit": true,
+        "allowImportingTsExtensions": true,
+        "resolveJsonModule": true,
+        "isolatedModules": true,
+        "verbatimModuleSyntax": true,
+        "erasableSyntaxOnly": true,
+        "types": ["node"],
+        "lib": ["ESNext"],
+        "paths": {
+            "@possumtech/sqlrite": ["./SqlRite.d.ts"]
+        }
+    },
+    "include": ["src/**/*.ts", "scripts/**/*.ts", "test/**/*.ts"],
+    "exclude": ["node_modules", "dist"]
+}

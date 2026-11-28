@@ -1,0 +1,1812 @@
+// {§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam}
+// Telegram ingress coordinator: webhook and long-polling update ingestion, admin-verified group
+// workspace binding (/bind), owner-demotion detach, forum topic sessions (#topic-<T>), inline
+// proposal approvals, full-chat transcript hoovering, DM workspace/session switching, and replies.
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { isValidWorkspaceId } from "../Config.ts";
+import HttpError from "../HttpError.ts";
+import type {
+    AcpBridgePort,
+    AgentLoopStateEvent,
+    AgentProposalRequest,
+    AgentReplyEvent,
+    ExteriorActorPayload,
+    RemoteWorkspaceSummary,
+} from "./PlurnkAcpBridge.ts";
+import type { PlurnkBackend } from "./PlurnkBackend.ts";
+import {
+    extractTelegramUpdateId,
+    type TelegramBotCommand,
+    type TelegramInboundEvent,
+    type TelegramInlineKeyboard,
+    type TelegramParticipant,
+    type TelegramSendOptions,
+    type TelegramTransport,
+} from "./TelegramClient.ts";
+import { escapeTelegramHtml } from "./TelegramFormatting.ts";
+import type { BoundWorkspace, TelegramStateStore } from "./TelegramStateStore.ts";
+import TranscriptStore, { formatPreviewLine, type HooverReceipt } from "./TranscriptStore.ts";
+
+export const GROUP_SESSION_NAME = "chat";
+export const DM_SESSION_NAME = "dm";
+export const DEFAULT_PERSONAL_WORKSPACE_ID = "personal";
+export const DEFAULT_PRIVATE_BOT_COMMANDS: readonly TelegramBotCommand[] = Object.freeze([
+    { command: "workspaces", description: "List and switch active DM workspace" },
+    { command: "sessions", description: "List and switch active DM session" },
+    { command: "new", description: "Create a workspace (/new <id> [label])" },
+    { command: "status", description: "Show active workspace and session" },
+    { command: "help", description: "Show Plurnkbot commands and status" },
+]);
+export const DEFAULT_GROUP_BOT_COMMANDS: readonly TelegramBotCommand[] = Object.freeze([
+    { command: "bind", description: "Bind this group to a Plurnk workspace" },
+    { command: "status", description: "Show bound workspace and topic session" },
+    { command: "help", description: "Show Plurnkbot group commands" },
+]);
+
+const TOPIC_SESSION_PREFIX = "topic-";
+const TOPIC_SESSION_PATTERN = /^topic-([1-9][0-9]{0,15})$/u;
+const SESSION_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
+const DEFAULT_TYPING_INTERVAL_MS = 4000;
+const MAX_TYPING_DURATION_MS = 5 * 60 * 1000;
+const MAX_WEBHOOK_BODY_BYTES = 256 * 1024;
+const MAX_DEDUP_UPDATE_IDS = 10000;
+const RESERVED_ACTORS = new Set(["_plurnk", ".", "..", "operator", "anonymous", "client", "owner"]);
+
+export interface TelegramBridgeOptions {
+    readonly botHandle: string;
+    readonly store: TelegramStateStore;
+    readonly backend: PlurnkBackend;
+    readonly telegram: TelegramTransport | null;
+    readonly acpBridge: AcpBridgePort;
+    readonly transcripts?: TranscriptStore;
+    readonly typingIntervalMs?: number;
+    readonly onError?: (stage: string, error: unknown) => void;
+}
+
+export interface IngestUpdateResult {
+    readonly processed: number;
+    readonly duplicate: boolean;
+}
+
+export function workspaceIdForGroup(chatId: string): string {
+    const digits = chatId.replace(/[^0-9]/gu, "");
+    if (digits.length === 0) {
+        throw new RangeError(`Cannot derive workspace id from chatId ${JSON.stringify(chatId)}.`);
+    }
+    return `tg-${digits.slice(0, 56)}`;
+}
+
+export function sessionNameForThread(threadId: number | null): string {
+    if (threadId === null) {
+        return GROUP_SESSION_NAME;
+    }
+    if (!Number.isSafeInteger(threadId) || threadId <= 0) {
+        throw new RangeError(`Invalid Telegram topic threadId: ${String(threadId)}.`);
+    }
+    return `${TOPIC_SESSION_PREFIX}${threadId}`;
+}
+
+export function threadIdFromSessionName(sessionName: string): number | null {
+    const match = TOPIC_SESSION_PATTERN.exec(sessionName);
+    if (match === null) {
+        return null;
+    }
+    const parsed = Number(match[1]);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+export function isGroupSessionName(sessionName: string): boolean {
+    return sessionName === GROUP_SESSION_NAME || threadIdFromSessionName(sessionName) !== null;
+}
+
+function sanitizeActorDisplayName(raw: string): string | undefined {
+    let cleaned = "";
+    for (let i = 0; i < raw.length; i += 1) {
+        const code = raw.charCodeAt(i);
+        cleaned += code <= 0x1f || code === 0x7f ? " " : raw[i];
+    }
+    const collapsed = cleaned.replace(/\s+/gu, " ").trim().slice(0, 256);
+    return collapsed.length > 0 ? collapsed : undefined;
+}
+
+export function formatTelegramActor(participant: TelegramParticipant): ExteriorActorPayload {
+    const name = sanitizeActorDisplayName(participant.displayName);
+    let handle: string | undefined;
+    if (participant.username !== null) {
+        const cleaned = participant.username.trim().replace(/^@+/u, "");
+        if (
+            cleaned.length > 0 &&
+            cleaned.length <= 64 &&
+            !RESERVED_ACTORS.has(cleaned.toLowerCase()) &&
+            /^[A-Za-z0-9_.-]+$/u.test(cleaned)
+        ) {
+            handle = cleaned;
+        }
+    }
+    return {
+        id: participant.tgid,
+        ...(handle !== undefined ? { handle } : {}),
+        ...(name !== undefined ? { name } : {}),
+    };
+}
+
+function parseSlashCommand(
+    rawText: string,
+    botHandleLower: string,
+): { readonly command: string; readonly args: string } | null {
+    const trimmed = rawText.trim();
+    if (!trimmed.startsWith("/")) return null;
+    const match = /^\/([a-z0-9_]+)(?:@([a-z0-9_]+))?(?:\s+([\s\S]*))?$/iu.exec(trimmed);
+    if (match === null) return null;
+    const mentionedBot = match[2]?.toLowerCase();
+    if (mentionedBot !== undefined && mentionedBot !== botHandleLower) {
+        return null;
+    }
+    return {
+        command: match[1].toLowerCase(),
+        args: (match[3] ?? "").trim(),
+    };
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array | string);
+        total += buf.byteLength;
+        if (total > MAX_WEBHOOK_BODY_BYTES) {
+            throw new HttpError(
+                413,
+                "payload-too-large",
+                "Payload Too Large",
+                "Telegram webhook payload exceeds maximum size.",
+            );
+        }
+        chunks.push(buf);
+    }
+    try {
+        return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+    } catch (cause) {
+        throw new HttpError(
+            400,
+            "invalid-webhook-payload",
+            "Bad Request",
+            "Telegram webhook body must be valid JSON.",
+            { cause },
+        );
+    }
+}
+
+interface PendingProposalRecord {
+    readonly ownerTgid: string;
+    readonly chatId: string;
+    readonly messageId: string;
+    readonly summaryHtml: string;
+    readonly proposal: AgentProposalRequest;
+    settled: boolean;
+}
+
+interface TypingHandle {
+    readonly timer: ReturnType<typeof setInterval>;
+    readonly deadline: ReturnType<typeof setTimeout>;
+}
+
+interface WorkspaceChoice {
+    readonly workspaceId: string;
+    readonly label: string;
+    readonly kind: "personal" | "group" | "remote";
+    readonly active: boolean;
+}
+
+export default class TelegramBridge {
+    readonly #botHandle: string;
+    readonly #botHandleLower: string;
+    readonly #store: TelegramStateStore;
+    readonly #backend: PlurnkBackend;
+    readonly #telegram: TelegramTransport | null;
+    readonly #acpBridge: AcpBridgePort;
+    readonly #transcripts: TranscriptStore;
+    readonly #typingIntervalMs: number;
+    readonly #onError: TelegramBridgeOptions["onError"];
+    readonly #pendingByKey = new Map<string, Promise<void>>();
+    readonly #inFlight = new Set<Promise<void>>();
+    readonly #pendingProposals = new Map<string, PendingProposalRecord>();
+    readonly #typingHandles = new Map<string, TypingHandle>();
+
+    constructor(options: TelegramBridgeOptions) {
+        this.#botHandle = options.botHandle;
+        this.#botHandleLower = options.botHandle.toLowerCase();
+        this.#store = options.store;
+        this.#backend = options.backend;
+        this.#telegram = options.telegram;
+        this.#acpBridge = options.acpBridge;
+        this.#transcripts = options.transcripts ?? new TranscriptStore({ store: options.store });
+        this.#typingIntervalMs = options.typingIntervalMs ?? DEFAULT_TYPING_INTERVAL_MS;
+        this.#onError = options.onError;
+    }
+
+    get configured(): boolean {
+        return this.#telegram !== null;
+    }
+
+    get botHandle(): string {
+        return this.#botHandle;
+    }
+
+    async drain(timeoutMs?: number): Promise<void> {
+        this.#stopAllTyping();
+        const waitAll = async (): Promise<void> => {
+            while (this.#inFlight.size > 0) {
+                await Promise.allSettled([...this.#inFlight]);
+            }
+        };
+        if (timeoutMs === undefined) {
+            await waitAll();
+            return;
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+            await Promise.race([
+                waitAll(),
+                new Promise<void>((resolve) => {
+                    timer = setTimeout(resolve, timeoutMs);
+                    timer.unref();
+                }),
+            ]);
+        } finally {
+            if (timer !== undefined) {
+                clearTimeout(timer);
+            }
+        }
+    }
+
+    async ingestUpdate(payload: unknown): Promise<IngestUpdateResult> {
+        if (this.#telegram === null) {
+            throw new HttpError(
+                503,
+                "telegram-unconfigured",
+                "Service Unavailable",
+                "Telegram bot integration is not configured on this instance.",
+                { retryable: false },
+            );
+        }
+
+        const events = this.#telegram.parseUpdate(payload);
+        const updateId = extractTelegramUpdateId(payload);
+
+        if (updateId !== null) {
+            const fresh = await this.#store.recordTelegramUpdate(
+                updateId,
+                Date.now(),
+                MAX_DEDUP_UPDATE_IDS,
+            );
+            if (!fresh) {
+                return { processed: 0, duplicate: true };
+            }
+        }
+
+        for (const event of events) {
+            await this.#admitEvent(event);
+        }
+
+        return { processed: events.length, duplicate: false };
+    }
+
+    async handleWebhook(req: IncomingMessage, res: ServerResponse): Promise<void> {
+        if (this.#telegram === null) {
+            throw new HttpError(
+                503,
+                "telegram-unconfigured",
+                "Service Unavailable",
+                "Telegram bot integration is not configured on this deployment.",
+                { retryable: false },
+            );
+        }
+
+        const header = req.headers["x-telegram-bot-api-secret-token"];
+        const secretToken = typeof header === "string" ? header : undefined;
+        this.#telegram.verifyWebhookSecret(secretToken);
+
+        const payload = await readJsonBody(req);
+        const result = await this.ingestUpdate(payload);
+        this.#writeJson(res, 200, { ok: true, ...result });
+    }
+
+    async processEvent(event: TelegramInboundEvent): Promise<void> {
+        switch (event.kind) {
+            case "bot_group_joined":
+                await this.#onBotGroupJoined(event);
+                return;
+            case "bot_group_left":
+                await this.#onBotGroupLeft(event.chatId);
+                return;
+            case "member_updated":
+                await this.#onMemberUpdated(event);
+                return;
+            case "group_migrated":
+                await this.#onGroupMigrated(event.oldChatId, event.newChatId);
+                return;
+            case "topic_updated":
+                await this.#onTopicUpdated(event);
+                return;
+            case "group_message":
+                await this.#onGroupMessage(event);
+                return;
+            case "direct_message":
+                await this.#onDirectMessage(event);
+                return;
+            case "callback_query":
+                await this.#onCallbackQuery(event);
+                return;
+        }
+    }
+
+    #writeJson(res: ServerResponse, status: number, payload: unknown): void {
+        const body = `${JSON.stringify(payload)}\n`;
+        res.writeHead(status, {
+            "Cache-Control": "no-store",
+            "Content-Length": String(Buffer.byteLength(body, "utf8")),
+            "Content-Type": "application/json; charset=utf-8",
+            "X-Content-Type-Options": "nosniff",
+        });
+        res.end(body);
+    }
+
+    #enqueue(key: string, stage: string, task: () => Promise<void>): void {
+        const previous = this.#pendingByKey.get(key) ?? Promise.resolve();
+        const run = previous
+            .catch(() => undefined)
+            .then(async () => {
+                try {
+                    await task();
+                } catch (error) {
+                    this.#onError?.(stage, error);
+                }
+            });
+        const tracked = run.finally(() => {
+            this.#inFlight.delete(tracked);
+            if (this.#pendingByKey.get(key) === tracked) {
+                this.#pendingByKey.delete(key);
+            }
+        });
+        this.#inFlight.add(tracked);
+        this.#pendingByKey.set(key, tracked);
+    }
+
+    async #admitEvent(event: TelegramInboundEvent): Promise<void> {
+        switch (event.kind) {
+            case "bot_group_left":
+                await this.#onBotGroupLeft(event.chatId);
+                return;
+            case "group_migrated":
+                await this.#onGroupMigrated(event.oldChatId, event.newChatId);
+                return;
+            case "topic_updated":
+                await this.#onTopicUpdated(event);
+                return;
+            case "bot_group_joined":
+                this.#enqueue(`chat:${event.group.chatId}`, "group-join", () =>
+                    this.#onBotGroupJoined(event),
+                );
+                return;
+            case "member_updated":
+                this.#enqueue(`chat:${event.group.chatId}`, "member-update", () =>
+                    this.#onMemberUpdated(event),
+                );
+                return;
+            case "direct_message":
+                this.#enqueue(`dm:${event.sender.tgid}`, "direct-message", () =>
+                    this.#onDirectMessage(event),
+                );
+                return;
+            case "callback_query":
+                this.#enqueue(`cb:${event.from.tgid}`, "callback-query", () =>
+                    this.#onCallbackQuery(event),
+                );
+                return;
+            case "group_message": {
+                const slash = parseSlashCommand(event.rawText, this.#botHandleLower);
+                if (
+                    slash !== null &&
+                    (slash.command === "bind" ||
+                        slash.command === "status" ||
+                        slash.command === "help")
+                ) {
+                    this.#enqueue(`chat:${event.group.chatId}`, "group-command", () =>
+                        this.#onGroupCommand(event, slash.command, slash.args),
+                    );
+                    return;
+                }
+
+                const sessionName = sessionNameForThread(event.threadId);
+                const chatKey = `chat:${event.group.chatId}`;
+                const sessionKey = `${chatKey}:${sessionName}`;
+                if (this.#pendingByKey.has(chatKey) || this.#pendingByKey.has(sessionKey)) {
+                    this.#enqueue(sessionKey, "group-message", () => this.#onGroupMessage(event));
+                    return;
+                }
+                const spooled = await this.#hooverGroupMessage(event);
+                if (spooled === null) {
+                    return;
+                }
+                if (event.isMention || event.isReplyToBot || event.isCommand) {
+                    this.#enqueue(sessionKey, "group-wake", () =>
+                        this.#dispatchGroupWake(spooled.workspace, event, spooled.hoovered),
+                    );
+                }
+                return;
+            }
+        }
+    }
+
+    handleLoopState(event: AgentLoopStateEvent): void {
+        const key = `${event.ownerTgid}:${event.workspaceId}:${event.sessionName}`;
+        if (event.state === "terminated") {
+            this.#stopTyping(key);
+            return;
+        }
+        void this.#resolveDeliveryTarget(event.ownerTgid, event.workspaceId, event.sessionName)
+            .then((target) => {
+                if (target !== null) {
+                    this.#startTyping(key, target.chatId, target.threadId);
+                }
+            })
+            .catch(() => undefined);
+    }
+
+    async deliverProposal(proposal: AgentProposalRequest): Promise<void> {
+        if (this.#telegram === null) {
+            throw new Error("Telegram transport is not configured.");
+        }
+        const target = await this.#resolveDeliveryTarget(
+            proposal.ownerTgid,
+            proposal.workspaceId,
+            proposal.sessionName,
+        );
+        if (target === null) {
+            throw new Error(
+                `No active Telegram target for ${proposal.workspaceId}#${proposal.sessionName}.`,
+            );
+        }
+
+        const webUrl =
+            this.#backend.buildWebSessionUrl?.(proposal.workspaceId, proposal.sessionName) ?? null;
+        const lines = ["<b>Approval requested</b>", `<code>${escapeTelegramHtml(proposal.title)}</code>`];
+        if (proposal.description.length > 0 && proposal.description !== proposal.title) {
+            lines.push(escapeTelegramHtml(proposal.description.slice(0, 400)));
+        }
+        const summaryHtml = lines.join("\n");
+        const inlineKeyboard: TelegramInlineKeyboard =
+            webUrl !== null
+                ? [
+                      [
+                          { text: "✅ Approve", callbackData: `prop:a:${proposal.requestId}` },
+                          { text: "❌ Reject", callbackData: `prop:r:${proposal.requestId}` },
+                      ],
+                      [{ text: "🌐 Review in Web", url: webUrl }],
+                  ]
+                : [
+                      [
+                          { text: "✅ Approve", callbackData: `prop:a:${proposal.requestId}` },
+                          { text: "❌ Reject", callbackData: `prop:r:${proposal.requestId}` },
+                      ],
+                  ];
+
+        const messageId = await this.#telegram.sendMessage(target.chatId, summaryHtml, {
+            format: "html",
+            inlineKeyboard,
+            ...(target.threadId !== null ? { threadId: target.threadId } : {}),
+            ...(proposal.replyToMessageId !== undefined
+                ? { replyToMessageId: proposal.replyToMessageId }
+                : {}),
+        });
+        if (messageId === null) {
+            throw new Error("Telegram did not return a message_id for proposal card.");
+        }
+
+        const record: PendingProposalRecord = {
+            ownerTgid: proposal.ownerTgid,
+            chatId: target.chatId,
+            messageId,
+            summaryHtml,
+            proposal,
+            settled: false,
+        };
+        this.#pendingProposals.set(proposal.requestId, record);
+
+        const onAbort = (): void => {
+            if (record.settled) return;
+            record.settled = true;
+            this.#pendingProposals.delete(proposal.requestId);
+            void this.#telegram
+                ?.editMessageText?.(
+                    record.chatId,
+                    record.messageId,
+                    `${record.summaryHtml}\n\n<i>Resolved elsewhere or expired.</i>`,
+                    { format: "html", inlineKeyboard: [] },
+                )
+                .catch(() => undefined);
+        };
+        if (proposal.signal.aborted) {
+            onAbort();
+        } else {
+            proposal.signal.addEventListener("abort", onAbort, { once: true });
+        }
+    }
+
+    async deliverAcpReply(reply: AgentReplyEvent): Promise<void> {
+        if (reply.op === "done" || reply.op === "fail") {
+            this.#stopTyping(`${reply.ownerTgid}:${reply.workspaceId}:${reply.sessionName}`);
+        }
+        if (this.#telegram === null) return;
+
+        const workspace = await this.#store.getWorkspaceByOwnerAndId(
+            reply.ownerTgid,
+            reply.workspaceId,
+        );
+
+        if (
+            workspace !== null &&
+            workspace.kind === "group" &&
+            isGroupSessionName(reply.sessionName)
+        ) {
+            if (!workspace.active || workspace.chatId === null) {
+                return;
+            }
+            const threadId = threadIdFromSessionName(reply.sessionName);
+            const sendOptions: TelegramSendOptions = {
+                format: "markdown",
+                ...(threadId !== null ? { threadId } : {}),
+                ...(reply.replyToMessageId !== undefined
+                    ? { replyToMessageId: reply.replyToMessageId }
+                    : {}),
+            };
+            const sentMessageId = await this.#telegram.sendMessage(
+                workspace.chatId,
+                reply.text,
+                sendOptions,
+            );
+            await this.recordOutboundGroupMessage(
+                workspace,
+                reply.text,
+                sentMessageId,
+                Math.floor(Date.now() / 1000),
+                reply.replyToMessageId ?? null,
+                reply.sessionName,
+            );
+            return;
+        }
+
+        const pref = await this.#store.getDmPreference(reply.ownerTgid);
+        const matchesDm =
+            reply.sessionName === DM_SESSION_NAME ||
+            (pref !== null &&
+                pref.activeWorkspaceId === reply.workspaceId &&
+                pref.activeSessionName === reply.sessionName);
+        if (matchesDm) {
+            const sendOptions: TelegramSendOptions = {
+                format: "markdown",
+                ...(reply.replyToMessageId !== undefined
+                    ? { replyToMessageId: reply.replyToMessageId }
+                    : {}),
+            };
+            await this.#telegram.sendMessage(reply.ownerTgid, reply.text, sendOptions);
+        }
+    }
+
+    async recordOutboundGroupMessage(
+        workspace: BoundWorkspace,
+        text: string,
+        messageId: string | null,
+        dateSec: number,
+        replyToMessageId: string | null = null,
+        sessionName: string = GROUP_SESSION_NAME,
+    ): Promise<void> {
+        const trimmed = text.trim();
+        if (workspace.kind !== "group" || trimmed.length === 0) {
+            return;
+        }
+        const resolvedSession = isGroupSessionName(sessionName) ? sessionName : GROUP_SESSION_NAME;
+        await this.#transcripts.recordOutbound(
+            workspace.id,
+            {
+                messageId,
+                replyToMessageId,
+                dateSec,
+                sender: {
+                    tgid: "0",
+                    username: this.#botHandle,
+                    displayName: `@${this.#botHandle}`,
+                    isBot: true,
+                },
+                text: trimmed,
+            },
+            resolvedSession,
+        );
+        await this.#store.touchWorkspaceHoovered(workspace.id, Date.now());
+
+        try {
+            const service = await this.#backend.ensureService(
+                workspace.ownerTgid,
+                workspace.workspaceId,
+            );
+            await this.#flushWorkspaceTranscript(workspace, service, resolvedSession);
+        } catch (error) {
+            this.#onError?.("transcript-flush", error);
+        }
+    }
+
+    async #onBotGroupJoined(
+        event: Extract<TelegramInboundEvent, { readonly kind: "bot_group_joined" }>,
+    ): Promise<void> {
+        if (this.#telegram === null || event.actor === null) return;
+
+        const ownerTgid = await this.#backend.authorizeOwner(event.actor);
+        if (ownerTgid === null) {
+            if (this.#backend.announceRefusal !== false) {
+                await this.#telegram.sendMessage(
+                    event.group.chatId,
+                    `@${this.#botHandle} is a private instance and only its configured owner can link groups.`,
+                );
+            }
+            return;
+        }
+
+        const role = await this.#telegram.getChatMember(event.group.chatId, event.actor.tgid);
+        if (role !== "admin") {
+            await this.#telegram.sendMessage(
+                event.group.chatId,
+                `Only a group administrator can link @${this.#botHandle} to a Plurnk workspace.`,
+            );
+            return;
+        }
+
+        const workspaceId = workspaceIdForGroup(event.group.chatId);
+        const existingChatRow = await this.#store.getWorkspaceByChatId(event.group.chatId);
+        if (existingChatRow !== null && existingChatRow.ownerTgid !== ownerTgid) {
+            await this.#store.detachChatIdFromWorkspace(event.group.chatId);
+        }
+
+        await this.#store.upsertWorkspace({
+            ownerTgid,
+            workspaceId,
+            label: event.group.title,
+            kind: "group",
+            chatId: event.group.chatId,
+            active: true,
+        });
+
+        const webNote = this.#backend.webHomeUrl
+            ? ` Configure in the web UI at ${this.#backend.webHomeUrl}.`
+            : "";
+        const bindHint =
+            this.#backend.discoverRemoteWorkspaces === true
+                ? " Tip: run /bind to link this group to an existing Plurnk workspace instead."
+                : "";
+        await this.#telegram.sendMessage(
+            event.group.chatId,
+            `@${this.#botHandle} is linked to Plurnk workspace "${workspaceId}". ` +
+                `I remember group messages in the room's session transcript and wake when mentioned (@${this.#botHandle}) or replied to.` +
+                `${bindHint}${webNote}`,
+        );
+    }
+
+    async #onBotGroupLeft(chatId: string): Promise<void> {
+        await this.#store.deactivateWorkspaceByChatId(chatId);
+        this.#transcripts.clearChat(chatId);
+    }
+
+    async #onMemberUpdated(
+        event: Extract<TelegramInboundEvent, { readonly kind: "member_updated" }>,
+    ): Promise<void> {
+        const workspace = await this.#store.getWorkspaceByChatId(event.group.chatId);
+        if (workspace === null) return;
+        if (!workspace.active || workspace.ownerTgid !== event.member.tgid) {
+            return;
+        }
+        if (event.role === "admin") {
+            return;
+        }
+
+        await this.#store.deactivateWorkspaceByChatId(event.group.chatId);
+        this.#transcripts.clearChat(event.group.chatId);
+
+        if (this.#telegram !== null) {
+            await this.#telegram.sendMessage(
+                event.group.chatId,
+                `The deploying admin is no longer an administrator here, so @${this.#botHandle} ` +
+                    "has paused live delivery for this group (the previous workspace remains safely preserved). " +
+                    `Another group admin may remove and re-add @${this.#botHandle} to link a fresh workspace.`,
+            );
+        }
+    }
+
+    async #onGroupMigrated(oldChatId: string, newChatId: string): Promise<void> {
+        await this.#store.migrateWorkspaceChatId(oldChatId, newChatId);
+        this.#transcripts.clearChat(oldChatId);
+    }
+
+    async #onTopicUpdated(
+        event: Extract<TelegramInboundEvent, { readonly kind: "topic_updated" }>,
+    ): Promise<void> {
+        const workspace = await this.#store.getWorkspaceByChatId(event.group.chatId);
+        if (workspace === null) return;
+        if (event.title !== undefined) {
+            await this.#store.upsertTopic(workspace.id, event.threadId, event.title, event.closed);
+        } else if (event.closed !== undefined) {
+            await this.#store.updateTopicClosed(workspace.id, event.threadId, event.closed);
+        }
+    }
+
+    async #onGroupCommand(
+        event: Extract<TelegramInboundEvent, { readonly kind: "group_message" }>,
+        command: string,
+        args: string,
+    ): Promise<void> {
+        if (this.#telegram === null) return;
+        const threadSendOpt = event.threadId !== null ? { threadId: event.threadId } : {};
+
+        if (command === "help") {
+            const ws = await this.#store.getWorkspaceByChatId(event.group.chatId);
+            const sessionName = sessionNameForThread(event.threadId);
+            const boundSummary = ws
+                ? `Linked workspace: ${ws.workspaceId} (${ws.active ? "active" : "paused"}) → session #${sessionName}`
+                : "This group is not linked to a Plurnk workspace yet.";
+            const bindLine =
+                this.#backend.discoverRemoteWorkspaces === true
+                    ? "/bind [workspaceId] — bind this group to an existing Plurnk workspace\n"
+                    : "";
+            await this.#telegram.sendMessage(
+                event.group.chatId,
+                `${boundSummary}\n\n` +
+                    "Group commands:\n" +
+                    bindLine +
+                    "/status — show current workspace and topic session\n" +
+                    "/help — show this message\n\n" +
+                    `Mention @${this.#botHandle} or reply to one of my messages to prompt Plurnk.`,
+                { replyToMessageId: event.messageId, ...threadSendOpt },
+            );
+            return;
+        }
+
+        if (command === "status") {
+            const ws = await this.#store.getWorkspaceByChatId(event.group.chatId);
+            const sessionName = sessionNameForThread(event.threadId);
+            if (ws === null) {
+                await this.#telegram.sendMessage(
+                    event.group.chatId,
+                    "This group is not linked to a Plurnk workspace yet." +
+                        (this.#backend.discoverRemoteWorkspaces === true
+                            ? " An authorized group admin can run /bind to attach one."
+                            : ""),
+                    { replyToMessageId: event.messageId, ...threadSendOpt },
+                );
+                return;
+            }
+            const webUrl = this.#backend.buildWebSessionUrl?.(ws.workspaceId, sessionName) ?? null;
+            await this.#telegram.sendMessage(
+                event.group.chatId,
+                `Workspace: ${ws.workspaceId} (${ws.label})\n` +
+                    `Session: #${sessionName}\n` +
+                    `Status: ${ws.active ? "active" : "paused"}` +
+                    (webUrl !== null ? `\nWeb: ${webUrl}` : ""),
+                { replyToMessageId: event.messageId, ...threadSendOpt },
+            );
+            return;
+        }
+
+        if (command === "bind") {
+            if (this.#backend.discoverRemoteWorkspaces !== true) {
+                await this.#telegram.sendMessage(
+                    event.group.chatId,
+                    "Group workspace rebinding via /bind is not enabled on this deployment.",
+                    { replyToMessageId: event.messageId, ...threadSendOpt },
+                );
+                return;
+            }
+
+            const ownerTgid = await this.#backend.authorizeOwner(event.sender);
+            if (ownerTgid === null) {
+                await this.#telegram.sendMessage(
+                    event.group.chatId,
+                    `Only the configured owner of @${this.#botHandle} can bind a group workspace.`,
+                    { replyToMessageId: event.messageId, ...threadSendOpt },
+                );
+                return;
+            }
+            const role = await this.#telegram.getChatMember(event.group.chatId, event.sender.tgid);
+            if (role !== "admin") {
+                await this.#telegram.sendMessage(
+                    event.group.chatId,
+                    "Only a group administrator can bind this group to a Plurnk workspace.",
+                    { replyToMessageId: event.messageId, ...threadSendOpt },
+                );
+                return;
+            }
+
+            if (args.length > 0) {
+                const targetId = args.split(/\s+/u)[0] ?? "";
+                const errorMessage = await this.#bindGroupToWorkspace(
+                    ownerTgid,
+                    event.group.chatId,
+                    event.group.title,
+                    targetId,
+                );
+                if (errorMessage !== null) {
+                    await this.#telegram.sendMessage(event.group.chatId, errorMessage, {
+                        replyToMessageId: event.messageId,
+                        ...threadSendOpt,
+                    });
+                    return;
+                }
+                await this.#telegram.sendMessage(
+                    event.group.chatId,
+                    `Bound this group to Plurnk workspace "${targetId}" (session #${GROUP_SESSION_NAME}; forum topics map to #topic-<id>).`,
+                    { replyToMessageId: event.messageId, ...threadSendOpt },
+                );
+                return;
+            }
+
+            const remoteWorkspaces = await this.#discoverRemoteWorkspaces(ownerTgid);
+            const current = await this.#store.getWorkspaceByChatId(event.group.chatId);
+            if (remoteWorkspaces.length === 0) {
+                await this.#telegram.sendMessage(
+                    event.group.chatId,
+                    "No existing workspaces were found on Plurnk. Run `/bind <workspaceId>` to create and bind one.",
+                    { replyToMessageId: event.messageId, ...threadSendOpt },
+                );
+                return;
+            }
+            const rows: Array<Array<{ readonly text: string; readonly callbackData: string }>> = [];
+            const limited = remoteWorkspaces.slice(0, 20);
+            for (let i = 0; i < limited.length; i += 2) {
+                rows.push(
+                    limited.slice(i, i + 2).map((ws) => {
+                        const prefix = current?.workspaceId === ws.name ? "✓ " : "";
+                        return {
+                            text: `${prefix}${ws.name}`.slice(0, 32),
+                            callbackData: `bind:${ws.name}`,
+                        };
+                    }),
+                );
+            }
+            await this.#telegram.sendMessage(
+                event.group.chatId,
+                "Choose a Plurnk workspace to bind to this group (or run /bind <workspaceId>):",
+                {
+                    replyToMessageId: event.messageId,
+                    inlineKeyboard: rows,
+                    ...threadSendOpt,
+                },
+            );
+        }
+    }
+
+    async #bindGroupToWorkspace(
+        ownerTgid: string,
+        chatId: string,
+        groupTitle: string,
+        workspaceId: string,
+    ): Promise<string | null> {
+        const validationError = this.#validateWorkspaceId(workspaceId);
+        if (validationError !== null) {
+            return validationError;
+        }
+        const existingTarget = await this.#store.getWorkspaceByOwnerAndId(ownerTgid, workspaceId);
+        if (
+            existingTarget !== null &&
+            existingTarget.chatId !== null &&
+            existingTarget.chatId !== chatId &&
+            existingTarget.active
+        ) {
+            return `Workspace "${workspaceId}" is already bound to another active Telegram group.`;
+        }
+
+        const currentChat = await this.#store.getWorkspaceByChatId(chatId);
+        if (currentChat !== null && currentChat.workspaceId !== workspaceId) {
+            await this.#store.detachChatIdFromWorkspace(chatId);
+        }
+
+        await this.#store.upsertWorkspace({
+            ownerTgid,
+            workspaceId,
+            label: groupTitle,
+            kind: "group",
+            chatId,
+            active: true,
+        });
+        this.#transcripts.clearChat(chatId);
+        return null;
+    }
+
+    async #hooverGroupMessage(
+        event: Extract<TelegramInboundEvent, { readonly kind: "group_message" }>,
+    ): Promise<{ readonly workspace: BoundWorkspace; readonly hoovered: HooverReceipt } | null> {
+        const workspace = await this.#store.getWorkspaceByChatId(event.group.chatId);
+        if (workspace === null || !workspace.active) return null;
+
+        const sessionName = sessionNameForThread(event.threadId);
+        if (event.threadId !== null && event.topicTitle !== null) {
+            await this.#store.upsertTopic(workspace.id, event.threadId, event.topicTitle, false);
+        }
+
+        const hoovered = await this.#transcripts.hoover(
+            workspace.id,
+            event.group.chatId,
+            {
+                messageId: event.messageId,
+                replyToMessageId: event.replyToMessageId,
+                dateSec: event.dateSec,
+                sender: event.sender,
+                text: event.rawText,
+            },
+            sessionName,
+        );
+        await this.#store.touchWorkspaceHoovered(workspace.id, Date.now());
+        return { workspace, hoovered };
+    }
+
+    async #onGroupMessage(
+        event: Extract<TelegramInboundEvent, { readonly kind: "group_message" }>,
+    ): Promise<void> {
+        const slash = parseSlashCommand(event.rawText, this.#botHandleLower);
+        if (
+            slash !== null &&
+            (slash.command === "bind" || slash.command === "status" || slash.command === "help")
+        ) {
+            await this.#onGroupCommand(event, slash.command, slash.args);
+            return;
+        }
+
+        const spooled = await this.#hooverGroupMessage(event);
+        if (spooled === null) return;
+
+        // Ordinary untagged chatter is spooled with zero daemon wakes or LLM inference.
+        if (!event.isMention && !event.isReplyToBot && !event.isCommand) {
+            return;
+        }
+        await this.#dispatchGroupWake(spooled.workspace, event, spooled.hoovered);
+    }
+
+    async #dispatchGroupWake(
+        initialWorkspace: BoundWorkspace,
+        event: Extract<TelegramInboundEvent, { readonly kind: "group_message" }>,
+        hoovered: HooverReceipt,
+    ): Promise<void> {
+        const latest = await this.#store.getWorkspaceByOwnerAndId(
+            initialWorkspace.ownerTgid,
+            initialWorkspace.workspaceId,
+        );
+        const workspace = latest ?? initialWorkspace;
+        if (!workspace.active) {
+            return;
+        }
+
+        const sessionName = sessionNameForThread(event.threadId);
+        const threadSendOpt = event.threadId !== null ? { threadId: event.threadId } : {};
+
+        if (this.#backend.checkQuota !== undefined) {
+            const quota = await this.#backend.checkQuota(workspace.ownerTgid);
+            if (quota.overQuota) {
+                await this.#telegram?.sendMessage(
+                    event.group.chatId,
+                    quota.message ??
+                        "Storage quota reached. Free space before sending new prompts.",
+                    { replyToMessageId: event.messageId, ...threadSendOpt },
+                );
+                return;
+            }
+        }
+
+        const typingKey = `${workspace.ownerTgid}:${workspace.workspaceId}:${sessionName}`;
+        this.#startTyping(typingKey, event.group.chatId, event.threadId);
+        void this.#telegram
+            ?.setMessageReaction(event.group.chatId, event.messageId, "👀")
+            .catch(() => undefined);
+
+        let service;
+        try {
+            service = await this.#backend.ensureService(workspace.ownerTgid, workspace.workspaceId);
+        } catch (error) {
+            this.#stopTyping(typingKey);
+            throw error;
+        }
+
+        try {
+            await this.#flushWorkspaceTranscript(workspace, service, sessionName);
+        } catch (error) {
+            this.#onError?.("transcript-flush", error);
+        }
+
+        let topicTitle = event.topicTitle;
+        if (event.threadId !== null && topicTitle === null) {
+            const topicRow = await this.#store.getTopic(workspace.id, event.threadId);
+            topicTitle = topicRow?.title ?? null;
+        }
+
+        const unseen = this.#transcripts.drainUnseenPreview(
+            event.group.chatId,
+            event.messageId,
+            sessionName,
+        );
+        const promptParts: string[] = [];
+        if (topicTitle !== null) {
+            promptParts.push(`Topic: ${topicTitle}`);
+        }
+        if (unseen.length > 0) {
+            promptParts.push(
+                "Recent group messages since your last turn:",
+                ...unseen.map((entry) => formatPreviewLine(entry)),
+                "",
+            );
+        }
+        promptParts.push(
+            `Full group transcript: ${hoovered.entryUri}`,
+            "",
+            event.promptText.length > 0 ? event.promptText : event.rawText,
+        );
+
+        try {
+            await this.#acpBridge.promptSession({
+                ownerTgid: workspace.ownerTgid,
+                origin: service.origin,
+                ...(service.getAuthToken !== undefined ? { getAuthToken: service.getAuthToken } : {}),
+                ...(service.workspacePath !== undefined
+                    ? { workspacePath: service.workspacePath }
+                    : {}),
+                workspaceId: workspace.workspaceId,
+                sessionName,
+                actor: formatTelegramActor(event.sender),
+                text: promptParts.join("\n"),
+                messageId: `tg-${event.group.chatId}-${event.messageId}`,
+                replyToMessageId: event.messageId,
+            });
+        } catch (error) {
+            this.#stopTyping(typingKey);
+            this.#onError?.("group-prompt", error);
+            await this.#telegram?.sendMessage(
+                event.group.chatId,
+                "Could not dispatch your message to Plurnk right now. Try again shortly.",
+                { replyToMessageId: event.messageId, ...threadSendOpt },
+            );
+        }
+    }
+
+    async #onCallbackQuery(
+        event: Extract<TelegramInboundEvent, { readonly kind: "callback_query" }>,
+    ): Promise<void> {
+        if (this.#telegram === null) return;
+
+        if (event.data.startsWith("prop:")) {
+            const parts = event.data.split(":");
+            const action = parts[1];
+            const requestId = parts[2];
+            if ((action !== "a" && action !== "r") || !requestId) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "Invalid proposal action.",
+                });
+                return;
+            }
+            const record = this.#pendingProposals.get(requestId);
+            if (record === undefined || record.settled) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "This proposal is no longer pending.",
+                });
+                return;
+            }
+            if (event.from.tgid !== record.ownerTgid) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "Only the workspace owner can approve or reject proposals.",
+                    showAlert: true,
+                });
+                return;
+            }
+            record.settled = true;
+            this.#pendingProposals.delete(requestId);
+            const decision = action === "a" ? "allow" : "reject";
+            const resolved = record.proposal.resolve(decision);
+            if (!resolved) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "This proposal was already settled.",
+                });
+                return;
+            }
+            await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                text: decision === "allow" ? "Approved." : "Rejected.",
+            });
+            const statusLine =
+                decision === "allow" ? "✅ <b>Approved</b>" : "❌ <b>Rejected</b>";
+            await this.#telegram
+                .editMessageText?.(
+                    record.chatId,
+                    record.messageId,
+                    `${record.summaryHtml}\n\n${statusLine}`,
+                    { format: "html", inlineKeyboard: [] },
+                )
+                .catch(() => undefined);
+            return;
+        }
+
+        if (event.data.startsWith("bind:")) {
+            if (event.chatId === null || event.chatId === event.from.tgid) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "Group binding is only available in group chats.",
+                    showAlert: true,
+                });
+                return;
+            }
+            if (this.#backend.discoverRemoteWorkspaces !== true) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "Workspace binding is not enabled on this deployment.",
+                    showAlert: true,
+                });
+                return;
+            }
+            const ownerTgid = await this.#backend.authorizeOwner(event.from);
+            if (ownerTgid === null) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "Only the bot owner can bind this group.",
+                    showAlert: true,
+                });
+                return;
+            }
+            const role = await this.#telegram.getChatMember(event.chatId, event.from.tgid);
+            if (role !== "admin") {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "Only a group administrator can bind this group.",
+                    showAlert: true,
+                });
+                return;
+            }
+            const targetId = event.data.slice(5).trim();
+            const existing = await this.#store.getWorkspaceByChatId(event.chatId);
+            const label = existing?.label ?? targetId;
+            const errorMessage = await this.#bindGroupToWorkspace(
+                ownerTgid,
+                event.chatId,
+                label,
+                targetId,
+            );
+            if (errorMessage !== null) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: errorMessage.slice(0, 180),
+                    showAlert: true,
+                });
+                return;
+            }
+            await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                text: `Bound group to ${targetId}`,
+            });
+            if (event.messageId !== null) {
+                await this.#telegram
+                    .editMessageText?.(
+                        event.chatId,
+                        event.messageId,
+                        `Bound this group to Plurnk workspace "${targetId}" (session #${GROUP_SESSION_NAME}; forum topics map to #topic-<id>).`,
+                        { inlineKeyboard: [] },
+                    )
+                    .catch(() => undefined);
+            }
+            return;
+        }
+
+        if (event.data.startsWith("ws:")) {
+            if (event.chatId === null || event.chatId !== event.from.tgid) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "Workspace switching is only available in private DM.",
+                    showAlert: true,
+                });
+                return;
+            }
+            const ownerTgid = await this.#backend.authorizeOwner(event.from);
+            if (ownerTgid === null) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "You are not authorized to use this bot.",
+                    showAlert: true,
+                });
+                return;
+            }
+            const targetId = event.data.slice(3).trim();
+            const target = await this.#selectDmWorkspace(ownerTgid, targetId);
+            if (target === null) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "Workspace not found.",
+                    showAlert: true,
+                });
+                return;
+            }
+            await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                text: `Switched DM to ${target.label}`,
+            });
+            if (event.messageId !== null) {
+                const list = await this.#listOwnerWorkspaceChoices(ownerTgid);
+                const activeSession = await this.#resolveActiveDmSession(ownerTgid);
+                const rendered = this.#renderWorkspacesMenu(list, target.workspaceId, activeSession);
+                await this.#telegram
+                    .editMessageText?.(event.chatId, event.messageId, rendered.text, {
+                        inlineKeyboard: rendered.inlineKeyboard,
+                    })
+                    .catch(() => undefined);
+            }
+            return;
+        }
+
+        if (event.data.startsWith("sess:")) {
+            if (event.chatId === null || event.chatId !== event.from.tgid) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "Session switching is only available in private DM.",
+                    showAlert: true,
+                });
+                return;
+            }
+            const ownerTgid = await this.#backend.authorizeOwner(event.from);
+            if (ownerTgid === null) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "You are not authorized to use this bot.",
+                    showAlert: true,
+                });
+                return;
+            }
+            const sessionName = event.data.slice(5).trim();
+            if (!SESSION_NAME_PATTERN.test(sessionName)) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "Invalid session name.",
+                    showAlert: true,
+                });
+                return;
+            }
+            const activeWs = await this.#resolveActiveDmWorkspace(ownerTgid);
+            await this.#store.setDmActiveWorkspace(ownerTgid, activeWs.workspaceId);
+            await this.#store.setDmActiveSession(ownerTgid, sessionName);
+            await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                text: `Switched DM session to #${sessionName}`,
+            });
+            if (event.messageId !== null) {
+                const sessions = await this.#listDmSessions(ownerTgid, activeWs.workspaceId);
+                const rendered = this.#renderSessionsMenu(
+                    activeWs.workspaceId,
+                    sessions,
+                    sessionName,
+                );
+                await this.#telegram
+                    .editMessageText?.(event.chatId, event.messageId, rendered.text, {
+                        inlineKeyboard: rendered.inlineKeyboard,
+                    })
+                    .catch(() => undefined);
+            }
+            return;
+        }
+
+        await this.#telegram.answerCallbackQuery?.(event.callbackQueryId);
+    }
+
+    async #onDirectMessage(
+        event: Extract<TelegramInboundEvent, { readonly kind: "direct_message" }>,
+    ): Promise<void> {
+        const ownerTgid = await this.#backend.authorizeOwner(event.sender);
+        if (ownerTgid === null) {
+            if (this.#backend.announceRefusal !== false) {
+                await this.#telegram?.sendMessage(
+                    event.chatId,
+                    `@${this.#botHandle} is a private Plurnk instance. Your Telegram ID (${event.sender.tgid}) is not in PLURNKBOT_OWNER_TGIDS.`,
+                    { replyToMessageId: event.messageId },
+                );
+            }
+            return;
+        }
+
+        const trimmed = event.text.trim();
+        const slash = parseSlashCommand(trimmed, this.#botHandleLower);
+
+        if (slash !== null && (slash.command === "start" || slash.command === "help")) {
+            const active = await this.#resolveActiveDmWorkspace(ownerTgid);
+            const activeSession = await this.#resolveActiveDmSession(ownerTgid);
+            const webLine = this.#backend.webHomeUrl
+                ? `\n\nWeb UI: ${this.#backend.webHomeUrl}`
+                : "";
+            await this.#telegram?.sendMessage(
+                event.chatId,
+                `Welcome to @${this.#botHandle}.\n` +
+                    `Active DM workspace: ${active.workspaceId} (${active.label}) → session #${activeSession}\n\n` +
+                    "Commands:\n" +
+                    "/workspaces — list and switch workspaces\n" +
+                    "/use <workspaceId> — switch which workspace this DM addresses\n" +
+                    "/sessions — list and switch sessions on the active workspace\n" +
+                    "/session <name> — target a specific session (default: dm)\n" +
+                    "/new <workspaceId> [label] — create a workspace\n" +
+                    "/status — show current DM target" +
+                    webLine,
+            );
+            return;
+        }
+
+        if (slash !== null && slash.command === "status") {
+            const active = await this.#resolveActiveDmWorkspace(ownerTgid);
+            const activeSession = await this.#resolveActiveDmSession(ownerTgid);
+            const webUrl =
+                this.#backend.buildWebSessionUrl?.(active.workspaceId, activeSession) ?? null;
+            await this.#telegram?.sendMessage(
+                event.chatId,
+                `Workspace: ${active.workspaceId} (${active.label})\n` +
+                    `Session: #${activeSession}` +
+                    (webUrl !== null ? `\nWeb: ${webUrl}` : ""),
+                { replyToMessageId: event.messageId },
+            );
+            return;
+        }
+
+        if (slash !== null && slash.command === "workspaces") {
+            const active = await this.#resolveActiveDmWorkspace(ownerTgid);
+            const activeSession = await this.#resolveActiveDmSession(ownerTgid);
+            const list = await this.#listOwnerWorkspaceChoices(ownerTgid);
+            const rendered = this.#renderWorkspacesMenu(list, active.workspaceId, activeSession);
+            await this.#telegram?.sendMessage(event.chatId, rendered.text, {
+                inlineKeyboard: rendered.inlineKeyboard,
+            });
+            return;
+        }
+
+        if (slash !== null && slash.command === "sessions") {
+            const active = await this.#resolveActiveDmWorkspace(ownerTgid);
+            const activeSession = await this.#resolveActiveDmSession(ownerTgid);
+            const sessions = await this.#listDmSessions(ownerTgid, active.workspaceId);
+            const rendered = this.#renderSessionsMenu(active.workspaceId, sessions, activeSession);
+            await this.#telegram?.sendMessage(event.chatId, rendered.text, {
+                inlineKeyboard: rendered.inlineKeyboard,
+            });
+            return;
+        }
+
+        if (slash !== null && slash.command === "session") {
+            const targetSession = slash.args.split(/\s+/u)[0] ?? "";
+            if (!SESSION_NAME_PATTERN.test(targetSession)) {
+                await this.#telegram?.sendMessage(
+                    event.chatId,
+                    "Usage: /session <name> (letters, digits, '.', '_' or '-', max 64 chars).",
+                    { replyToMessageId: event.messageId },
+                );
+                return;
+            }
+            const active = await this.#resolveActiveDmWorkspace(ownerTgid);
+            await this.#store.setDmActiveWorkspace(ownerTgid, active.workspaceId);
+            await this.#store.setDmActiveSession(ownerTgid, targetSession);
+            await this.#telegram?.sendMessage(
+                event.chatId,
+                `Switched DM session to #${targetSession} on workspace ${active.workspaceId}.`,
+                { replyToMessageId: event.messageId },
+            );
+            return;
+        }
+
+        if (slash !== null && slash.command === "use") {
+            const targetId = slash.args.split(/\s+/u)[0] ?? "";
+            if (targetId.length === 0) {
+                await this.#telegram?.sendMessage(
+                    event.chatId,
+                    "Usage: /use <workspaceId>. Run /workspaces to see available workspaces.",
+                    { replyToMessageId: event.messageId },
+                );
+                return;
+            }
+            const target = await this.#selectDmWorkspace(ownerTgid, targetId);
+            if (target === null) {
+                await this.#telegram?.sendMessage(
+                    event.chatId,
+                    `Unknown workspace "${targetId}". Run /workspaces to list available workspaces.`,
+                    { replyToMessageId: event.messageId },
+                );
+                return;
+            }
+            const activeSession = await this.#resolveActiveDmSession(ownerTgid);
+            await this.#telegram?.sendMessage(
+                event.chatId,
+                `Switched DM workspace to ${target.workspaceId} (${target.label}) — session #${activeSession}.`,
+                { replyToMessageId: event.messageId },
+            );
+            return;
+        }
+
+        if (slash !== null && slash.command === "new") {
+            const [rawId, ...labelParts] = slash.args.split(/\s+/u);
+            const workspaceId = rawId ?? "";
+            const validationError = this.#validateWorkspaceId(workspaceId);
+            if (validationError !== null) {
+                await this.#telegram?.sendMessage(event.chatId, validationError, {
+                    replyToMessageId: event.messageId,
+                });
+                return;
+            }
+            const label = (labelParts.join(" ").trim() || workspaceId).slice(0, 160);
+
+            if (
+                this.#backend.discoverRemoteWorkspaces === true &&
+                this.#acpBridge.createWorkspace !== undefined
+            ) {
+                try {
+                    const service = await this.#backend.ensureService(ownerTgid, workspaceId);
+                    await this.#acpBridge.createWorkspace({
+                        ownerTgid,
+                        origin: service.origin,
+                        ...(service.getAuthToken !== undefined
+                            ? { getAuthToken: service.getAuthToken }
+                            : {}),
+                        name: workspaceId,
+                        ...(service.workspacePath !== undefined
+                            ? { projectRoot: service.workspacePath }
+                            : {}),
+                    });
+                } catch (error) {
+                    this.#onError?.("workspace-create", error);
+                }
+            }
+
+            await this.#store.upsertWorkspace({
+                ownerTgid,
+                workspaceId,
+                label,
+                kind: "personal",
+                chatId: null,
+                active: true,
+            });
+            await this.#store.setDmActiveWorkspace(ownerTgid, workspaceId);
+            await this.#store.setDmActiveSession(ownerTgid, DM_SESSION_NAME);
+            await this.#telegram?.sendMessage(
+                event.chatId,
+                `Created and selected workspace ${workspaceId} (${label}) — session #${DM_SESSION_NAME}.`,
+                { replyToMessageId: event.messageId },
+            );
+            return;
+        }
+
+        const active = await this.#resolveActiveDmWorkspace(ownerTgid);
+        const activeSession = await this.#resolveActiveDmSession(ownerTgid);
+
+        if (this.#backend.checkQuota !== undefined) {
+            const quota = await this.#backend.checkQuota(ownerTgid);
+            if (quota.overQuota) {
+                await this.#telegram?.sendMessage(
+                    event.chatId,
+                    quota.message ?? "Storage quota reached. Free space before sending new prompts.",
+                    { replyToMessageId: event.messageId },
+                );
+                return;
+            }
+        }
+
+        const dmTypingKey = `${ownerTgid}:${active.workspaceId}:${activeSession}`;
+        this.#startTyping(dmTypingKey, event.chatId, null);
+        let service;
+        try {
+            service = await this.#backend.ensureService(ownerTgid, active.workspaceId);
+        } catch (error) {
+            this.#stopTyping(dmTypingKey);
+            throw error;
+        }
+
+        try {
+            await this.#acpBridge.promptSession({
+                ownerTgid,
+                origin: service.origin,
+                ...(service.getAuthToken !== undefined ? { getAuthToken: service.getAuthToken } : {}),
+                ...(service.workspacePath !== undefined
+                    ? { workspacePath: service.workspacePath }
+                    : {}),
+                workspaceId: active.workspaceId,
+                sessionName: activeSession,
+                actor: formatTelegramActor(event.sender),
+                text: trimmed,
+                messageId: `dm-${event.chatId}-${event.messageId}`,
+                replyToMessageId: event.messageId,
+            });
+        } catch (error) {
+            this.#stopTyping(dmTypingKey);
+            this.#onError?.("dm-prompt", error);
+            await this.#telegram?.sendMessage(
+                event.chatId,
+                "Could not dispatch your message to Plurnk right now. Try again shortly.",
+                { replyToMessageId: event.messageId },
+            );
+        }
+    }
+
+    #validateWorkspaceId(workspaceId: string): string | null {
+        if (this.#backend.validateWorkspaceId !== undefined) {
+            return this.#backend.validateWorkspaceId(workspaceId);
+        }
+        if (!isValidWorkspaceId(workspaceId)) {
+            return "Workspace IDs must start with a letter/digit and use only letters, digits, '.', '_' or '-' (max 63 chars).";
+        }
+        return null;
+    }
+
+    async #discoverRemoteWorkspaces(ownerTgid: string): Promise<readonly RemoteWorkspaceSummary[]> {
+        if (
+            this.#backend.discoverRemoteWorkspaces !== true ||
+            this.#acpBridge.listWorkspaces === undefined
+        ) {
+            return [];
+        }
+        try {
+            const service = await this.#backend.ensureService(ownerTgid);
+            return await this.#acpBridge.listWorkspaces({
+                ownerTgid,
+                origin: service.origin,
+                ...(service.getAuthToken !== undefined ? { getAuthToken: service.getAuthToken } : {}),
+            });
+        } catch (error) {
+            this.#onError?.("workspace-list", error);
+            return [];
+        }
+    }
+
+    async #listOwnerWorkspaceChoices(ownerTgid: string): Promise<readonly WorkspaceChoice[]> {
+        const local = await this.#store.listWorkspacesByOwner(ownerTgid);
+        const byId = new Map<string, WorkspaceChoice>();
+        for (const ws of local) {
+            byId.set(ws.workspaceId, {
+                workspaceId: ws.workspaceId,
+                label: ws.label,
+                kind: ws.kind,
+                active: ws.active,
+            });
+        }
+        const remote = await this.#discoverRemoteWorkspaces(ownerTgid);
+        for (const ws of remote) {
+            if (!byId.has(ws.name)) {
+                byId.set(ws.name, {
+                    workspaceId: ws.name,
+                    label: ws.projectLabel ?? ws.name,
+                    kind: "remote",
+                    active: true,
+                });
+            }
+        }
+        return [...byId.values()];
+    }
+
+    async #selectDmWorkspace(
+        ownerTgid: string,
+        workspaceId: string,
+    ): Promise<BoundWorkspace | null> {
+        const local = await this.#store.getWorkspaceByOwnerAndId(ownerTgid, workspaceId);
+        if (local !== null) {
+            await this.#store.setDmActiveWorkspace(ownerTgid, local.workspaceId);
+            return local;
+        }
+        const remote = await this.#discoverRemoteWorkspaces(ownerTgid);
+        const matched = remote.find((ws) => ws.name === workspaceId);
+        if (matched === undefined) {
+            return null;
+        }
+        const created = await this.#store.upsertWorkspace({
+            ownerTgid,
+            workspaceId: matched.name,
+            label: (matched.projectLabel ?? matched.name).slice(0, 160),
+            kind: "personal",
+            chatId: null,
+            active: true,
+        });
+        await this.#store.setDmActiveWorkspace(ownerTgid, created.workspaceId);
+        return created;
+    }
+
+    async #resolveActiveDmWorkspace(ownerTgid: string): Promise<BoundWorkspace> {
+        const pref = await this.#store.getDmPreference(ownerTgid);
+        if (pref !== null) {
+            const ws = await this.#store.getWorkspaceByOwnerAndId(ownerTgid, pref.activeWorkspaceId);
+            if (ws !== null) {
+                return ws;
+            }
+        }
+
+        const existing = await this.#store.listWorkspacesByOwner(ownerTgid);
+        if (existing.length > 0) {
+            await this.#store.setDmActiveWorkspace(ownerTgid, existing[0].workspaceId);
+            return existing[0];
+        }
+
+        const remote = await this.#discoverRemoteWorkspaces(ownerTgid);
+        if (remote.length > 0) {
+            const first = remote[0];
+            const bound = await this.#store.upsertWorkspace({
+                ownerTgid,
+                workspaceId: first.name,
+                label: (first.projectLabel ?? first.name).slice(0, 160),
+                kind: "personal",
+                chatId: null,
+                active: true,
+            });
+            await this.#store.setDmActiveWorkspace(ownerTgid, bound.workspaceId);
+            return bound;
+        }
+
+        const created = await this.#store.upsertWorkspace({
+            ownerTgid,
+            workspaceId: DEFAULT_PERSONAL_WORKSPACE_ID,
+            label: "Personal",
+            kind: "personal",
+            chatId: null,
+            active: true,
+        });
+        await this.#store.setDmActiveWorkspace(ownerTgid, created.workspaceId);
+        return created;
+    }
+
+    async #resolveActiveDmSession(ownerTgid: string): Promise<string> {
+        const pref = await this.#store.getDmPreference(ownerTgid);
+        return pref?.activeSessionName || DM_SESSION_NAME;
+    }
+
+    async #listDmSessions(ownerTgid: string, workspaceId: string): Promise<readonly string[]> {
+        const names = new Set<string>([DM_SESSION_NAME]);
+        if (this.#acpBridge.listSessions !== undefined) {
+            try {
+                const service = await this.#backend.ensureService(ownerTgid, workspaceId);
+                const listed = await this.#acpBridge.listSessions({
+                    ownerTgid,
+                    origin: service.origin,
+                    ...(service.getAuthToken !== undefined
+                        ? { getAuthToken: service.getAuthToken }
+                        : {}),
+                    workspaceId,
+                });
+                for (const item of listed) {
+                    if (SESSION_NAME_PATTERN.test(item.name)) {
+                        names.add(item.name);
+                    }
+                }
+            } catch (error) {
+                this.#onError?.("session-list", error);
+            }
+        }
+        return [...names];
+    }
+
+    async #flushWorkspaceTranscript(
+        workspace: BoundWorkspace,
+        service: {
+            readonly origin: string;
+            readonly workspacePath?: string;
+            readonly getAuthToken?: () => Promise<string | null>;
+        },
+        sessionName: string = GROUP_SESSION_NAME,
+    ): Promise<void> {
+        await this.#transcripts.flush(
+            workspace.id,
+            async ({ entryUri, text }) => {
+                await this.#acpBridge.appendSessionEntry({
+                    ownerTgid: workspace.ownerTgid,
+                    origin: service.origin,
+                    ...(service.getAuthToken !== undefined
+                        ? { getAuthToken: service.getAuthToken }
+                        : {}),
+                    ...(service.workspacePath !== undefined
+                        ? { workspacePath: service.workspacePath }
+                        : {}),
+                    workspaceId: workspace.workspaceId,
+                    sessionName,
+                    entryUri,
+                    text,
+                });
+            },
+            sessionName,
+        );
+    }
+
+    async #resolveDeliveryTarget(
+        ownerTgid: string,
+        workspaceId: string,
+        sessionName: string,
+    ): Promise<{ readonly chatId: string; readonly threadId: number | null } | null> {
+        const workspace = await this.#store.getWorkspaceByOwnerAndId(ownerTgid, workspaceId);
+        if (
+            workspace !== null &&
+            workspace.kind === "group" &&
+            isGroupSessionName(sessionName)
+        ) {
+            if (!workspace.active || workspace.chatId === null) {
+                return null;
+            }
+            return {
+                chatId: workspace.chatId,
+                threadId: threadIdFromSessionName(sessionName),
+            };
+        }
+
+        if (sessionName === DM_SESSION_NAME) {
+            return { chatId: ownerTgid, threadId: null };
+        }
+        const pref = await this.#store.getDmPreference(ownerTgid);
+        if (
+            pref !== null &&
+            pref.activeWorkspaceId === workspaceId &&
+            pref.activeSessionName === sessionName
+        ) {
+            return { chatId: ownerTgid, threadId: null };
+        }
+        return null;
+    }
+
+    #renderWorkspacesMenu(
+        list: readonly WorkspaceChoice[],
+        activeWorkspaceId: string,
+        activeSessionName: string,
+    ): { readonly text: string; readonly inlineKeyboard: TelegramInlineKeyboard } {
+        const lines = list.map(
+            (ws) =>
+                `${ws.workspaceId === activeWorkspaceId ? "* " : "  "}${ws.workspaceId} (${ws.kind}${ws.active ? "" : ", paused"}): ${ws.label}`,
+        );
+        const rows: Array<Array<{ readonly text: string; readonly callbackData: string }>> = [];
+        const limited = list.slice(0, 20);
+        for (let i = 0; i < limited.length; i += 2) {
+            const pair = limited.slice(i, i + 2).map((ws) => {
+                const prefix = ws.workspaceId === activeWorkspaceId ? "✓ " : "";
+                const label = `${prefix}${ws.label}`.slice(0, 32);
+                return { text: label, callbackData: `ws:${ws.workspaceId}` };
+            });
+            rows.push(pair);
+        }
+        return {
+            text: `Your workspaces (DM targets #${activeSessionName}):\n${lines.join("\n")}\n\nTap a workspace below or use /use <workspaceId> to switch.`,
+            inlineKeyboard: rows,
+        };
+    }
+
+    #renderSessionsMenu(
+        workspaceId: string,
+        sessions: readonly string[],
+        activeSessionName: string,
+    ): { readonly text: string; readonly inlineKeyboard: TelegramInlineKeyboard } {
+        const lines = sessions.map(
+            (name) => `${name === activeSessionName ? "* " : "  "}#${name}`,
+        );
+        const rows: Array<Array<{ readonly text: string; readonly callbackData: string }>> = [];
+        const limited = sessions.slice(0, 20);
+        for (let i = 0; i < limited.length; i += 2) {
+            rows.push(
+                limited.slice(i, i + 2).map((name) => ({
+                    text: `${name === activeSessionName ? "✓ " : ""}#${name}`.slice(0, 32),
+                    callbackData: `sess:${name}`,
+                })),
+            );
+        }
+        return {
+            text: `Sessions on workspace "${workspaceId}":\n${lines.join("\n")}\n\nTap a session below or use /session <name> to switch.`,
+            inlineKeyboard: rows,
+        };
+    }
+
+    #startTyping(key: string, chatId: string, threadId: number | null): void {
+        this.#stopTyping(key);
+        if (this.#telegram === null) return;
+        const sendTyping = (): void => {
+            void this.#telegram
+                ?.sendChatAction(chatId, "typing", threadId !== null ? { threadId } : undefined)
+                .catch(() => undefined);
+        };
+        sendTyping();
+        const timer = setInterval(sendTyping, this.#typingIntervalMs);
+        timer.unref();
+        const deadline = setTimeout(() => {
+            this.#stopTyping(key);
+        }, MAX_TYPING_DURATION_MS);
+        deadline.unref();
+        this.#typingHandles.set(key, { timer, deadline });
+    }
+
+    #stopTyping(key: string): void {
+        const handle = this.#typingHandles.get(key);
+        if (handle === undefined) return;
+        this.#typingHandles.delete(key);
+        clearInterval(handle.timer);
+        clearTimeout(handle.deadline);
+    }
+
+    #stopAllTyping(): void {
+        for (const handle of this.#typingHandles.values()) {
+            clearInterval(handle.timer);
+            clearTimeout(handle.deadline);
+        }
+        this.#typingHandles.clear();
+    }
+}

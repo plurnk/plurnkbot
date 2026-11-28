@@ -1,0 +1,76 @@
+# @plurnk/plurnkbot Specification
+
+This document is the normative contract for `@plurnk/plurnkbot`, the open-source self-hosted Telegram bot and embeddable Telegram-to-Plurnk ACP bridge. Every `{§...}` requirement below is witness-checked against source and tests by `plurnk-spec-check`.
+
+---
+
+## §plurnkbot-configuration Configuration Boundary
+
+Every non-secret default lives in `.env.defaults` and enters exclusively through `@plurnk/plurnk-meta` `Knob` with zero reader-local fallbacks:
+
+| Knob | Default | Contract |
+| --- | --- | --- |
+| `PLURNK_URL` | `http://127.0.0.1:1066` | Bare `http:` or `https:` origin of the target `plurnk-service` daemon (no path, query, credentials, or trailing slash). |
+| `PLURNK_PUBLIC_URL` | *(empty)* | Optional bare `http:` or `https:` origin of `plurnk-web`. Inline keyboard "Review in Web" buttons are rendered only when this is an `https:` origin. |
+| `PLURNKBOT_OWNER_TGIDS` | *(empty)* | Comma-separated numeric Telegram user IDs authorized to own/administer the bot in standalone mode. Non-numeric entries fail fast with `ConfigurationError`. |
+| `PLURNKBOT_BOT_HANDLE` | *(empty)* | Optional bot username (leading `@` stripped). When empty, startup auto-discovers the handle via Telegram `getMe`. |
+| `PLURNKBOT_TELEGRAM_API_ORIGIN` | `https://api.telegram.org` | Bare `http:` or `https:` Telegram Bot API origin. |
+| `PLURNKBOT_TRANSPORT` | `polling` | Ingress transport mode: `polling` (`getUpdates` long-polling, works behind NAT) or `webhook`. |
+| `PLURNKBOT_POLL_TIMEOUT_SEC` | `30` | Long-polling timeout in seconds (`1..50`). |
+| `PLURNKBOT_POLL_DROP_PENDING` | `0` | Whether `deleteWebhook` drops pending updates when switching to polling (`0` or `1`). |
+| `PLURNKBOT_HOST` / `PLURNKBOT_PORT` | `127.0.0.1` / `3500` | Local bind address and port (`0..65535`) for webhook and/or loopback `/mcp` HTTP routes. |
+| `PLURNKBOT_PUBLIC_ORIGIN` | *(empty)* | Bare external `http:` or `https:` origin required when `PLURNKBOT_TRANSPORT=webhook`. |
+| `PLURNKBOT_TELEGRAM_SET_WEBHOOK` | `0` | Whether webhook startup registers `${PLURNKBOT_PUBLIC_ORIGIN}/webhooks/telegram` with Telegram (`0` or `1`). |
+| `PLURNKBOT_MCP_ENABLED` | `0` | Whether to expose the loopback-only Streamable HTTP `/mcp` server (`0` or `1`). |
+| `PLURNKBOT_STOP_TIMEOUT_MS` | `10000` | Positive graceful shutdown drain budget in milliseconds. |
+| `PLURNKBOT_DB_PATH` | `data/plurnkbot.db` | Local SQLite database storing Telegram chat bindings, topics, DM preferences, transcript spools, and update deduplication. |
+
+Secrets (`TELEGRAM_BOT_TOKEN`, optional `PLURNK_AUTH_TOKEN`, and `PLURNKBOT_MCP_TOKEN`) enter exclusively via process environment or gitignored `0600` `.env.keys`, never `.env.defaults` or source code, and are redacted from error messages.
+
+---
+
+## §plurnkbot-runner Standalone Runner and HTTP Lifecycle
+
+| Contract | Requirement |
+| --- | --- |
+| Default zero-port polling | When `PLURNKBOT_TRANSPORT=polling` and `PLURNKBOT_MCP_ENABLED=0`, startup opens no listening TCP socket, clears any stale webhook via `deleteWebhook`, and runs `TelegramPoller` with exponential backoff and immediate `AbortSignal` cancellation on shutdown. |
+| Webhook / MCP HTTP listener | Opened only when `PLURNKBOT_TRANSPORT=webhook` or `PLURNKBOT_MCP_ENABLED=1`. Serves `GET /health`, optional `POST /webhooks/telegram`, and optional loopback-only `/mcp`. Returns RFC 9457 Problem Details (`application/problem+json`) for errors (`404`, `405`, `503` during drain). |
+| Handle auto-discovery & commands | Resolves `botHandle` from `PLURNKBOT_BOT_HANDLE` or Telegram `getMe`, then registers `DEFAULT_PRIVATE_BOT_COMMANDS` (`all_private_chats`) and `DEFAULT_GROUP_BOT_COMMANDS` (`all_group_chats`) via `setMyCommands`. |
+| Graceful shutdown | `stop()` aborts polling, flips HTTP health/routes to `503`, drains in-flight HTTP and Telegram tasks within `PLURNKBOT_STOP_TIMEOUT_MS`, closes ACP/SSE connections, and closes SQLite cleanly. |
+
+---
+
+## §plurnkbot-backend-seam Plurnk Runtime and State Seams
+
+`@plurnk/plurnkbot` separates Telegram/ACP bridge mechanics from hosting topology through two public TypeScript contracts:
+
+| Seam | Contract |
+| --- | --- |
+| `PlurnkBackend` | Abstracts owner authorization (`authorizeOwner`), Plurnk daemon coordinates + optional bearer auth (`ensureService`), optional quota enforcement (`checkQuota`), workspace ID validation (`validateWorkspaceId`), optional web deep-links (`buildWebSessionUrl`, `webHomeUrl`), optional `/mcp` bearer verification (`authenticateMcpToken`), and remote ACP workspace discovery (`discoverRemoteWorkspaces`). |
+| `SingleServiceBackend` | Built-in single-user implementation targeting one `PLURNK_URL`, restricting ownership to `PLURNKBOT_OWNER_TGIDS`, enabling live remote `workspace.list` / `workspace.create` / `workspace.sessions`, emitting HTTPS-only web deep-links, and verifying `PLURNKBOT_MCP_TOKEN` in constant time. |
+| `TelegramStateStore` | Abstracts persistence of workspace bindings, DM preferences (`activeWorkspaceId`, `activeSessionName`), forum topics, transcript spool rows, and update deduplication. Built-in `SqliteTelegramStateStore` enforces SQL-only boundaries via `@possumtech/sqlrite` (`migrations/`, `sql/`). |
+
+---
+
+## §plurnkbot-telegram-bridge Telegram Bridge, ACP Transport, and Interactivity
+
+| Contract | Requirement |
+| --- | --- |
+| Ingress deduplication & serialization | Both `handleWebhook` (HKDF-verified via `X-Telegram-Bot-Api-Secret-Token` with `timingSafeEqual`) and `TelegramPoller` funnel raw Telegram updates through `ingestUpdate()`, deduplicating `update_id` in durable state and serializing per-chat/session work. |
+| Group binding & admin safety | Joining a group requires an authorized owner who is also a Telegram group administrator (`getChatMember`). Demoting or removing the deploying admin pauses live delivery (`active = 0`). Supergroup chat migrations preserve the binding. |
+| Live workspace & session binding | In single-user mode (`discoverRemoteWorkspaces: true`), `/workspaces` merges live `plurnk-service` workspaces (`workspace.list`) with local bindings; `/bind [workspaceId]` lets an authorized group admin attach any group directly to an existing workspace via inline picker or explicit ID; `/sessions` and `/session <name>` switch the active DM session (default `#dm`). |
+| Forum topics ↔ Plurnk sessions | Group messages with `is_topic_message: true` and `message_thread_id = T` map to Plurnk session `#topic-<T>` (main/General chat remains `#chat`). Implicit Telegram topic-root `reply_to_message` pointers harvest topic titles without triggering false reply-to-bot wakes. |
+| Transcript hoovering & durable actors | Every message in a bound group is spooled without waking the model; on wake (mention, reply-to-bot, or command), spooled lines flush over ACP into `session://<session>/transcript/YYYY-MM-DD.jsonl` and prompts carry structured `_meta.plurnk.actor = { id, handle?, name? }`. |
+| Inline proposal approvals | `PlurnkAcpBridge` races `session/requestPermission` alongside `plurnk-web` (never auto-rejecting on delivery errors). `TelegramBridge` posts an inline **Approve / Reject** HTML card (plus **Review in Web** only for HTTPS URLs), strictly verifying `callback_query.from.id === ownerTgid`, and collapses the card via `editMessageText` once resolved in Telegram, web, or timeout. |
+| Formatting & live feedback | Outbound replies convert Markdown to safe Telegram HTML (`markdownToTelegramHtml`, preserving code blocks and `snake_case` identifiers) with automatic plain-text fallback on HTTP `400` entity parse errors and 4,096-character chunking. Active loops maintain a 4s topic-aware `typing` heartbeat (`loop/started` → `loop/terminated`/`done`/`fail`) and acknowledge group wakes with a best-effort `👀` reaction. |
+
+---
+
+## §plurnkbot-mcp Loopback MCP Server
+
+`PlurnkbotMcpServer` exposes Streamable HTTP MCP (`2025-03-26`) at `POST /mcp` (and `DELETE /mcp`) under strict boundary enforcement:
+
+| Contract | Requirement |
+| --- | --- |
+| Loopback & auth boundary | Rejects non-loopback peers or forwarded proxy headers (`X-Forwarded-*`, `Forwarded`) with `404`. Authenticates `Authorization: Bearer <token>` via `authenticateToken` (`401` on failure) and requires `X-Plurnk-Workspace`. |
+| Workspace & topic scoping | Resolves the bound workspace strictly for the authenticated owner and scopes `send_message`, `react`, and `room_info` to that workspace's Telegram chat and optional `X-Plurnk-Session` topic thread (`#topic-<T>`). Records outbound group messages in the room transcript. |

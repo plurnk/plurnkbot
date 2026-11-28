@@ -1,0 +1,578 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { readConfig } from "../Config.ts";
+import Plurnkbot from "../Plurnkbot.ts";
+import { projectAgentReply, SseParser } from "./NotificationsClient.ts";
+import type {
+    AcpBridgePort,
+    CreateWorkspaceRequest,
+    EntryAppendRequest,
+    ListSessionsRequest,
+    PlurnkTargetCoords,
+    PromptSessionReceipt,
+    PromptSessionRequest,
+    RemoteSessionSummary,
+    RemoteWorkspaceSummary,
+} from "./PlurnkAcpBridge.ts";
+import { buildWebSessionUrl, SingleServiceBackend } from "./PlurnkBackend.ts";
+import TelegramBridge, {
+    DM_SESSION_NAME,
+    GROUP_SESSION_NAME,
+    sessionNameForThread,
+    threadIdFromSessionName,
+    workspaceIdForGroup,
+} from "./TelegramBridge.ts";
+import TelegramClient, {
+    chunkTelegramMessage,
+    deriveTelegramWebhookSecret,
+    TELEGRAM_WEBHOOK_PATH,
+    type TelegramCallbackAnswerOptions,
+    type TelegramChatActionOptions,
+    type TelegramChatRole,
+    type TelegramEditOptions,
+    type TelegramInboundEvent,
+    type TelegramParticipant,
+    type TelegramSendOptions,
+    type TelegramTransport,
+} from "./TelegramClient.ts";
+import { SqliteTelegramStateStore } from "./TelegramStateStore.ts";
+import { formatPreviewLine, formatTranscriptRecord, transcriptEntryUri } from "./TranscriptStore.ts";
+
+class MockTelegramTransport implements TelegramTransport {
+    readonly #parser: TelegramClient;
+    readonly roles = new Map<string, TelegramChatRole | null>();
+    readonly sent: Array<{
+        readonly messageId: string;
+        readonly chatId: string;
+        readonly text: string;
+        readonly options?: TelegramSendOptions;
+    }> = [];
+    readonly edits: Array<{
+        readonly chatId: string;
+        readonly messageId: string;
+        readonly text: string;
+        readonly options?: TelegramEditOptions;
+    }> = [];
+    readonly answers: Array<{
+        readonly callbackQueryId: string;
+        readonly options?: TelegramCallbackAnswerOptions;
+    }> = [];
+    readonly actions: Array<{
+        readonly chatId: string;
+        readonly action: string;
+        readonly options?: TelegramChatActionOptions;
+    }> = [];
+    readonly reactions: Array<{
+        readonly chatId: string;
+        readonly messageId: string;
+        readonly emoji: string;
+    }> = [];
+    readonly webhooks: string[] = [];
+    #nextMessageId = 100;
+
+    constructor(botToken = "test-bot-token", publicOrigin = "https://bot.example.com") {
+        this.#parser = new TelegramClient({
+            apiOrigin: "https://api.telegram.org",
+            botToken,
+            botHandle: "plurnkbot",
+            publicOrigin,
+        });
+    }
+
+    get webhookSecret(): string {
+        return this.#parser.webhookSecret;
+    }
+    verifyWebhookSecret(suppliedToken: string | undefined): void {
+        this.#parser.verifyWebhookSecret(suppliedToken);
+    }
+    async registerWebhook(webhookUrl: string): Promise<void> {
+        this.webhooks.push(webhookUrl);
+    }
+    parseUpdate(payload: unknown): readonly TelegramInboundEvent[] {
+        return this.#parser.parseUpdate(payload);
+    }
+    async getChatMember(chatId: string, tgid: string): Promise<TelegramChatRole | null> {
+        return this.roles.get(`${chatId}:${tgid}`) ?? null;
+    }
+    async listChatAdministrators(): Promise<readonly TelegramParticipant[]> {
+        return [];
+    }
+    async sendMessage(
+        chatId: string,
+        text: string,
+        options?: TelegramSendOptions,
+    ): Promise<string | null> {
+        this.#nextMessageId += 1;
+        const messageId = String(this.#nextMessageId);
+        this.sent.push({ messageId, chatId, text, ...(options === undefined ? {} : { options }) });
+        return messageId;
+    }
+    async editMessageText(
+        chatId: string,
+        messageId: string,
+        text: string,
+        options?: TelegramEditOptions,
+    ): Promise<void> {
+        this.edits.push({ chatId, messageId, text, ...(options === undefined ? {} : { options }) });
+    }
+    async answerCallbackQuery(
+        callbackQueryId: string,
+        options?: TelegramCallbackAnswerOptions,
+    ): Promise<void> {
+        this.answers.push({ callbackQueryId, ...(options === undefined ? {} : { options }) });
+    }
+    async sendChatAction(
+        chatId: string,
+        action: "typing",
+        options?: TelegramChatActionOptions,
+    ): Promise<void> {
+        this.actions.push({ chatId, action, ...(options === undefined ? {} : { options }) });
+    }
+    async setMessageReaction(chatId: string, messageId: string, emoji: string): Promise<void> {
+        this.reactions.push({ chatId, messageId, emoji });
+    }
+}
+
+class RecordingAcpBridge implements AcpBridgePort {
+    readonly prompts: PromptSessionRequest[] = [];
+    readonly appends: EntryAppendRequest[] = [];
+    readonly createdWorkspaces: CreateWorkspaceRequest[] = [];
+    remoteWorkspaces: RemoteWorkspaceSummary[] = [
+        { id: 1, name: "plurnkbot", projectRoot: "/srv/plurnkbot", projectLabel: "plurnkbot" },
+        { id: 2, name: "notes", projectRoot: "/srv/notes", projectLabel: "Notes" },
+    ];
+    remoteSessions = new Map<string, RemoteSessionSummary[]>([
+        [
+            "plurnkbot",
+            [
+                { id: 1, name: "main" },
+                { id: 2, name: "dm" },
+            ],
+        ],
+    ]);
+
+    async promptSession(request: PromptSessionRequest): Promise<PromptSessionReceipt> {
+        this.prompts.push(request);
+        return {
+            messageId: request.messageId,
+            loopId: this.prompts.length,
+            acpSessionId: `1#${request.sessionName}`,
+        };
+    }
+    async appendSessionEntry(request: EntryAppendRequest): Promise<void> {
+        this.appends.push(request);
+    }
+    async listWorkspaces(_target: PlurnkTargetCoords): Promise<readonly RemoteWorkspaceSummary[]> {
+        return this.remoteWorkspaces;
+    }
+    async createWorkspace(request: CreateWorkspaceRequest): Promise<RemoteWorkspaceSummary> {
+        this.createdWorkspaces.push(request);
+        const created: RemoteWorkspaceSummary = {
+            id: this.remoteWorkspaces.length + 1,
+            name: request.name,
+            projectRoot: request.projectRoot ?? null,
+            projectLabel: request.name,
+        };
+        this.remoteWorkspaces.push(created);
+        return created;
+    }
+    async listSessions(request: ListSessionsRequest): Promise<readonly RemoteSessionSummary[]> {
+        return this.remoteSessions.get(request.workspaceId) ?? [];
+    }
+    async stopOwner(): Promise<void> {}
+    async stopAll(): Promise<void> {}
+}
+
+describe("{§plurnkbot-telegram-bridge} Telegram client, SSE parser, and transcript helpers", () => {
+    it("{§plurnkbot-telegram-bridge} verifies HKDF webhook secrets, registers allowed_updates, chunks messages, and builds web URLs", async () => {
+        const secret = deriveTelegramWebhookSecret("123456:SECRET_TOKEN", "https://bot.example.com");
+        assert.equal(secret.length, 43);
+
+        const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+        const client = new TelegramClient({
+            apiOrigin: "https://api.telegram.test",
+            botToken: "123456:SECRET_TOKEN",
+            botHandle: "plurnkbot",
+            publicOrigin: "https://bot.example.com",
+            fetchImpl: async (input, init) => {
+                calls.push({
+                    url: String(input),
+                    body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+                });
+                return new Response(JSON.stringify({ ok: true, result: true }), {
+                    status: 200,
+                    headers: { "Content-Type": "application/json" },
+                });
+            },
+        });
+        assert.doesNotThrow(() => client.verifyWebhookSecret(secret));
+        assert.throws(() => client.verifyWebhookSecret("wrong-secret"));
+
+        await client.registerWebhook("https://bot.example.com/webhooks/telegram");
+        assert.equal(calls.length, 1);
+        assert.deepEqual(calls[0].body.allowed_updates, [
+            "message",
+            "my_chat_member",
+            "chat_member",
+            "callback_query",
+        ]);
+
+        const long = `${"alpha ".repeat(900)}\n\n${"beta ".repeat(900)}`;
+        const chunks = chunkTelegramMessage(long);
+        assert.ok(chunks.length >= 3);
+        for (const chunk of chunks) {
+            assert.ok(chunk.length <= 4096);
+        }
+
+        assert.equal(sessionNameForThread(null), GROUP_SESSION_NAME);
+        assert.equal(sessionNameForThread(42), "topic-42");
+        assert.equal(threadIdFromSessionName("topic-42"), 42);
+        assert.equal(threadIdFromSessionName("chat"), null);
+        assert.equal(
+            buildWebSessionUrl("https://bot.example.com/", "plurnkbot", "topic-42"),
+            "https://bot.example.com/~/plurnkbot#topic-42",
+        );
+    });
+
+    it("{§plurnkbot-telegram-bridge} parses SSE frames and projects agent replies without echoing internal traffic", () => {
+        const parser = new SseParser();
+        const frames = parser.push(
+            'id: 42\nevent: log/entry\ndata: {"id":42,"event":"log/entry","timestamp":1,"workspaceId":7,"sessionId":3,"data":{}}\n\n',
+        );
+        assert.equal(frames.length, 1);
+        assert.equal(frames[0].id, "42");
+
+        const projected = projectAgentReply({
+            id: 9,
+            loopId: 4,
+            sessionName: "chat",
+            origin: "model",
+            op: "done",
+            statusRx: 200,
+            tx: JSON.stringify({ body: "All set!" }),
+            rx: JSON.stringify({ repliedTo: ["message://chat/1"] }),
+            attrs: JSON.stringify({ kind: "reply" }),
+        });
+        assert.deepEqual(projected, {
+            entryId: 9,
+            loopId: 4,
+            sessionName: "chat",
+            op: "done",
+            text: "All set!",
+        });
+
+        assert.equal(
+            projectAgentReply({
+                id: 10,
+                loopId: 4,
+                sessionName: "chat",
+                origin: "model",
+                op: "send",
+                statusRx: 200,
+                scheme: "session",
+                tx: "internal note",
+                attrs: JSON.stringify({ to: "session://worker" }),
+            }),
+            null,
+        );
+
+        const rec = JSON.parse(
+            formatTranscriptRecord({
+                messageId: "55",
+                dateSec: 1_700_000_000,
+                sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+                text: "hello group",
+            }),
+        ) as { id: string; actor: string; handle: string; text: string };
+        assert.equal(rec.id, "55");
+        assert.equal(rec.actor, "1001");
+        assert.equal(rec.handle, "alice");
+        assert.equal(transcriptEntryUri("2026-11-27", "topic-42"), "session://topic-42/transcript/2026-11-27.jsonl");
+        assert.match(
+            formatPreviewLine({
+                messageId: "55",
+                dateSec: 1_700_000_000,
+                sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+                text: "line1\nline2",
+            }),
+            /Alice \(@alice\): line1 ↵ line2/u,
+        );
+    });
+});
+
+describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user owner auth, live /workspaces, /bind, /sessions, and webhook lifecycle", () => {
+    it("{§plurnkbot-telegram-bridge} refuses strangers, discovers live workspaces, binds groups via /bind, and switches DM sessions via /sessions", async (t) => {
+        const store = await SqliteTelegramStateStore.open(":memory:");
+        t.after(() => store.close());
+
+        const telegram = new MockTelegramTransport();
+        const acpBridge = new RecordingAcpBridge();
+        const backend = new SingleServiceBackend({
+            plurnkUrl: "http://127.0.0.1:1066",
+            ownerTgids: ["1001"],
+            publicUrl: "https://plurnk.example.com",
+        });
+        const bridge = new TelegramBridge({
+            botHandle: "plurnkbot",
+            store,
+            backend,
+            telegram,
+            acpBridge,
+        });
+
+        // 1. Unauthorized stranger DM is refused and never prompts Plurnk
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "9999",
+            sender: { tgid: "9999", username: "stranger", displayName: "Stranger", isBot: false },
+            messageId: "1",
+            dateSec: 1_700_000_000,
+            text: "hello",
+        });
+        assert.equal(acpBridge.prompts.length, 0);
+        assert.match(telegram.sent.at(-1)!.text, /private Plurnk instance/u);
+
+        // 2. Owner runs /workspaces -> discovers live remote workspaces from Plurnk!
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            messageId: "2",
+            dateSec: 1_700_000_005,
+            text: "/workspaces",
+        });
+        const wsMsg = telegram.sent.at(-1)!;
+        assert.match(wsMsg.text, /plurnkbot/u);
+        assert.match(wsMsg.text, /notes/u);
+        assert.ok(
+            wsMsg.options?.inlineKeyboard?.flat().some((b) => "callbackData" in b && b.callbackData === "ws:notes"),
+        );
+
+        // 3. Owner runs /sessions and taps #main inline button
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            messageId: "3",
+            dateSec: 1_700_000_010,
+            text: "/sessions",
+        });
+        const sessMsg = telegram.sent.at(-1)!;
+        assert.ok(
+            sessMsg.options?.inlineKeyboard?.flat().some((b) => "callbackData" in b && b.callbackData === "sess:main"),
+        );
+        await bridge.processEvent({
+            kind: "callback_query",
+            callbackQueryId: "cb-sess-1",
+            from: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            chatId: "1001",
+            messageId: sessMsg.messageId,
+            threadId: null,
+            data: "sess:main",
+        });
+        assert.equal(telegram.answers.at(-1)?.options?.text, "Switched DM session to #main");
+
+        // 4. DM prompt now routes directly to plurnkbot#main with origin http://127.0.0.1:1066
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            messageId: "4",
+            dateSec: 1_700_000_015,
+            text: "Check status",
+        });
+        assert.equal(acpBridge.prompts.length, 1);
+        assert.equal(acpBridge.prompts[0].origin, "http://127.0.0.1:1066");
+        assert.equal(acpBridge.prompts[0].workspaceId, "plurnkbot");
+        assert.equal(acpBridge.prompts[0].sessionName, "main");
+        assert.equal(acpBridge.prompts[0].workspacePath, undefined);
+
+        // Reply on plurnkbot#main routes straight back to owner DM!
+        await bridge.deliverAcpReply({
+            ownerTgid: "1001",
+            workspaceId: "plurnkbot",
+            sessionName: "main",
+            text: "Everything is green.",
+            op: "done",
+            replyToMessageId: "4",
+        });
+        assert.equal(telegram.sent.at(-1)?.chatId, "1001");
+        assert.equal(telegram.sent.at(-1)?.text, "Everything is green.");
+
+        // 5. /bind in an unlinked group (bot added while offline!) opens inline picker & binds directly to "notes"
+        telegram.roles.set("-100555:1001", "admin");
+        await bridge.processEvent({
+            kind: "group_message",
+            group: { chatId: "-100555", title: "My Notes Group" },
+            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            messageId: "10",
+            threadId: null,
+            topicTitle: null,
+            replyToMessageId: null,
+            dateSec: 1_700_000_020,
+            rawText: "/bind",
+            isMention: false,
+            isReplyToBot: false,
+            isCommand: true,
+            promptText: "/bind",
+        });
+        const bindPicker = telegram.sent.at(-1)!;
+        assert.ok(
+            bindPicker.options?.inlineKeyboard?.flat().some((b) => "callbackData" in b && b.callbackData === "bind:notes"),
+        );
+
+        await bridge.processEvent({
+            kind: "callback_query",
+            callbackQueryId: "cb-bind-1",
+            from: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            chatId: "-100555",
+            messageId: bindPicker.messageId,
+            threadId: null,
+            data: "bind:notes",
+        });
+        const bound = await store.getWorkspaceByChatId("-100555");
+        assert.equal(bound?.workspaceId, "notes");
+        assert.equal(bound?.kind, "group");
+        assert.equal(bound?.active, true);
+
+        // 6. Untagged chatter hoovers without wake; tagged message flushes transcript & wakes "notes"
+        await bridge.processEvent({
+            kind: "group_message",
+            group: { chatId: "-100555", title: "My Notes Group" },
+            sender: { tgid: "2002", username: "bob", displayName: "Bob", isBot: false },
+            messageId: "11",
+            threadId: null,
+            topicTitle: null,
+            replyToMessageId: null,
+            dateSec: 1_700_000_030,
+            rawText: "Remember to pack cables",
+            isMention: false,
+            isReplyToBot: false,
+            isCommand: false,
+            promptText: "Remember to pack cables",
+        });
+        assert.equal(acpBridge.prompts.length, 1);
+
+        await bridge.processEvent({
+            kind: "group_message",
+            group: { chatId: "-100555", title: "My Notes Group" },
+            sender: { tgid: "2002", username: "bob", displayName: "Bob", isBot: false },
+            messageId: "12",
+            threadId: null,
+            topicTitle: null,
+            replyToMessageId: null,
+            dateSec: 1_700_000_035,
+            rawText: "@plurnkbot add that to checklist",
+            isMention: true,
+            isReplyToBot: false,
+            isCommand: false,
+            promptText: "add that to checklist",
+        });
+        assert.equal(acpBridge.appends.length, 1);
+        assert.equal(acpBridge.prompts.length, 2);
+        assert.equal(acpBridge.prompts[1].workspaceId, "notes");
+        assert.equal(acpBridge.prompts[1].sessionName, GROUP_SESSION_NAME);
+        assert.deepEqual(acpBridge.prompts[1].actor, { id: "2002", handle: "bob", name: "Bob" });
+        assert.match(acpBridge.prompts[1].text, /Remember to pack cables/u);
+
+        // 7. /new creates workspace remotely via workspace.create and resets DM session to #dm
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            messageId: "20",
+            dateSec: 1_700_000_040,
+            text: "/new scratchpad Scratch Pad",
+        });
+        assert.equal(acpBridge.createdWorkspaces.length, 1);
+        assert.equal(acpBridge.createdWorkspaces[0].name, "scratchpad");
+        const dmPref = await store.getDmPreference("1001");
+        assert.equal(dmPref?.activeWorkspaceId, "scratchpad");
+        assert.equal(dmPref?.activeSessionName, DM_SESSION_NAME);
+
+        // 8. Owner demotion pauses group delivery and supergroup migration preserves binding
+        await bridge.processEvent({
+            kind: "group_migrated",
+            oldChatId: "-100555",
+            newChatId: "-100999",
+        });
+        assert.equal((await store.getWorkspaceByChatId("-100999"))?.workspaceId, "notes");
+
+        await bridge.processEvent({
+            kind: "member_updated",
+            group: { chatId: "-100999", title: "My Notes Group" },
+            member: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            role: "member",
+        });
+        assert.equal((await store.getWorkspaceByChatId("-100999"))?.active, false);
+    });
+
+    it("{§plurnkbot-telegram-bridge} deduplicates webhook updates and enforces webhook secret in webhook mode", async (t) => {
+        const telegram = new MockTelegramTransport("test-bot-token", "https://bot.example.com");
+        telegram.roles.set("-100123:1001", "admin");
+        const acpBridge = new RecordingAcpBridge();
+
+        const config = readConfig({
+            ...process.env,
+            PLURNKBOT_HOST: "127.0.0.1",
+            PLURNKBOT_PORT: "0",
+            PLURNKBOT_DB_PATH: ":memory:",
+            PLURNKBOT_BOT_HANDLE: "plurnkbot",
+            PLURNKBOT_OWNER_TGIDS: "1001",
+            PLURNKBOT_TRANSPORT: "webhook",
+            PLURNKBOT_PUBLIC_ORIGIN: "https://bot.example.com",
+            PLURNKBOT_TELEGRAM_SET_WEBHOOK: "1",
+        });
+
+        const app = new Plurnkbot({ config, telegram, acpBridge });
+        const summary = await app.start();
+        t.after(() => app.stop());
+
+        assert.equal(telegram.webhooks[0], `https://bot.example.com${TELEGRAM_WEBHOOK_PATH}`);
+
+        // Invalid secret -> 401
+        const badRes = await fetch(`${summary.httpUrl}${TELEGRAM_WEBHOOK_PATH}`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "X-Telegram-Bot-Api-Secret-Token": "wrong",
+            },
+            body: JSON.stringify({ update_id: 1 }),
+        });
+        assert.equal(badRes.status, 401);
+
+        const joinPayload = {
+            update_id: 1001,
+            my_chat_member: {
+                chat: { id: -100123, type: "supergroup", title: "Ops Room" },
+                from: { id: 1001, is_bot: false, first_name: "Alice", username: "alice" },
+                new_chat_member: {
+                    status: "member",
+                    user: { id: 999, is_bot: true, first_name: "Plurnkbot", username: "plurnkbot" },
+                },
+            },
+        };
+        const first = await fetch(`${summary.httpUrl}${TELEGRAM_WEBHOOK_PATH}`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "X-Telegram-Bot-Api-Secret-Token": telegram.webhookSecret,
+            },
+            body: JSON.stringify(joinPayload),
+        });
+        assert.equal(first.status, 200);
+        assert.equal(((await first.json()) as { duplicate: boolean }).duplicate, false);
+
+        const dup = await fetch(`${summary.httpUrl}${TELEGRAM_WEBHOOK_PATH}`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "X-Telegram-Bot-Api-Secret-Token": telegram.webhookSecret,
+            },
+            body: JSON.stringify(joinPayload),
+        });
+        assert.equal(dup.status, 200);
+        assert.equal(((await dup.json()) as { duplicate: boolean }).duplicate, true);
+        assert.equal(workspaceIdForGroup("-100123"), "tg-100123");
+    });
+});
