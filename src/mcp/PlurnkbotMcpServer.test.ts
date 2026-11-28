@@ -5,15 +5,24 @@ import Plurnkbot from "../Plurnkbot.ts";
 import type { AcpBridgePort } from "../telegram/PlurnkAcpBridge.ts";
 import type {
     TelegramChatRole,
+    TelegramDownloadedFile,
+    TelegramDownloadOptions,
     TelegramInboundEvent,
     TelegramParticipant,
     TelegramSendOptions,
     TelegramTransport,
 } from "../telegram/TelegramClient.ts";
 import { SqliteTelegramStateStore } from "../telegram/TelegramStateStore.ts";
-import { MCP_ENDPOINT_PATH } from "./PlurnkbotMcpServer.ts";
+import {
+    buildPlurnkMcpResourceUri,
+    buildTelegramMediaResourceUri,
+    MCP_ENDPOINT_PATH,
+    parseTelegramMediaResourceUri,
+} from "./PlurnkbotMcpServer.ts";
 
 class MockTelegramForMcp implements TelegramTransport {
+    readonly files = new Map<string, Uint8Array>();
+    readonly downloads: Array<{ readonly fileId: string; readonly maxBytes?: number }> = [];
     readonly sent: Array<{
         readonly chatId: string;
         readonly text: string;
@@ -60,6 +69,24 @@ class MockTelegramForMcp implements TelegramTransport {
     async sendChatAction(): Promise<void> {}
     async setMessageReaction(chatId: string, messageId: string, emoji: string): Promise<void> {
         this.reactions.push({ chatId, messageId, emoji });
+    }
+    async downloadFile(
+        fileId: string,
+        options?: TelegramDownloadOptions,
+    ): Promise<TelegramDownloadedFile> {
+        this.downloads.push({
+            fileId,
+            ...(options?.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+        });
+        const bytes = this.files.get(fileId);
+        if (bytes === undefined) {
+            throw new Error(`Unknown test file ${fileId}`);
+        }
+        return {
+            bytes,
+            filePath: `voice/${fileId}`,
+            sizeBytes: bytes.byteLength,
+        };
     }
 }
 
@@ -251,9 +278,12 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
                 jsonrpc: "2.0",
                 id: 6,
                 method: "tools/call",
-                params: { name: "send_message", arguments: { text: "Topic update" } },
+                params: {
+                    name: "send_message",
+                    arguments: { text: "Topic update" },
+                    _meta: { plurnkWorkspace: "tg-111", plurnkSession: "topic-42" },
+                },
             },
-            { "X-Plurnk-Session": "topic-42" },
         );
         const topicJson = (await topicRes.json()) as {
             result: { content: Array<{ text: string }> };
@@ -308,5 +338,162 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
         assert.equal(telegram.sent.length, 3);
         assert.equal(telegram.sent[1].options?.threadId, 42);
         assert.equal(telegram.sent[2].chatId, "1001");
+
+        // 10. Lazy MCP media resources: templates, workspace-scoped listing, binary blob & UTF-8 text reads, and isolation
+        assert.equal(
+            buildPlurnkMcpResourceUri(
+                "plurnkbot",
+                buildTelegramMediaResourceUri("42", "voice.ogg"),
+            ),
+            "plurnkbot:///resources/telegram%3A%2F%2Fmedia%2F42%2Fvoice.ogg",
+        );
+        assert.deepEqual(parseTelegramMediaResourceUri("telegram://media/42/voice.ogg"), {
+            messageId: "42",
+            fileName: "voice.ogg",
+        });
+        assert.equal(parseTelegramMediaResourceUri("telegram://media/42/.."), null);
+        assert.equal(parseTelegramMediaResourceUri("file:///etc/passwd"), null);
+
+        const initCapsRes = await callMcp(mcpToken, "tg-111", {
+            jsonrpc: "2.0",
+            id: 10,
+            method: "initialize",
+        });
+        const initCaps = (await initCapsRes.json()) as {
+            result: { capabilities: { tools?: unknown; resources?: unknown } };
+        };
+        assert.ok(initCaps.result.capabilities.resources !== undefined);
+
+        const templatesRes = await callMcp(mcpToken, "tg-111", {
+            jsonrpc: "2.0",
+            id: 11,
+            method: "resources/templates/list",
+        });
+        const templatesJson = (await templatesRes.json()) as {
+            result: { resourceTemplates: Array<{ uriTemplate: string }> };
+        };
+        assert.equal(templatesJson.result.resourceTemplates[0]?.uriTemplate, "telegram://media/{messageId}");
+
+        const oggBytes = new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02]);
+        const noteBytes = new TextEncoder().encode("hello from notes\n");
+        telegram.files.set("voice-file-42", oggBytes);
+        telegram.files.set("note-file-43", noteBytes);
+        await store.upsertTelegramMedia({
+            workspaceBindingId: groupWs.id,
+            messageId: "42",
+            sessionName: "chat",
+            fileId: "voice-file-42",
+            kind: "voice",
+            mimeType: "audio/ogg",
+            fileName: "voice.ogg",
+            sizeBytes: oggBytes.byteLength,
+            durationSec: 14,
+        });
+        await store.upsertTelegramMedia({
+            workspaceBindingId: groupWs.id,
+            messageId: "43",
+            sessionName: "chat",
+            fileId: "note-file-43",
+            kind: "document",
+            mimeType: "text/plain",
+            fileName: "notes.txt",
+            sizeBytes: noteBytes.byteLength,
+            durationSec: null,
+        });
+        await store.upsertTelegramMedia({
+            workspaceBindingId: groupWs.id,
+            messageId: "44",
+            sessionName: "chat",
+            fileId: "huge-file-44",
+            kind: "audio",
+            mimeType: "audio/mpeg",
+            fileName: "huge.mp3",
+            sizeBytes: 15 * 1024 * 1024,
+            durationSec: 600,
+        });
+
+        const resList = await callMcp(mcpToken, "tg-111", {
+            jsonrpc: "2.0",
+            id: 12,
+            method: "resources/list",
+        });
+        const resListJson = (await resList.json()) as {
+            result: { resources: Array<{ uri: string; mimeType: string }> };
+        };
+        assert.equal(resListJson.result.resources.length, 3);
+        assert.ok(
+            resListJson.result.resources.some(
+                (r) => r.uri === "telegram://media/42/voice.ogg" && r.mimeType === "audio/ogg",
+            ),
+        );
+        assert.equal(telegram.downloads.length, 0, "resources/list must never eagerly download bytes");
+
+        // Lazy binary read fetches bytes on demand and returns base64 blob
+        const readVoiceRes = await callMcp(mcpToken, "tg-111", {
+            jsonrpc: "2.0",
+            id: 13,
+            method: "resources/read",
+            params: { uri: "telegram://media/42/voice.ogg" },
+        });
+        const readVoiceJson = (await readVoiceRes.json()) as {
+            result: { contents: Array<{ uri: string; mimeType: string; blob?: string }> };
+        };
+        assert.equal(readVoiceJson.result.contents.length, 1);
+        assert.equal(readVoiceJson.result.contents[0].mimeType, "audio/ogg");
+        assert.deepEqual(
+            Buffer.from(readVoiceJson.result.contents[0].blob ?? "", "base64"),
+            Buffer.from(oggBytes),
+        );
+        assert.equal(telegram.downloads.length, 1);
+
+        // Text document read returns UTF-8 text instead of base64 blob
+        const readNoteRes = await callMcp(mcpToken, "tg-111", {
+            jsonrpc: "2.0",
+            id: 14,
+            method: "resources/read",
+            params: { uri: "telegram://media/43/notes.txt" },
+        });
+        const readNoteJson = (await readNoteRes.json()) as {
+            result: { contents: Array<{ uri: string; mimeType: string; text?: string }> };
+        };
+        assert.equal(readNoteJson.result.contents[0].text, "hello from notes\n");
+
+        // Oversized media is rejected without calling downloadFile
+        const oversizedRes = await callMcp(mcpToken, "tg-111", {
+            jsonrpc: "2.0",
+            id: 15,
+            method: "resources/read",
+            params: { uri: "telegram://media/44/huge.mp3" },
+        });
+        const oversizedJson = (await oversizedRes.json()) as { error?: { code: number } };
+        assert.equal(oversizedJson.error?.code, -32000);
+        assert.equal(telegram.downloads.length, 2);
+
+        // Cross-workspace isolation: personal workspace cannot read tg-111's media #42
+        const crossMediaRes = await callMcp(mcpToken, "personal", {
+            jsonrpc: "2.0",
+            id: 16,
+            method: "resources/read",
+            params: { uri: "telegram://media/42/voice.ogg" },
+        });
+        const crossMediaJson = (await crossMediaRes.json()) as { error?: { code: number } };
+        assert.equal(crossMediaJson.error?.code, -32002);
+
+        // Inactive group rejects resource reads, and malformed URIs return -32602
+        const pausedMediaRes = await callMcp(mcpToken, "tg-222", {
+            jsonrpc: "2.0",
+            id: 17,
+            method: "resources/read",
+            params: { uri: "telegram://media/42/voice.ogg" },
+        });
+        assert.equal(((await pausedMediaRes.json()) as { error?: { code: number } }).error?.code, -32002);
+
+        const badUriRes = await callMcp(mcpToken, "tg-111", {
+            jsonrpc: "2.0",
+            id: 18,
+            method: "resources/read",
+            params: { uri: "file:///etc/passwd" },
+        });
+        assert.equal(((await badUriRes.json()) as { error?: { code: number } }).error?.code, -32602);
     });
 });

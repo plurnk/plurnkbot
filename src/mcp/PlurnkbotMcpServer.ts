@@ -9,13 +9,76 @@ import {
     isGroupSessionName,
     threadIdFromSessionName,
 } from "../telegram/TelegramBridge.ts";
-import type { TelegramTransport } from "../telegram/TelegramClient.ts";
-import type { BoundWorkspace, TelegramStateStore } from "../telegram/TelegramStateStore.ts";
+import {
+    DEFAULT_MAX_MEDIA_BYTES,
+    isTextMediaMimeType,
+    type TelegramTransport,
+} from "../telegram/TelegramClient.ts";
+import type {
+    BoundWorkspace,
+    TelegramMediaRecord,
+    TelegramStateStore,
+} from "../telegram/TelegramStateStore.ts";
 
 export const MCP_ENDPOINT_PATH = "/mcp";
+export const DEFAULT_MCP_ALIAS = "plurnkbot";
+export const TELEGRAM_MEDIA_URI_TEMPLATE = "telegram://media/{messageId}";
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 const MAX_MCP_BODY_BYTES = 128 * 1024;
+const MAX_LISTED_MEDIA_RESOURCES = 50;
 const LOOPBACK_REMOTE_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+
+const RESOURCE_TEMPLATES = Object.freeze([
+    {
+        uriTemplate: TELEGRAM_MEDIA_URI_TEMPLATE,
+        name: "telegram-media",
+        title: "Telegram chat media attachment",
+        description:
+            "Lazily fetch a photo, voice note, audio clip, PDF, or document from the Telegram chat bound to this workspace by message ID.",
+    },
+]);
+
+export function buildTelegramMediaResourceUri(messageId: string, fileName?: string): string {
+    const cleanName = typeof fileName === "string" ? fileName.trim() : "";
+    if (cleanName.length === 0) {
+        return `telegram://media/${messageId}`;
+    }
+    return `telegram://media/${messageId}/${encodeURIComponent(cleanName)}`;
+}
+
+export function buildPlurnkMcpResourceUri(mcpAlias: string, resourceUri: string): string {
+    const cleanAlias = mcpAlias.trim().toLowerCase();
+    return `${cleanAlias}:///resources/${encodeURIComponent(resourceUri)}`;
+}
+
+export function parseTelegramMediaResourceUri(
+    uri: string,
+): { readonly messageId: string; readonly fileName: string | null } | null {
+    const match = /^telegram:\/\/media\/([0-9]+)(?:\/([^/?#]+))?$/u.exec(uri.trim());
+    if (!match) {
+        return null;
+    }
+    const messageId = match[1];
+    let fileName: string | null = null;
+    if (match[2] !== undefined) {
+        try {
+            const decoded = decodeURIComponent(match[2]).trim();
+            if (
+                decoded.length === 0 ||
+                decoded === "." ||
+                decoded === ".." ||
+                decoded.includes("/") ||
+                decoded.includes("\\")
+            ) {
+                return null;
+            }
+            fileName = decoded;
+        } catch {
+            return null;
+        }
+    }
+    return { messageId, fileName };
+}
 
 const TOOL_DEFINITIONS = Object.freeze([
     {
@@ -70,6 +133,7 @@ export interface PlurnkbotMcpServerOptions {
     readonly store: TelegramStateStore;
     readonly authenticateToken: (token: string) => Promise<string | null>;
     readonly telegram: TelegramTransport | null;
+    readonly maxMediaBytes?: number;
     readonly onGroupMessageSent?: (
         workspace: BoundWorkspace,
         text: string,
@@ -152,12 +216,14 @@ export default class PlurnkbotMcpServer {
     readonly #store: TelegramStateStore;
     readonly #authenticateToken: PlurnkbotMcpServerOptions["authenticateToken"];
     readonly #telegram: TelegramTransport | null;
+    readonly #maxMediaBytes: number;
     readonly #onGroupMessageSent: PlurnkbotMcpServerOptions["onGroupMessageSent"];
 
     constructor(options: PlurnkbotMcpServerOptions) {
         this.#store = options.store;
         this.#authenticateToken = options.authenticateToken;
         this.#telegram = options.telegram;
+        this.#maxMediaBytes = options.maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
         this.#onGroupMessageSent = options.onGroupMessageSent;
     }
 
@@ -222,7 +288,7 @@ export default class PlurnkbotMcpServer {
                 id,
                 result: {
                     protocolVersion: MCP_PROTOCOL_VERSION,
-                    capabilities: { tools: {} },
+                    capabilities: { tools: {}, resources: {} },
                     serverInfo: { name: "plurnkbot", version: "0.1.0" },
                 },
             });
@@ -243,6 +309,37 @@ export default class PlurnkbotMcpServer {
             return true;
         }
 
+        if (rpcMethod === "resources/templates/list") {
+            writeJson(res, 200, {
+                jsonrpc: "2.0",
+                id,
+                result: { resourceTemplates: RESOURCE_TEMPLATES },
+            });
+            return true;
+        }
+
+        if (rpcMethod === "resources/list") {
+            const resources = await this.#listResources(ownerTgid, workspaceId);
+            writeJson(res, 200, {
+                jsonrpc: "2.0",
+                id,
+                result: { resources },
+            });
+            return true;
+        }
+
+        if (rpcMethod === "resources/read") {
+            const outcome = await this.#readResource(ownerTgid, workspaceId, rpc.params);
+            writeJson(
+                res,
+                200,
+                "error" in outcome
+                    ? { jsonrpc: "2.0", id, error: outcome.error }
+                    : { jsonrpc: "2.0", id, result: outcome.result },
+            );
+            return true;
+        }
+
         if (rpcMethod === "tools/call") {
             const workspace = await this.#store.getWorkspaceByOwnerAndId(ownerTgid, workspaceId);
             if (workspace === null) {
@@ -259,11 +356,18 @@ export default class PlurnkbotMcpServer {
                 });
                 return true;
             }
-            const rawSession = req.headers["x-plurnk-session"];
-            const requestedSession =
-                typeof rawSession === "string" && rawSession.trim().length > 0
-                    ? rawSession.trim()
+            const rawSessionHeader = req.headers["x-plurnk-session"];
+            const meta =
+                isRecord(rpc.params) && isRecord(rpc.params._meta) ? rpc.params._meta : null;
+            const metaSession =
+                typeof meta?.plurnkSession === "string" && meta.plurnkSession.trim().length > 0
+                    ? meta.plurnkSession.trim()
                     : null;
+            const headerSession =
+                typeof rawSessionHeader === "string" && rawSessionHeader.trim().length > 0
+                    ? rawSessionHeader.trim()
+                    : null;
+            const requestedSession = metaSession ?? headerSession;
             const sessionName =
                 workspace.kind === "group"
                     ? requestedSession !== null && isGroupSessionName(requestedSession)
@@ -412,5 +516,139 @@ export default class PlurnkbotMcpServer {
         }
 
         return toolResult({ error: "unknown-tool", detail: `Unknown tool '${rawParams.name}'.` }, true);
+    }
+
+    async #listResources(
+        ownerTgid: string,
+        workspaceId: string,
+    ): Promise<readonly Record<string, unknown>[]> {
+        if (this.#store.listTelegramMedia === undefined) {
+            return [];
+        }
+        const workspace = await this.#store.getWorkspaceByOwnerAndId(ownerTgid, workspaceId);
+        if (workspace === null || (workspace.kind === "group" && !workspace.active)) {
+            return [];
+        }
+        const records = await this.#store.listTelegramMedia(
+            workspace.id,
+            MAX_LISTED_MEDIA_RESOURCES,
+        );
+        return records.map((record) => this.#formatResourceMetadata(record));
+    }
+
+    #formatResourceMetadata(record: TelegramMediaRecord): Record<string, unknown> {
+        const uri = buildTelegramMediaResourceUri(record.messageId, record.fileName);
+        const parts: string[] = [record.kind];
+        if (record.durationSec !== null) {
+            parts.push(`${record.durationSec}s`);
+        }
+        if (record.sizeBytes !== null) {
+            parts.push(`${record.sizeBytes} bytes`);
+        }
+        return {
+            uri,
+            name: record.fileName,
+            title: `Telegram #${record.messageId} (${record.kind})`,
+            description: `Message #${record.messageId} attachment (${parts.join(", ")}).`,
+            mimeType: record.mimeType,
+            ...(record.sizeBytes !== null ? { size: record.sizeBytes } : {}),
+        };
+    }
+
+    async #readResource(
+        ownerTgid: string,
+        workspaceId: string,
+        rawParams: unknown,
+    ): Promise<
+        | { readonly result: Record<string, unknown> }
+        | { readonly error: { readonly code: number; readonly message: string } }
+    > {
+        if (!isRecord(rawParams) || typeof rawParams.uri !== "string") {
+            return { error: { code: -32602, message: "Resource 'uri' string is required." } };
+        }
+        const uri = rawParams.uri.trim();
+        const parsed = parseTelegramMediaResourceUri(uri);
+        if (parsed === null) {
+            return {
+                error: {
+                    code: -32602,
+                    message: `Unsupported Telegram media resource URI '${uri}'.`,
+                },
+            };
+        }
+
+        const workspace = await this.#store.getWorkspaceByOwnerAndId(ownerTgid, workspaceId);
+        if (workspace === null) {
+            return {
+                error: {
+                    code: -32002,
+                    message: `Workspace '${workspaceId}' is not bound to this owner.`,
+                },
+            };
+        }
+        if (workspace.kind === "group" && !workspace.active) {
+            return {
+                error: {
+                    code: -32002,
+                    message: `Workspace '${workspaceId}' is not linked to an active Telegram chat.`,
+                },
+            };
+        }
+        if (this.#store.getTelegramMedia === undefined) {
+            return {
+                error: {
+                    code: -32002,
+                    message: "Telegram media indexing is not enabled on this state store.",
+                },
+            };
+        }
+
+        const record = await this.#store.getTelegramMedia(workspace.id, parsed.messageId);
+        if (record === null) {
+            return {
+                error: {
+                    code: -32002,
+                    message: `No Telegram media recorded for message #${parsed.messageId} in workspace '${workspaceId}'.`,
+                },
+            };
+        }
+        if (record.sizeBytes !== null && record.sizeBytes > this.#maxMediaBytes) {
+            return {
+                error: {
+                    code: -32000,
+                    message: `Telegram media #${record.messageId} (${record.sizeBytes} bytes) exceeds limit of ${this.#maxMediaBytes} bytes.`,
+                },
+            };
+        }
+        if (this.#telegram === null || this.#telegram.downloadFile === undefined) {
+            return {
+                error: {
+                    code: -32000,
+                    message: "Telegram file download is unavailable on this transport.",
+                },
+            };
+        }
+
+        try {
+            const downloaded = await this.#telegram.downloadFile(record.fileId, {
+                maxBytes: this.#maxMediaBytes,
+            });
+            const content = isTextMediaMimeType(record.mimeType)
+                ? {
+                      uri,
+                      mimeType: record.mimeType,
+                      text: Buffer.from(downloaded.bytes).toString("utf8"),
+                  }
+                : {
+                      uri,
+                      mimeType: record.mimeType,
+                      blob: Buffer.from(downloaded.bytes).toString("base64"),
+                  };
+            return { result: { contents: [content] } };
+        } catch (error) {
+            const detail =
+                error instanceof Error ? error.message : "Telegram media download failed.";
+            return { error: { code: -32000, message: detail } };
+        }
     }
 }

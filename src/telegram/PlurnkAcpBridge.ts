@@ -9,6 +9,7 @@ import {
     PROTOCOL_VERSION,
     RequestError,
     type ClientConnection,
+    type ContentBlock,
     type RequestPermissionResponse,
 } from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import NotificationsClient, {
@@ -19,6 +20,7 @@ import NotificationsClient, {
     type NotificationsSnapshotPayload,
     type SessionRepliedPayload,
 } from "./NotificationsClient.ts";
+import { isTextMediaMimeType } from "./TelegramClient.ts";
 
 const MAX_TRACKED_LOOPS_PER_TARGET = 256;
 const MAX_DELIVERED_REPLIES_PER_TARGET = 512;
@@ -47,12 +49,21 @@ export interface RemoteSessionSummary {
     readonly name: string;
 }
 
+export interface PromptAttachment {
+    readonly kind: "image" | "audio" | "resource";
+    readonly name: string;
+    readonly mimeType: string;
+    readonly bytes: Uint8Array;
+    readonly uri?: string;
+}
+
 export interface PromptSessionRequest extends PlurnkTargetCoords {
     readonly workspaceId: string;
     readonly workspacePath?: string;
     readonly sessionName: string;
     readonly actor: ExteriorActorPayload;
     readonly text: string;
+    readonly attachments?: readonly PromptAttachment[];
     readonly messageId: string;
     readonly replyToMessageId?: string;
 }
@@ -233,9 +244,50 @@ class ServiceConnection {
             request.sessionName,
         );
         const conn = await this.#getConnection();
+        const promptBlocks: ContentBlock[] = [];
+        if (request.text.trim().length > 0) {
+            promptBlocks.push({ type: "text", text: request.text });
+        }
+        for (const attachment of request.attachments ?? []) {
+            if (attachment.kind === "image") {
+                promptBlocks.push({
+                    type: "image",
+                    data: Buffer.from(attachment.bytes).toString("base64"),
+                    mimeType: attachment.mimeType,
+                    ...(attachment.uri !== undefined ? { uri: attachment.uri } : {}),
+                });
+            } else if (attachment.kind === "audio" && attachment.uri === undefined) {
+                promptBlocks.push({
+                    type: "audio",
+                    data: Buffer.from(attachment.bytes).toString("base64"),
+                    mimeType: attachment.mimeType,
+                });
+            } else {
+                const uri =
+                    attachment.uri ??
+                    `telegram://attachment/${encodeURIComponent(attachment.name)}`;
+                promptBlocks.push({
+                    type: "resource",
+                    resource: isTextMediaMimeType(attachment.mimeType)
+                        ? {
+                              uri,
+                              mimeType: attachment.mimeType,
+                              text: Buffer.from(attachment.bytes).toString("utf8"),
+                          }
+                        : {
+                              uri,
+                              mimeType: attachment.mimeType,
+                              blob: Buffer.from(attachment.bytes).toString("base64"),
+                          },
+                });
+            }
+        }
+        if (promptBlocks.length === 0) {
+            promptBlocks.push({ type: "text", text: request.text });
+        }
         const response = await conn.agent.request(methods.agent.session.prompt, {
             sessionId: bound.acpSessionId,
-            prompt: [{ type: "text", text: request.text }],
+            prompt: promptBlocks,
             _meta: {
                 plurnk: {
                     messageId: request.messageId,

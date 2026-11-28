@@ -604,6 +604,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
 
     it("{§plurnkbot-telegram-bridge} hydrates Watch snapshot, delivers session/replied directly or via log.read when continued, handles workspace/renamed, and deduplicates replays", async (t) => {
         const logReadRequests: Array<Record<string, unknown>> = [];
+        const promptPayloads: Array<readonly Record<string, unknown>[]> = [];
         const activeSseResponses = new Set<ServerResponse>();
         let resolveSseReady!: (entry: { readonly res: ServerResponse; readonly url: string }) => void;
         const sseReady = new Promise<{ readonly res: ServerResponse; readonly url: string }>(
@@ -643,11 +644,16 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
                             },
                         };
                     })
-                    .onRequest(methods.agent.session.prompt, () => ({
-                        stopReason: "end_turn",
-                        messageId: "m-watch-1",
-                        _meta: { plurnk: { loopId: 44 } },
-                    }))
+                    .onRequest(methods.agent.session.prompt, ({ params }) => {
+                        promptPayloads.push(
+                            params.prompt as unknown as readonly Record<string, unknown>[],
+                        );
+                        return {
+                            stopReason: "end_turn",
+                            messageId: "m-watch-1",
+                            _meta: { plurnk: { loopId: 44 } },
+                        };
+                    })
                     .onRequest(
                         "_plurnk/action",
                         (raw) => raw as Record<string, unknown>,
@@ -912,6 +918,97 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
             workspaceId: "alpha-renamed",
             sessionName: "chat",
             state: "terminated",
+        });
+
+        // 6. Multimodal ACP session/prompt wire encoding: image (with uri), audio (with & without uri), PDF blob resource, and UTF-8 text resource
+        const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+        const oggBytes = new Uint8Array([0x4f, 0x67, 0x67, 0x53]);
+        const wavBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46]);
+        const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+        const mdBytes = new TextEncoder().encode("# Notes\n");
+        await acpBridge.promptSession({
+            ownerTgid: "1001",
+            origin: `http://127.0.0.1:${daemonPort}`,
+            workspaceId: "alpha-renamed",
+            sessionName: "chat",
+            actor: { id: "1001", handle: "alice", name: "Alice" },
+            text: "Inspect these",
+            attachments: [
+                {
+                    kind: "image",
+                    name: "photo.png",
+                    mimeType: "image/png",
+                    bytes: pngBytes,
+                    uri: "telegram://media/10/photo.png",
+                },
+                {
+                    kind: "audio",
+                    name: "voice.ogg",
+                    mimeType: "audio/ogg",
+                    bytes: oggBytes,
+                    uri: "telegram://media/11/voice.ogg",
+                },
+                {
+                    kind: "audio",
+                    name: "raw.wav",
+                    mimeType: "audio/wav",
+                    bytes: wavBytes,
+                },
+                {
+                    kind: "resource",
+                    name: "brief.pdf",
+                    mimeType: "application/pdf",
+                    bytes: pdfBytes,
+                    uri: "telegram://media/12/brief.pdf",
+                },
+                {
+                    kind: "resource",
+                    name: "notes.md",
+                    mimeType: "text/markdown",
+                    bytes: mdBytes,
+                    uri: "telegram://media/13/notes.md",
+                },
+            ],
+            messageId: "msg-media-1",
+        });
+        const mediaPrompt = promptPayloads.at(-1);
+        assert.ok(mediaPrompt !== undefined);
+        assert.equal(mediaPrompt.length, 6);
+        assert.deepEqual(mediaPrompt[0], { type: "text", text: "Inspect these" });
+        assert.deepEqual(mediaPrompt[1], {
+            type: "image",
+            data: Buffer.from(pngBytes).toString("base64"),
+            mimeType: "image/png",
+            uri: "telegram://media/10/photo.png",
+        });
+        assert.deepEqual(mediaPrompt[2], {
+            type: "resource",
+            resource: {
+                uri: "telegram://media/11/voice.ogg",
+                mimeType: "audio/ogg",
+                blob: Buffer.from(oggBytes).toString("base64"),
+            },
+        });
+        assert.deepEqual(mediaPrompt[3], {
+            type: "audio",
+            data: Buffer.from(wavBytes).toString("base64"),
+            mimeType: "audio/wav",
+        });
+        assert.deepEqual(mediaPrompt[4], {
+            type: "resource",
+            resource: {
+                uri: "telegram://media/12/brief.pdf",
+                mimeType: "application/pdf",
+                blob: Buffer.from(pdfBytes).toString("base64"),
+            },
+        });
+        assert.deepEqual(mediaPrompt[5], {
+            type: "resource",
+            resource: {
+                uri: "telegram://media/13/notes.md",
+                mimeType: "text/markdown",
+                text: "# Notes\n",
+            },
         });
     });
 });

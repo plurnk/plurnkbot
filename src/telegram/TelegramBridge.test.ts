@@ -42,6 +42,8 @@ import TelegramClient, {
     type TelegramCallbackAnswerOptions,
     type TelegramChatActionOptions,
     type TelegramChatRole,
+    type TelegramDownloadedFile,
+    type TelegramDownloadOptions,
     type TelegramEditOptions,
     type TelegramInboundEvent,
     type TelegramParticipant,
@@ -80,6 +82,8 @@ class MockTelegramTransport implements TelegramTransport {
         readonly messageId: string;
         readonly emoji: string;
     }> = [];
+    readonly files = new Map<string, Uint8Array>();
+    readonly downloads: Array<{ readonly fileId: string; readonly maxBytes?: number }> = [];
     readonly webhooks: string[] = [];
     #nextMessageId = 100;
 
@@ -143,6 +147,24 @@ class MockTelegramTransport implements TelegramTransport {
     }
     async setMessageReaction(chatId: string, messageId: string, emoji: string): Promise<void> {
         this.reactions.push({ chatId, messageId, emoji });
+    }
+    async downloadFile(
+        fileId: string,
+        options?: TelegramDownloadOptions,
+    ): Promise<TelegramDownloadedFile> {
+        this.downloads.push({
+            fileId,
+            ...(options?.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+        });
+        const bytes = this.files.get(fileId);
+        if (bytes === undefined) {
+            throw new Error(`Simulated download error for ${fileId}`);
+        }
+        return {
+            bytes,
+            filePath: `files/${fileId}`,
+            sizeBytes: bytes.byteLength,
+        };
     }
 }
 
@@ -1054,5 +1076,397 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         assert.equal(telegram.reactions.length, reactionsBefore, "must not react 👀 after owner demotion");
         assert.equal((await store.getWorkspaceByChatId("-100500"))?.active, false);
         assert.match(telegram.sent.at(-1)?.text ?? "", /paused live delivery/u);
+    });
+
+    it("{§plurnkbot-telegram-bridge} parses photos, voice notes, audio, PDFs, static stickers, and reply media; enforces streaming download limits and redacts tokens", async () => {
+        const secretToken = "999888:SUPER_SECRET_BOT_TOKEN";
+        const filePayloads = new Map<string, Uint8Array>([
+            ["voice/clip.ogg", new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0x01, 0x02])],
+            ["photos/big.jpg", new Uint8Array(64).fill(0xff)],
+        ]);
+        let failNextDownload = false;
+        const client = new TelegramClient({
+            apiOrigin: "https://api.telegram.test",
+            botToken: secretToken,
+            botHandle: "plurnkbot",
+            publicOrigin: "https://bot.example.com",
+            fetchImpl: async (input, init) => {
+                const url = String(input);
+                if (url.endsWith("/getFile")) {
+                    const body = JSON.parse(String(init?.body ?? "{}")) as { file_id?: string };
+                    if (body.file_id === "fid-voice") {
+                        return new Response(
+                            JSON.stringify({
+                                ok: true,
+                                result: {
+                                    file_id: "fid-voice",
+                                    file_size: 6,
+                                    file_path: "voice/clip.ogg",
+                                },
+                            }),
+                            { status: 200, headers: { "Content-Type": "application/json" } },
+                        );
+                    }
+                    if (body.file_id === "fid-traversal") {
+                        return new Response(
+                            JSON.stringify({
+                                ok: true,
+                                result: {
+                                    file_id: "fid-traversal",
+                                    file_path: "../etc/passwd",
+                                },
+                            }),
+                            { status: 200, headers: { "Content-Type": "application/json" } },
+                        );
+                    }
+                    if (body.file_id === "fid-stream-big") {
+                        return new Response(
+                            JSON.stringify({
+                                ok: true,
+                                result: {
+                                    file_id: "fid-stream-big",
+                                    file_path: "photos/big.jpg",
+                                },
+                            }),
+                            { status: 200, headers: { "Content-Type": "application/json" } },
+                        );
+                    }
+                    return new Response(
+                        JSON.stringify({ ok: false, description: "Bad Request: wrong file_id" }),
+                        { status: 400, headers: { "Content-Type": "application/json" } },
+                    );
+                }
+                if (failNextDownload) {
+                    failNextDownload = false;
+                    throw new Error(`network fail calling ${url}`);
+                }
+                for (const [path, bytes] of filePayloads.entries()) {
+                    if (url.endsWith(`/file/bot${secretToken}/${path}`)) {
+                        return new Response(
+                            new ReadableStream({
+                                start(controller) {
+                                    controller.enqueue(bytes.subarray(0, 4));
+                                    controller.enqueue(bytes.subarray(4));
+                                    controller.close();
+                                },
+                            }),
+                            { status: 200 },
+                        );
+                    }
+                }
+                return new Response("not found", { status: 404 });
+            },
+        });
+
+        // 1. Captionless voice note in DM parses cleanly instead of being dropped
+        const dmVoiceEvents = client.parseUpdate({
+            update_id: 1,
+            message: {
+                message_id: 10,
+                date: 1_700_000_000,
+                from: { id: 1001, is_bot: false, first_name: "Alice", username: "alice" },
+                chat: { id: 1001, type: "private" },
+                voice: {
+                    file_id: "fid-voice",
+                    file_unique_id: "u-voice",
+                    duration: 14,
+                    mime_type: "audio/ogg",
+                    file_size: 4200,
+                },
+            },
+        });
+        assert.equal(dmVoiceEvents.length, 1);
+        assert.equal(dmVoiceEvents[0].kind, "direct_message");
+        if (dmVoiceEvents[0].kind === "direct_message") {
+            assert.equal(dmVoiceEvents[0].text, "");
+            assert.equal(dmVoiceEvents[0].media?.length, 1);
+            assert.equal(dmVoiceEvents[0].media?.[0].kind, "voice");
+            assert.equal(dmVoiceEvents[0].media?.[0].mimeType, "audio/ogg");
+            assert.equal(dmVoiceEvents[0].media?.[0].fileName, "voice.ogg");
+            assert.equal(dmVoiceEvents[0].media?.[0].durationSec, 14);
+        }
+
+        // 2. Group photo picks largest size under 20 MiB + PDF document + static sticker vs animated sticker ignored
+        const groupPhotoEvents = client.parseUpdate({
+            update_id: 2,
+            message: {
+                message_id: 11,
+                date: 1_700_000_010,
+                from: { id: 2002, is_bot: false, first_name: "Bob" },
+                chat: { id: -100777, type: "supergroup", title: "Lab" },
+                photo: [
+                    { file_id: "p-small", width: 90, height: 90, file_size: 1200 },
+                    { file_id: "p-large", width: 1280, height: 720, file_size: 98000 },
+                ],
+                reply_to_message: {
+                    message_id: 9,
+                    from: { id: 1001, is_bot: false, first_name: "Alice" },
+                    document: {
+                        file_id: "doc-pdf",
+                        file_name: "report.pdf",
+                        mime_type: "application/pdf",
+                        file_size: 51200,
+                    },
+                },
+            },
+        });
+        assert.equal(groupPhotoEvents.length, 1);
+        assert.equal(groupPhotoEvents[0].kind, "group_message");
+        if (groupPhotoEvents[0].kind === "group_message") {
+            assert.equal(groupPhotoEvents[0].media?.[0].fileId, "p-large");
+            assert.equal(groupPhotoEvents[0].media?.[0].mimeType, "image/jpeg");
+            assert.equal(groupPhotoEvents[0].replyToMedia?.[0].kind, "pdf");
+            assert.equal(groupPhotoEvents[0].replyToMedia?.[0].fileName, "report.pdf");
+        }
+
+        const animatedStickerEvents = client.parseUpdate({
+            update_id: 3,
+            message: {
+                message_id: 12,
+                date: 1_700_000_020,
+                from: { id: 1001, is_bot: false, first_name: "Alice" },
+                chat: { id: 1001, type: "private" },
+                sticker: { file_id: "st-anim", is_animated: true, width: 512, height: 512 },
+            },
+        });
+        assert.equal(animatedStickerEvents.length, 0);
+
+        const staticStickerEvents = client.parseUpdate({
+            update_id: 4,
+            message: {
+                message_id: 13,
+                date: 1_700_000_025,
+                from: { id: 1001, is_bot: false, first_name: "Alice" },
+                chat: { id: 1001, type: "private" },
+                sticker: { file_id: "st-webp", is_animated: false, is_video: false, width: 512, height: 512 },
+            },
+        });
+        assert.equal(staticStickerEvents.length, 1);
+        if (staticStickerEvents[0].kind === "direct_message") {
+            assert.equal(staticStickerEvents[0].media?.[0].kind, "sticker");
+            assert.equal(staticStickerEvents[0].media?.[0].mimeType, "image/webp");
+        }
+
+        // 3. downloadFile succeeds, rejects traversal, rejects streaming overflow, and redacts bot token
+        const ok = await client.downloadFile("fid-voice", { maxBytes: 1024 });
+        assert.deepEqual(ok.bytes, filePayloads.get("voice/clip.ogg"));
+        assert.equal(ok.filePath, "voice/clip.ogg");
+
+        await assert.rejects(() => client.downloadFile("fid-traversal"), /unsafe file_path/u);
+        await assert.rejects(
+            () => client.downloadFile("fid-stream-big", { maxBytes: 16 }),
+            /exceeds limit/u,
+        );
+        failNextDownload = true;
+        await assert.rejects(
+            () => client.downloadFile("fid-voice"),
+            (error: unknown) => {
+                assert.ok(error instanceof Error);
+                assert.ok(!error.message.includes(secretToken), "must redact bot token");
+                assert.ok(error.message.includes("[REDACTED]"));
+                return true;
+            },
+        );
+    });
+
+    it("{§plurnkbot-telegram-bridge} hoovers untagged group media lazily via MCP resource URIs with zero downloads, and forwards wake-time, DM, and replied-to media over ACP", async (t) => {
+        const store = await SqliteTelegramStateStore.open(":memory:");
+        t.after(() => store.close());
+
+        const telegram = new MockTelegramTransport();
+        const acpBridge = new RecordingAcpBridge();
+        const errors: Array<{ stage: string; error: unknown }> = [];
+        const backend = new SingleServiceBackend({
+            plurnkUrl: "http://127.0.0.1:1066",
+            ownerTgids: ["1001"],
+            discoverRemoteWorkspaces: true,
+        });
+        const bridge = new TelegramBridge({
+            botHandle: "plurnkbot",
+            store,
+            backend,
+            telegram,
+            acpBridge,
+            mcpAlias: "plurnkbot",
+            maxMediaBytes: 1024,
+            onError: (stage, error) => errors.push({ stage, error }),
+        });
+
+        const alice: TelegramParticipant = {
+            tgid: "1001",
+            username: "alice",
+            displayName: "Alice",
+            isBot: false,
+        };
+        const bob: TelegramParticipant = {
+            tgid: "2002",
+            username: "bob",
+            displayName: "Bob",
+            isBot: false,
+        };
+
+        telegram.roles.set("-100888:1001", "admin");
+        await bridge.processEvent({
+            kind: "bot_group_joined",
+            group: { chatId: "-100888", title: "Media Lab" },
+            actor: alice,
+            botRole: "member",
+            previousBotRole: null,
+        });
+
+        const voiceBytes = new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0x0a, 0x0b]);
+        const photoBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+        const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]);
+        telegram.files.set("fid-group-voice", voiceBytes);
+        telegram.files.set("fid-dm-photo", photoBytes);
+        telegram.files.set("fid-dm-pdf", pdfBytes);
+
+        // 1. Untagged group voice note: ZERO downloads, ZERO prompts, indexed in SQLite + lazy MCP URI in transcript!
+        await bridge.processEvent({
+            kind: "group_message",
+            group: { chatId: "-100888", title: "Media Lab" },
+            sender: bob,
+            messageId: "50",
+            threadId: null,
+            topicTitle: null,
+            replyToMessageId: null,
+            dateSec: 1_700_000_000,
+            rawText: "",
+            isMention: false,
+            isReplyToBot: false,
+            isCommand: false,
+            promptText: "",
+            media: [
+                {
+                    kind: "voice",
+                    fileId: "fid-group-voice",
+                    mimeType: "audio/ogg",
+                    fileName: "voice.ogg",
+                    sizeBytes: voiceBytes.byteLength,
+                    durationSec: 12,
+                },
+            ],
+        });
+        assert.equal(telegram.downloads.length, 0, "untagged group media must never download eagerly");
+        assert.equal(acpBridge.prompts.length, 0, "untagged group media must never wake Plurnk");
+
+        const ws = await store.getWorkspaceByChatId("-100888");
+        assert.ok(ws !== null);
+        const indexed = await store.getTelegramMedia(ws.id, "50");
+        assert.equal(indexed?.fileId, "fid-group-voice");
+        assert.equal(indexed?.mimeType, "audio/ogg");
+
+        // 2. Wake mentioning bot while replying to Bob's voice note -> attaches voice.ogg over ACP + includes lazy MCP URI in unseen preview & JSONL flush!
+        await bridge.processEvent({
+            kind: "group_message",
+            group: { chatId: "-100888", title: "Media Lab" },
+            sender: alice,
+            messageId: "51",
+            threadId: null,
+            topicTitle: null,
+            replyToMessageId: "50",
+            dateSec: 1_700_000_010,
+            rawText: "@plurnkbot summarize this",
+            isMention: true,
+            isReplyToBot: false,
+            isCommand: false,
+            promptText: "summarize this",
+            replyToMedia: [
+                {
+                    kind: "voice",
+                    fileId: "fid-group-voice",
+                    mimeType: "audio/ogg",
+                    fileName: "voice.ogg",
+                    sizeBytes: voiceBytes.byteLength,
+                    durationSec: 12,
+                },
+            ],
+        });
+        assert.equal(telegram.downloads.length, 1);
+        assert.equal(acpBridge.prompts.length, 1);
+        assert.equal(acpBridge.prompts[0].attachments?.length, 1);
+        assert.equal(acpBridge.prompts[0].attachments?.[0].kind, "audio");
+        assert.equal(acpBridge.prompts[0].attachments?.[0].name, "voice.ogg");
+        assert.equal(acpBridge.prompts[0].attachments?.[0].uri, "telegram://media/50/voice.ogg");
+        assert.deepEqual(acpBridge.prompts[0].attachments?.[0].bytes, voiceBytes);
+        assert.match(
+            acpBridge.prompts[0].text,
+            /plurnkbot:\/\/\/resources\/telegram%3A%2F%2Fmedia%2F50%2Fvoice\.ogg/u,
+        );
+        const flushedJsonl = acpBridge.appends.map((a) => a.text).join("\n");
+        assert.match(
+            flushedJsonl,
+            /"uri":"plurnkbot:\/\/\/resources\/telegram%3A%2F%2Fmedia%2F50%2Fvoice\.ogg"/u,
+        );
+
+        // 3. Captionless DM photo + DM PDF + oversized/unsupported/failing media notes
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: alice,
+            messageId: "60",
+            dateSec: 1_700_000_020,
+            text: "",
+            media: [
+                {
+                    kind: "photo",
+                    fileId: "fid-dm-photo",
+                    mimeType: "image/jpeg",
+                    fileName: "photo.jpg",
+                    sizeBytes: photoBytes.byteLength,
+                },
+            ],
+        });
+        assert.equal(acpBridge.prompts.length, 2);
+        assert.equal(acpBridge.prompts[1].text, "");
+        assert.equal(acpBridge.prompts[1].attachments?.[0].kind, "image");
+        assert.equal(acpBridge.prompts[1].attachments?.[0].mimeType, "image/jpeg");
+
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: alice,
+            messageId: "61",
+            dateSec: 1_700_000_030,
+            text: "Check these",
+            media: [
+                {
+                    kind: "pdf",
+                    fileId: "fid-dm-pdf",
+                    mimeType: "application/pdf",
+                    fileName: "spec.pdf",
+                    sizeBytes: pdfBytes.byteLength,
+                },
+                {
+                    kind: "document",
+                    fileId: "fid-zip",
+                    mimeType: "application/zip",
+                    fileName: "archive.zip",
+                    sizeBytes: 256,
+                },
+                {
+                    kind: "audio",
+                    fileId: "fid-too-big",
+                    mimeType: "audio/mpeg",
+                    fileName: "podcast.mp3",
+                    sizeBytes: 4096,
+                },
+                {
+                    kind: "photo",
+                    fileId: "fid-missing",
+                    mimeType: "image/jpeg",
+                    fileName: "broken.jpg",
+                    sizeBytes: 120,
+                },
+            ],
+        });
+        assert.equal(acpBridge.prompts.length, 3);
+        assert.equal(acpBridge.prompts[2].attachments?.length, 1);
+        assert.equal(acpBridge.prompts[2].attachments?.[0].kind, "resource");
+        assert.equal(acpBridge.prompts[2].attachments?.[0].name, "spec.pdf");
+        assert.match(acpBridge.prompts[2].text, /unsupported binary format/u);
+        assert.match(acpBridge.prompts[2].text, /exceeds .* attachment limit/u);
+        assert.match(acpBridge.prompts[2].text, /could not be downloaded from Telegram/u);
+        assert.equal(errors.at(-1)?.stage, "media-download");
     });
 });

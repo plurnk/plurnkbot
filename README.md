@@ -13,8 +13,9 @@ Talk to your own Plurnk workspaces from Telegram DMs, private groups, and Forum 
   - `/sessions` switches the active DM session (`#dm`, `#main`, etc.) on the fly.
 - **Forum Topics ↔ Plurnk sessions:** Enable Topics in a Telegram group and each topic maps 1:1 to a dedicated Plurnk session (`#topic-<id>`), with topic titles carried into context.
 - **Inline proposal approvals:** Approve or reject gated Plurnk actions directly inside Telegram (`✅ Approve` / `❌ Reject`, plus optional `🌐 Review in Web`), raced natively with `plurnk-web`.
+- **Multimodal media & lazy voice/image recall:** Photos, voice notes (`audio/ogg`), audio files, PDFs, static stickers, and text documents sent in DMs, `@mentions`, or replied-to wakes flow natively over ACP `session/prompt` into `session://<session>/attachments/...`. Untagged group media is indexed with zero downloads or daemon wakes and linked in `session://<session>/transcript/YYYY-MM-DD.jsonl` as lazy MCP resource URIs (`<plurnkbot:///resources/...>`) fetched on demand only when the model reads them.
 - **Telegram-native polish:** Safe Markdown → HTML formatting, continuous topic-aware typing indicators, `👀` wake reactions, full-chat transcript hoovering into `session://<session>/transcript/YYYY-MM-DD.jsonl`, and structured durable actor attribution.
-- **Optional proactive MCP tools:** Expose loopback `/mcp` (`send_message`, `react`, `room_info`) so Plurnk agents can proactively message or react in bound chats.
+- **Optional proactive MCP tools & media resources:** Expose loopback `/mcp` (`send_message`, `react`, `room_info`, plus chat-scoped `telegram://media/{messageId}` resources) so Plurnk agents can proactively message, react, or lazily inspect earlier group media.
 - **Embeddable library:** Exported with clean `PlurnkBackend` and `TelegramStateStore` seams for multi-tenant or custom deployments.
 
 ## Quickstart
@@ -56,7 +57,7 @@ export PLURNKBOT_MCP_TOKEN="choose-a-strong-random-token"
 Then configure `plurnk-service` with:
 
 ```bash
-PLURNK_MCP_plurnkbot='{"type":"streamable-http","url":"http://127.0.0.1:3500/mcp","headers":{"Authorization":"Bearer YOUR_MCP_TOKEN","X-Plurnk-Workspace":"${PLURNK_WORKSPACE}","X-Plurnk-Session":"${PLURNK_SESSION}"}}'
+PLURNK_MCP_plurnkbot='{"type":"streamable-http","url":"http://127.0.0.1:3500/mcp","headers":{"Authorization":"Bearer YOUR_MCP_TOKEN","X-Plurnk-Workspace":"${PLURNK_WORKSPACE}"}}'
 ```
 
 ## Configuration

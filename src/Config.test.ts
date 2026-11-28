@@ -22,6 +22,8 @@ describe("{§plurnkbot-configuration} Configuration boundary", () => {
         assert.equal(config.pollTimeoutSec, 30);
         assert.equal(config.pollDropPending, false);
         assert.equal(config.mcpEnabled, false);
+        assert.equal(config.mcpAlias, "plurnkbot");
+        assert.equal(config.maxMediaBytes, 10 * 1024 * 1024);
         assert.equal(config.secrets.telegramBotToken, "123456:secret-token");
         assert.equal(config.secrets.plurnkAuthToken, "plurnk-secret");
         assert.equal(config.secrets.mcpToken, "mcp-secret");
@@ -90,6 +92,22 @@ describe("{§plurnkbot-configuration} Configuration boundary", () => {
                 readConfig({
                     ...process.env,
                     PLURNKBOT_PORT: "70000",
+                }),
+            ConfigurationError,
+        );
+        assert.throws(
+            () =>
+                readConfig({
+                    ...process.env,
+                    PLURNKBOT_MCP_ALIAS: "9bad/alias",
+                }),
+            ConfigurationError,
+        );
+        assert.throws(
+            () =>
+                readConfig({
+                    ...process.env,
+                    PLURNKBOT_MAX_MEDIA_BYTES: String(25 * 1024 * 1024),
                 }),
             ConfigurationError,
         );

@@ -5,6 +5,7 @@ import { mkdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import SqlRite from "@possumtech/sqlrite";
+import type { TelegramMediaKind } from "./TelegramClient.ts";
 
 export type WorkspaceKind = "personal" | "group";
 
@@ -46,6 +47,19 @@ export interface TranscriptSpoolRow {
     readonly sessionName: string;
     readonly day: string;
     readonly line: string;
+}
+
+export interface TelegramMediaRecord {
+    readonly workspaceBindingId: number;
+    readonly messageId: string;
+    readonly sessionName: string;
+    readonly fileId: string;
+    readonly kind: TelegramMediaKind;
+    readonly mimeType: string;
+    readonly fileName: string;
+    readonly sizeBytes: number | null;
+    readonly durationSec: number | null;
+    readonly createdAt?: string;
 }
 
 export interface TelegramStateStore {
@@ -99,6 +113,11 @@ export interface TelegramStateStore {
     ): Promise<void>;
     trimTranscriptSpool(bindingId: number, sessionName: string, maxRows: number): Promise<void>;
 
+    upsertTelegramMedia?(record: TelegramMediaRecord): Promise<TelegramMediaRecord>;
+    getTelegramMedia?(bindingId: number, messageId: string): Promise<TelegramMediaRecord | null>;
+    listTelegramMedia?(bindingId: number, limit?: number): Promise<readonly TelegramMediaRecord[]>;
+    trimTelegramMedia?(bindingId: number, maxRows: number): Promise<void>;
+
     close?(): Promise<void>;
 }
 
@@ -133,6 +152,19 @@ interface RawSpoolRow {
     readonly line: string;
 }
 
+interface RawMediaRow {
+    readonly workspace_id: number;
+    readonly message_id: string;
+    readonly session_name: string;
+    readonly file_id: string;
+    readonly kind: string;
+    readonly mime_type: string;
+    readonly file_name: string;
+    readonly size_bytes: number | null;
+    readonly duration_sec: number | null;
+    readonly created_at: string;
+}
+
 function mapWorkspaceRow(row: RawWorkspaceRow): BoundWorkspace {
     return {
         id: row.id,
@@ -152,6 +184,21 @@ function mapTopicRow(row: RawTopicRow): TelegramTopicRecord {
         threadId: row.thread_id,
         title: row.title,
         closed: row.closed === 1,
+    };
+}
+
+function mapMediaRow(row: RawMediaRow): TelegramMediaRecord {
+    return {
+        workspaceBindingId: row.workspace_id,
+        messageId: row.message_id,
+        sessionName: row.session_name,
+        fileId: row.file_id,
+        kind: row.kind as TelegramMediaKind,
+        mimeType: row.mime_type,
+        fileName: row.file_name,
+        sizeBytes: row.size_bytes,
+        durationSec: row.duration_sec,
+        createdAt: row.created_at,
     };
 }
 
@@ -412,6 +459,55 @@ export class SqliteTelegramStateStore implements TelegramStateStore {
         await this.#db.trimTranscriptSpool.run({
             workspaceId: bindingId,
             sessionName,
+            maxRows,
+        });
+    }
+
+    async upsertTelegramMedia(record: TelegramMediaRecord): Promise<TelegramMediaRecord> {
+        const row = await this.#db.upsertTelegramMedia.get<RawMediaRow>({
+            workspaceId: record.workspaceBindingId,
+            messageId: record.messageId,
+            sessionName: record.sessionName,
+            fileId: record.fileId,
+            kind: record.kind,
+            mimeType: record.mimeType,
+            fileName: record.fileName,
+            sizeBytes: record.sizeBytes,
+            durationSec: record.durationSec,
+        });
+        if (!row) {
+            throw new Error(
+                `Failed to persist Telegram media ${record.workspaceBindingId}/${record.messageId}.`,
+            );
+        }
+        return mapMediaRow(row);
+    }
+
+    async getTelegramMedia(
+        bindingId: number,
+        messageId: string,
+    ): Promise<TelegramMediaRecord | null> {
+        const row = await this.#db.getTelegramMedia.get<RawMediaRow>({
+            workspaceId: bindingId,
+            messageId,
+        });
+        return row ? mapMediaRow(row) : null;
+    }
+
+    async listTelegramMedia(
+        bindingId: number,
+        limit: number = 50,
+    ): Promise<readonly TelegramMediaRecord[]> {
+        const rows = await this.#db.listTelegramMedia.all<RawMediaRow>({
+            workspaceId: bindingId,
+            limit,
+        });
+        return rows.map(mapMediaRow);
+    }
+
+    async trimTelegramMedia(bindingId: number, maxRows: number): Promise<void> {
+        await this.#db.trimTelegramMedia.run({
+            workspaceId: bindingId,
             maxRows,
         });
     }

@@ -2,7 +2,7 @@
 // Full-chat transcript spooling and flush to in-database session://<session>/transcript/YYYY-MM-DD.jsonl
 // entries (application/jsonl, queryable via JSONPath and XPath) with zero daemon wakes on untagged
 // chatter, plus bounded per-chat preview buffers.
-import type { TelegramParticipant } from "./TelegramClient.ts";
+import type { TelegramMediaKind, TelegramParticipant } from "./TelegramClient.ts";
 import type { TelegramStateStore, TranscriptSpoolRow } from "./TelegramStateStore.ts";
 
 export const TRANSCRIPT_DIR_PREFIX = "transcript";
@@ -11,12 +11,22 @@ const MAX_RECENT_UNSEEN = 10;
 const MAX_SPOOLED_LINES_PER_WORKSPACE = 5000;
 const MAX_FLUSH_BATCH_BYTES = 48 * 1024;
 
+export interface TranscriptMediaEntry {
+    readonly kind: TelegramMediaKind;
+    readonly mimeType: string;
+    readonly fileName: string;
+    readonly sizeBytes?: number;
+    readonly durationSec?: number;
+    readonly uri?: string;
+}
+
 export interface HooveredMessage {
     readonly messageId: string | null;
     readonly replyToMessageId?: string | null;
     readonly dateSec: number;
     readonly sender: TelegramParticipant;
     readonly text: string;
+    readonly media?: readonly TranscriptMediaEntry[];
 }
 
 export interface TranscriptRecord {
@@ -28,6 +38,7 @@ export interface TranscriptRecord {
     readonly bot?: true;
     readonly replyTo?: string;
     readonly text: string;
+    readonly media?: readonly TranscriptMediaEntry[];
 }
 
 export interface HooverReceipt {
@@ -82,6 +93,7 @@ export function buildTranscriptRecord(entry: HooveredMessage): TranscriptRecord 
         typeof entry.replyToMessageId === "string" && entry.replyToMessageId.length > 0
             ? entry.replyToMessageId
             : undefined;
+    const media = entry.media !== undefined && entry.media.length > 0 ? entry.media : undefined;
     return {
         ...(entry.messageId !== null ? { id: entry.messageId } : {}),
         ts: iso,
@@ -91,6 +103,7 @@ export function buildTranscriptRecord(entry: HooveredMessage): TranscriptRecord 
         ...(entry.sender.isBot ? { bot: true as const } : {}),
         ...(replyTo !== undefined ? { replyTo } : {}),
         text: entry.text.trim(),
+        ...(media !== undefined ? { media } : {}),
     };
 }
 
@@ -98,11 +111,29 @@ export function formatTranscriptRecord(entry: HooveredMessage): string {
     return JSON.stringify(buildTranscriptRecord(entry));
 }
 
+function formatMediaPreviewTag(item: TranscriptMediaEntry): string {
+    const details: string[] = [item.kind];
+    if (item.durationSec !== undefined) {
+        details.push(`${item.durationSec}s`);
+    }
+    details.push(item.mimeType);
+    if (item.sizeBytes !== undefined) {
+        details.push(`${Math.max(1, Math.round(item.sizeBytes / 1024))}KB`);
+    }
+    const label = `[${details.join(", ")}]`;
+    return item.uri !== undefined ? `${label} <${item.uri}>` : label;
+}
+
 export function formatPreviewLine(entry: HooveredMessage): string {
     const { time } = formatUtcParts(entry.dateSec);
     const collapsed = entry.text.replace(/\r?\n/gu, " ↵ ").trim();
+    const mediaTags =
+        entry.media !== undefined && entry.media.length > 0
+            ? entry.media.map(formatMediaPreviewTag).join(" ")
+            : "";
+    const body = [collapsed, mediaTags].filter((part) => part.length > 0).join(" ");
     const idSegment = entry.messageId !== null ? ` (#${entry.messageId})` : "";
-    return `- [${time}Z]${idSegment} ${formatSenderLabel(entry.sender)}: ${collapsed}`;
+    return `- [${time}Z]${idSegment} ${formatSenderLabel(entry.sender)}: ${body}`;
 }
 
 export default class TranscriptStore {

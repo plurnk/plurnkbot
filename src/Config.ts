@@ -7,11 +7,13 @@ export type Environment = Readonly<Record<string, string | undefined>>;
 export type TelegramTransportMode = "polling" | "webhook";
 
 const BOT_HANDLE_PATTERN = /^[A-Za-z][A-Za-z0-9_]{2,31}$/u;
+const MCP_ALIAS_PATTERN = /^[a-z][a-z0-9_-]{0,62}$/u;
 const TGID_PATTERN = /^[1-9][0-9]{0,19}$/u;
 const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/u;
 const MAX_TCP_PORT = 65535;
 const MIN_POLL_TIMEOUT_SEC = 1;
 const MAX_POLL_TIMEOUT_SEC = 50;
+const MAX_TELEGRAM_MEDIA_BYTES = 20 * 1024 * 1024;
 
 export interface PlurnkbotSecrets {
     readonly telegramBotToken: string | null;
@@ -33,6 +35,8 @@ export interface PlurnkbotConfig {
     readonly publicOrigin: string | null;
     readonly telegramSetWebhook: boolean;
     readonly mcpEnabled: boolean;
+    readonly mcpAlias: string;
+    readonly maxMediaBytes: number;
     readonly stopTimeoutMs: number;
     readonly dbPath: string;
     readonly secrets: PlurnkbotSecrets;
@@ -166,6 +170,28 @@ function readTransportMode(name: string, env: Environment): TelegramTransportMod
     );
 }
 
+function readMcpAlias(name: string, env: Environment): string {
+    const raw = readRequiredText(name, env).toLowerCase();
+    if (!MCP_ALIAS_PATTERN.test(raw)) {
+        throw new ConfigurationError(
+            name,
+            `${name} must start with a letter and contain only letters, digits, '_' or '-' (max 63 chars); got ${JSON.stringify(raw)}.`,
+        );
+    }
+    return raw;
+}
+
+function readMaxMediaBytes(name: string, env: Environment): number {
+    const value = Knob.integer(name, 1, env);
+    if (value > MAX_TELEGRAM_MEDIA_BYTES) {
+        throw new ConfigurationError(
+            name,
+            `${name} must be between 1 and ${MAX_TELEGRAM_MEDIA_BYTES} bytes; got ${value}.`,
+        );
+    }
+    return value;
+}
+
 export function readConfig(env: Environment = process.env): PlurnkbotConfig {
     const plurnkUrl = readRequiredHttpOrigin("PLURNK_URL", env);
     const plurnkPublicUrl = readOptionalHttpOrigin("PLURNK_PUBLIC_URL", env);
@@ -186,6 +212,8 @@ export function readConfig(env: Environment = process.env): PlurnkbotConfig {
     const publicOrigin = readOptionalHttpOrigin("PLURNKBOT_PUBLIC_ORIGIN", env);
     const telegramSetWebhook = Knob.flag("PLURNKBOT_TELEGRAM_SET_WEBHOOK", env);
     const mcpEnabled = Knob.flag("PLURNKBOT_MCP_ENABLED", env);
+    const mcpAlias = readMcpAlias("PLURNKBOT_MCP_ALIAS", env);
+    const maxMediaBytes = readMaxMediaBytes("PLURNKBOT_MAX_MEDIA_BYTES", env);
     const stopTimeoutMs = Knob.integer("PLURNKBOT_STOP_TIMEOUT_MS", 1, env);
     const dbPath = readRequiredText("PLURNKBOT_DB_PATH", env);
 
@@ -216,6 +244,8 @@ export function readConfig(env: Environment = process.env): PlurnkbotConfig {
         publicOrigin,
         telegramSetWebhook,
         mcpEnabled,
+        mcpAlias,
+        maxMediaBytes,
         stopTimeoutMs,
         dbPath,
         secrets,

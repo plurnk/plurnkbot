@@ -43,7 +43,7 @@ if (summary.httpUrl !== null) {
 }
 if (summary.mcpUrl !== null) {
     process.stdout.write(
-        `MCP server: ${summary.mcpUrl} (configure PLURNK_MCP_plurnkbot with X-Plurnk-Workspace, X-Plurnk-Session, and Bearer $PLURNKBOT_MCP_TOKEN)\n`,
+        `MCP server: ${summary.mcpUrl} (configure PLURNK_MCP_${config.mcpAlias} with X-Plurnk-Workspace=\${PLURNK_WORKSPACE} and Bearer $PLURNKBOT_MCP_TOKEN)\n`,
     );
 }
 

@@ -6,28 +6,40 @@ import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isValidWorkspaceId } from "../Config.ts";
 import HttpError from "../HttpError.ts";
+import {
+    buildPlurnkMcpResourceUri,
+    buildTelegramMediaResourceUri,
+} from "../mcp/PlurnkbotMcpServer.ts";
 import type {
     AcpBridgePort,
     AgentLoopStateEvent,
     AgentProposalRequest,
     AgentReplyEvent,
     ExteriorActorPayload,
+    PromptAttachment,
     RemoteWorkspaceSummary,
 } from "./PlurnkAcpBridge.ts";
 import type { PlurnkBackend } from "./PlurnkBackend.ts";
 import {
+    DEFAULT_MAX_MEDIA_BYTES,
     extractTelegramUpdateId,
+    isSupportedMediaMimeType,
     type TelegramBotCommand,
     type TelegramChatRole,
     type TelegramInboundEvent,
     type TelegramInlineKeyboard,
+    type TelegramMediaItem,
     type TelegramParticipant,
     type TelegramSendOptions,
     type TelegramTransport,
 } from "./TelegramClient.ts";
 import { escapeTelegramHtml } from "./TelegramFormatting.ts";
 import type { BoundWorkspace, TelegramStateStore } from "./TelegramStateStore.ts";
-import TranscriptStore, { formatPreviewLine, type HooverReceipt } from "./TranscriptStore.ts";
+import TranscriptStore, {
+    formatPreviewLine,
+    type HooverReceipt,
+    type TranscriptMediaEntry,
+} from "./TranscriptStore.ts";
 
 export const GROUP_SESSION_NAME = "chat";
 export const DM_SESSION_NAME = "dm";
@@ -57,6 +69,7 @@ const MAX_CALLBACK_DATA_BYTES = 64;
 const MAX_CALLBACK_TOKENS = 512;
 const DEFAULT_OWNER_ADMIN_CHECK_TTL_MS = 60_000;
 const MAX_ADMIN_CACHE_ENTRIES = 1024;
+const MAX_MEDIA_RECORDS_PER_WORKSPACE = 2000;
 const RESERVED_ACTORS = new Set(["_plurnk", ".", "..", "operator", "anonymous", "client", "owner"]);
 
 export interface TelegramBridgeOptions {
@@ -69,6 +82,8 @@ export interface TelegramBridgeOptions {
     readonly typingIntervalMs?: number;
     readonly canReadAllGroupMessages?: boolean;
     readonly ownerAdminCheckTtlMs?: number;
+    readonly mcpAlias?: string | null;
+    readonly maxMediaBytes?: number;
     readonly now?: () => number;
     readonly onError?: (stage: string, error: unknown) => void;
 }
@@ -270,6 +285,8 @@ export default class TelegramBridge {
     readonly #transcripts: TranscriptStore;
     readonly #typingIntervalMs: number;
     readonly #ownerAdminCheckTtlMs: number;
+    readonly #mcpAlias: string | null;
+    readonly #maxMediaBytes: number;
     readonly #now: () => number;
     readonly #onError: TelegramBridgeOptions["onError"];
     readonly #pendingByKey = new Map<string, Promise<void>>();
@@ -292,6 +309,12 @@ export default class TelegramBridge {
         this.#canReadAllGroupMessages = options.canReadAllGroupMessages ?? true;
         this.#ownerAdminCheckTtlMs =
             options.ownerAdminCheckTtlMs ?? DEFAULT_OWNER_ADMIN_CHECK_TTL_MS;
+        const normalizedAlias =
+            typeof options.mcpAlias === "string" && options.mcpAlias.trim().length > 0
+                ? options.mcpAlias.trim().toLowerCase()
+                : null;
+        this.#mcpAlias = normalizedAlias;
+        this.#maxMediaBytes = options.maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
         this.#now = options.now ?? (() => Date.now());
         this.#onError = options.onError;
     }
@@ -1045,6 +1068,139 @@ export default class TelegramBridge {
         return null;
     }
 
+    async #indexMessageMedia(
+        workspaceBindingId: number,
+        sessionName: string,
+        messageId: string,
+        items: readonly TelegramMediaItem[] | undefined,
+    ): Promise<readonly TranscriptMediaEntry[]> {
+        if (items === undefined || items.length === 0) {
+            return [];
+        }
+        const entries: TranscriptMediaEntry[] = [];
+        for (const item of items) {
+            let indexed = false;
+            if (this.#store.upsertTelegramMedia !== undefined) {
+                await this.#store.upsertTelegramMedia({
+                    workspaceBindingId,
+                    messageId,
+                    sessionName,
+                    fileId: item.fileId,
+                    kind: item.kind,
+                    mimeType: item.mimeType,
+                    fileName: item.fileName,
+                    sizeBytes: item.sizeBytes ?? null,
+                    durationSec: item.durationSec ?? null,
+                });
+                indexed = true;
+            }
+            const withinLimit =
+                item.sizeBytes === undefined || item.sizeBytes <= this.#maxMediaBytes;
+            const uri =
+                indexed &&
+                this.#mcpAlias !== null &&
+                this.#store.getTelegramMedia !== undefined &&
+                isSupportedMediaMimeType(item.mimeType) &&
+                withinLimit
+                    ? buildPlurnkMcpResourceUri(
+                          this.#mcpAlias,
+                          buildTelegramMediaResourceUri(messageId, item.fileName),
+                      )
+                    : undefined;
+            entries.push({
+                kind: item.kind,
+                mimeType: item.mimeType,
+                fileName: item.fileName,
+                ...(item.sizeBytes !== undefined ? { sizeBytes: item.sizeBytes } : {}),
+                ...(item.durationSec !== undefined ? { durationSec: item.durationSec } : {}),
+                ...(uri !== undefined ? { uri } : {}),
+            });
+        }
+        if (this.#store.trimTelegramMedia !== undefined) {
+            await this.#store.trimTelegramMedia(
+                workspaceBindingId,
+                MAX_MEDIA_RECORDS_PER_WORKSPACE,
+            );
+        }
+        return entries;
+    }
+
+    async #preparePromptAttachments(
+        candidates: readonly {
+            readonly messageId: string;
+            readonly item: TelegramMediaItem;
+            readonly fromReply: boolean;
+        }[],
+    ): Promise<{
+        readonly attachments: readonly PromptAttachment[];
+        readonly notes: readonly string[];
+    }> {
+        if (candidates.length === 0) {
+            return { attachments: [], notes: [] };
+        }
+        const attachments: PromptAttachment[] = [];
+        const notes: string[] = [];
+        const seenFileIds = new Set<string>();
+
+        for (const { messageId, item, fromReply } of candidates) {
+            if (seenFileIds.has(item.fileId)) continue;
+            seenFileIds.add(item.fileId);
+
+            const originPrefix = fromReply
+                ? `Attached ${item.kind} from replied-to message #${messageId}`
+                : `Attached ${item.kind}`;
+
+            if (!isSupportedMediaMimeType(item.mimeType)) {
+                notes.push(`[${originPrefix}: ${item.fileName} (${item.mimeType}) — unsupported binary format]`);
+                continue;
+            }
+            if (item.sizeBytes !== undefined && item.sizeBytes > this.#maxMediaBytes) {
+                const sizeKb = Math.max(1, Math.round(item.sizeBytes / 1024));
+                const limitKb = Math.max(1, Math.round(this.#maxMediaBytes / 1024));
+                notes.push(
+                    `[${originPrefix}: ${item.fileName} (${item.mimeType}, ${sizeKb}KB) — exceeds ${limitKb}KB attachment limit]`,
+                );
+                continue;
+            }
+            if (this.#telegram === null || this.#telegram.downloadFile === undefined) {
+                notes.push(
+                    `[${originPrefix}: ${item.fileName} (${item.mimeType}) — file download unavailable]`,
+                );
+                continue;
+            }
+            try {
+                const downloaded = await this.#telegram.downloadFile(item.fileId, {
+                    maxBytes: this.#maxMediaBytes,
+                });
+                const kind: PromptAttachment["kind"] = item.mimeType.startsWith("image/")
+                    ? "image"
+                    : item.mimeType.startsWith("audio/")
+                      ? "audio"
+                      : "resource";
+                attachments.push({
+                    kind,
+                    name: item.fileName,
+                    mimeType: item.mimeType,
+                    bytes: downloaded.bytes,
+                    uri: buildTelegramMediaResourceUri(messageId, item.fileName),
+                });
+                if (fromReply) {
+                    const durationPart =
+                        item.durationSec !== undefined ? `, ${item.durationSec}s` : "";
+                    notes.push(
+                        `[${originPrefix}: ${item.fileName} (${item.mimeType}${durationPart})]`,
+                    );
+                }
+            } catch (error) {
+                this.#onError?.("media-download", error);
+                notes.push(
+                    `[${originPrefix}: ${item.fileName} (${item.mimeType}) could not be downloaded from Telegram]`,
+                );
+            }
+        }
+        return { attachments, notes };
+    }
+
     async #hooverGroupMessage(
         event: Extract<TelegramInboundEvent, { readonly kind: "group_message" }>,
     ): Promise<{ readonly workspace: BoundWorkspace; readonly hoovered: HooverReceipt } | null> {
@@ -1056,6 +1212,25 @@ export default class TelegramBridge {
             await this.#store.upsertTopic(workspace.id, event.threadId, event.topicTitle, false);
         }
 
+        const transcriptMedia = await this.#indexMessageMedia(
+            workspace.id,
+            sessionName,
+            event.messageId,
+            event.media,
+        );
+        if (
+            event.replyToMessageId !== null &&
+            event.replyToMedia !== undefined &&
+            event.replyToMedia.length > 0
+        ) {
+            await this.#indexMessageMedia(
+                workspace.id,
+                sessionName,
+                event.replyToMessageId,
+                event.replyToMedia,
+            ).catch(() => undefined);
+        }
+
         const hoovered = await this.#transcripts.hoover(
             workspace.id,
             event.group.chatId,
@@ -1065,6 +1240,7 @@ export default class TelegramBridge {
                 dateSec: event.dateSec,
                 sender: event.sender,
                 text: event.rawText,
+                ...(transcriptMedia.length > 0 ? { media: transcriptMedia } : {}),
             },
             sessionName,
         );
@@ -1170,6 +1346,23 @@ export default class TelegramBridge {
             event.messageId,
             sessionName,
         );
+        const mediaCandidates: Array<{
+            readonly messageId: string;
+            readonly item: TelegramMediaItem;
+            readonly fromReply: boolean;
+        }> = [];
+        for (const item of event.media ?? []) {
+            mediaCandidates.push({ messageId: event.messageId, item, fromReply: false });
+        }
+        for (const item of event.replyToMedia ?? []) {
+            mediaCandidates.push({
+                messageId: event.replyToMessageId ?? event.messageId,
+                item,
+                fromReply: true,
+            });
+        }
+        const { attachments, notes } = await this.#preparePromptAttachments(mediaCandidates);
+
         const promptParts: string[] = [];
         if (topicTitle !== null) {
             promptParts.push(`Topic: ${topicTitle}`);
@@ -1181,11 +1374,16 @@ export default class TelegramBridge {
                 "",
             );
         }
-        promptParts.push(
-            `Full group transcript: ${hoovered.entryUri}`,
-            "",
-            event.promptText.length > 0 ? event.promptText : event.rawText,
-        );
+        promptParts.push(`Full group transcript: ${hoovered.entryUri}`);
+        if (notes.length > 0) {
+            promptParts.push("", ...notes);
+        }
+        const userBody = event.promptText.length > 0 ? event.promptText : event.rawText;
+        if (userBody.length > 0) {
+            promptParts.push("", userBody);
+        } else if (attachments.length > 0 && notes.length === 0) {
+            promptParts.push("", `User attached ${attachments.map((a) => a.name).join(", ")}.`);
+        }
 
         try {
             await this.#acpBridge.promptSession({
@@ -1199,6 +1397,7 @@ export default class TelegramBridge {
                 sessionName,
                 actor: formatTelegramActor(event.sender),
                 text: promptParts.join("\n"),
+                ...(attachments.length > 0 ? { attachments } : {}),
                 messageId: `tg-${event.group.chatId}-${event.messageId}`,
                 replyToMessageId: event.messageId,
             });
@@ -1661,6 +1860,43 @@ export default class TelegramBridge {
             return;
         }
 
+        const dmMediaCandidates: Array<{
+            readonly messageId: string;
+            readonly item: TelegramMediaItem;
+            readonly fromReply: boolean;
+        }> = [];
+        for (const item of event.media ?? []) {
+            dmMediaCandidates.push({ messageId: event.messageId, item, fromReply: false });
+        }
+        for (const item of event.replyToMedia ?? []) {
+            dmMediaCandidates.push({
+                messageId: event.replyToMessageId ?? event.messageId,
+                item,
+                fromReply: true,
+            });
+        }
+        if (event.media !== undefined && event.media.length > 0) {
+            await this.#indexMessageMedia(
+                active.id,
+                activeSession,
+                event.messageId,
+                event.media,
+            ).catch(() => undefined);
+        }
+        const { attachments, notes } = await this.#preparePromptAttachments(dmMediaCandidates);
+        const dmPromptParts: string[] = [];
+        if (notes.length > 0) {
+            dmPromptParts.push(...notes);
+        }
+        if (trimmed.length > 0) {
+            dmPromptParts.push(trimmed);
+        }
+        const dmPromptText = dmPromptParts.join("\n\n");
+        if (dmPromptText.length === 0 && attachments.length === 0) {
+            this.#stopTyping(dmTypingKey);
+            return;
+        }
+
         try {
             await this.#acpBridge.promptSession({
                 ownerTgid,
@@ -1672,7 +1908,8 @@ export default class TelegramBridge {
                 workspaceId: active.workspaceId,
                 sessionName: activeSession,
                 actor: formatTelegramActor(event.sender),
-                text: trimmed,
+                text: dmPromptText,
+                ...(attachments.length > 0 ? { attachments } : {}),
                 messageId: `dm-${event.chatId}-${event.messageId}`,
                 replyToMessageId: event.messageId,
             });

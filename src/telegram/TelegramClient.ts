@@ -8,6 +8,8 @@ import { markdownToTelegramHtml } from "./TelegramFormatting.ts";
 
 export const TELEGRAM_WEBHOOK_PATH = "/webhooks/telegram";
 export const TELEGRAM_MAX_MESSAGE_LENGTH = 4096;
+export const TELEGRAM_MAX_FILE_DOWNLOAD_BYTES = 20 * 1024 * 1024;
+export const DEFAULT_MAX_MEDIA_BYTES = 10 * 1024 * 1024;
 const TELEGRAM_MARKDOWN_CHUNK_LENGTH = 3400;
 
 const TELEGRAM_ALLOWED_UPDATES = Object.freeze([
@@ -25,6 +27,38 @@ const ABSENT_MEMBER_DESCRIPTIONS = [
 ];
 
 export type TelegramChatRole = "admin" | "member";
+
+export type TelegramMediaKind =
+    | "photo"
+    | "voice"
+    | "audio"
+    | "image"
+    | "pdf"
+    | "document"
+    | "sticker";
+
+export interface TelegramMediaItem {
+    readonly kind: TelegramMediaKind;
+    readonly fileId: string;
+    readonly fileUniqueId?: string;
+    readonly mimeType: string;
+    readonly fileName: string;
+    readonly sizeBytes?: number;
+    readonly durationSec?: number;
+    readonly width?: number;
+    readonly height?: number;
+}
+
+export interface TelegramDownloadedFile {
+    readonly bytes: Uint8Array;
+    readonly filePath: string;
+    readonly sizeBytes: number;
+}
+
+export interface TelegramDownloadOptions {
+    readonly maxBytes?: number;
+    readonly signal?: AbortSignal;
+}
 
 export interface TelegramParticipant {
     readonly tgid: string;
@@ -98,14 +132,19 @@ export type TelegramInboundEvent =
           readonly isReplyToBot: boolean;
           readonly isCommand: boolean;
           readonly promptText: string;
+          readonly media?: readonly TelegramMediaItem[];
+          readonly replyToMedia?: readonly TelegramMediaItem[];
       }
     | {
           readonly kind: "direct_message";
           readonly chatId: string;
           readonly sender: TelegramParticipant;
           readonly messageId: string;
+          readonly replyToMessageId?: string | null;
           readonly dateSec: number;
           readonly text: string;
+          readonly media?: readonly TelegramMediaItem[];
+          readonly replyToMedia?: readonly TelegramMediaItem[];
       }
     | {
           readonly kind: "callback_query";
@@ -186,6 +225,10 @@ export interface TelegramTransport {
         options?: TelegramChatActionOptions,
     ): Promise<void>;
     setMessageReaction(chatId: string, messageId: string, emoji: string): Promise<void>;
+    downloadFile?(
+        fileId: string,
+        options?: TelegramDownloadOptions,
+    ): Promise<TelegramDownloadedFile>;
 }
 
 export interface TelegramClientOptions {
@@ -234,13 +277,73 @@ interface TelegramForumTopicWire {
     readonly name?: unknown;
 }
 
-interface TelegramReplyWire {
+interface TelegramPhotoSizeWire {
+    readonly file_id?: unknown;
+    readonly file_unique_id?: unknown;
+    readonly width?: unknown;
+    readonly height?: unknown;
+    readonly file_size?: unknown;
+}
+
+interface TelegramVoiceWire {
+    readonly file_id?: unknown;
+    readonly file_unique_id?: unknown;
+    readonly duration?: unknown;
+    readonly mime_type?: unknown;
+    readonly file_size?: unknown;
+}
+
+interface TelegramAudioWire {
+    readonly file_id?: unknown;
+    readonly file_unique_id?: unknown;
+    readonly duration?: unknown;
+    readonly performer?: unknown;
+    readonly title?: unknown;
+    readonly file_name?: unknown;
+    readonly mime_type?: unknown;
+    readonly file_size?: unknown;
+}
+
+interface TelegramDocumentWire {
+    readonly file_id?: unknown;
+    readonly file_unique_id?: unknown;
+    readonly file_name?: unknown;
+    readonly mime_type?: unknown;
+    readonly file_size?: unknown;
+}
+
+interface TelegramStickerWire {
+    readonly file_id?: unknown;
+    readonly file_unique_id?: unknown;
+    readonly width?: unknown;
+    readonly height?: unknown;
+    readonly is_animated?: unknown;
+    readonly is_video?: unknown;
+    readonly file_size?: unknown;
+}
+
+interface TelegramFileWire {
+    readonly file_id?: unknown;
+    readonly file_unique_id?: unknown;
+    readonly file_size?: unknown;
+    readonly file_path?: unknown;
+}
+
+interface TelegramMediaBearingWire {
+    readonly photo?: unknown;
+    readonly voice?: TelegramVoiceWire;
+    readonly audio?: TelegramAudioWire;
+    readonly document?: TelegramDocumentWire;
+    readonly sticker?: TelegramStickerWire;
+}
+
+interface TelegramReplyWire extends TelegramMediaBearingWire {
     readonly message_id?: unknown;
     readonly from?: TelegramUserWire;
     readonly forum_topic_created?: TelegramForumTopicWire;
 }
 
-interface TelegramMessageWire {
+interface TelegramMessageWire extends TelegramMediaBearingWire {
     readonly message_id?: unknown;
     readonly message_thread_id?: unknown;
     readonly is_topic_message?: unknown;
@@ -334,6 +437,259 @@ export function chunkTelegramMessage(
 
 function isSafeInt(value: unknown): value is number {
     return typeof value === "number" && Number.isSafeInteger(value);
+}
+
+const MIME_TYPE_PATTERN = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/u;
+
+const EXTENSION_MIME_MAP: Readonly<Record<string, string>> = Object.freeze({
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    png: "image/png",
+    webp: "image/webp",
+    gif: "image/gif",
+    pdf: "application/pdf",
+    ogg: "audio/ogg",
+    oga: "audio/ogg",
+    opus: "audio/ogg",
+    mp3: "audio/mpeg",
+    wav: "audio/wav",
+    flac: "audio/flac",
+    m4a: "audio/mp4",
+    aac: "audio/aac",
+    webm: "audio/webm",
+    txt: "text/plain",
+    md: "text/markdown",
+    json: "application/json",
+    jsonl: "application/jsonl",
+    ndjson: "application/jsonl",
+    csv: "text/csv",
+    xml: "application/xml",
+});
+
+const MIME_EXTENSION_MAP: Readonly<Record<string, string>> = Object.freeze({
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "application/pdf": ".pdf",
+    "audio/ogg": ".ogg",
+    "audio/opus": ".opus",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/flac": ".flac",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/aac": ".aac",
+    "audio/webm": ".webm",
+    "text/plain": ".txt",
+    "text/markdown": ".md",
+    "application/json": ".json",
+    "application/jsonl": ".jsonl",
+    "application/x-ndjson": ".jsonl",
+    "text/csv": ".csv",
+    "application/xml": ".xml",
+});
+
+export function isTextMediaMimeType(mimeType: string): boolean {
+    const essence = (mimeType.split(";", 1)[0] ?? "").trim().toLowerCase();
+    return (
+        essence.startsWith("text/") ||
+        essence === "application/json" ||
+        essence === "application/jsonl" ||
+        essence === "application/x-ndjson" ||
+        essence === "application/xml"
+    );
+}
+
+export function isSupportedMediaMimeType(mimeType: string): boolean {
+    const essence = (mimeType.split(";", 1)[0] ?? "").trim().toLowerCase();
+    return (
+        essence.startsWith("image/") ||
+        essence.startsWith("audio/") ||
+        essence === "application/pdf" ||
+        isTextMediaMimeType(essence)
+    );
+}
+
+function normalizeMimeType(raw: unknown): string | null {
+    if (typeof raw !== "string") return null;
+    const essence = (raw.split(";", 1)[0] ?? "").trim().toLowerCase();
+    return MIME_TYPE_PATTERN.test(essence) ? essence : null;
+}
+
+function inferMimeTypeFromFileName(fileName: string | null): string | null {
+    if (fileName === null) return null;
+    const dot = fileName.lastIndexOf(".");
+    if (dot <= 0 || dot === fileName.length - 1) return null;
+    const ext = fileName.slice(dot + 1).toLowerCase();
+    return EXTENSION_MIME_MAP[ext] ?? null;
+}
+
+function sanitizeMediaFileName(raw: unknown): string | null {
+    if (typeof raw !== "string") return null;
+    const stripped = raw
+        .replaceAll("\\", "/")
+        .split("/")
+        .at(-1)
+        ?.replace(/[\p{Cc}\p{Cf}]/gu, "")
+        .trim();
+    if (!stripped || stripped === "." || stripped === "..") return null;
+    return stripped.slice(0, 180);
+}
+
+function defaultFileNameForMime(prefix: string, mimeType: string, fallbackExt: string): string {
+    const ext = MIME_EXTENSION_MAP[mimeType] ?? fallbackExt;
+    return `${prefix}${ext}`;
+}
+
+function extractMessageMedia(
+    msg: TelegramMediaBearingWire | undefined,
+): readonly TelegramMediaItem[] {
+    if (!msg) return [];
+    const items: TelegramMediaItem[] = [];
+
+    if (Array.isArray(msg.photo) && msg.photo.length > 0) {
+        const candidates: TelegramPhotoSizeWire[] = [];
+        for (const item of msg.photo) {
+            if (typeof item !== "object" || item === null) continue;
+            const candidate = item as TelegramPhotoSizeWire;
+            if (typeof candidate.file_id === "string" && candidate.file_id.trim().length > 0) {
+                candidates.push(candidate);
+            }
+        }
+        if (candidates.length > 0) {
+            const withinLimit = candidates.filter(
+                (c) =>
+                    !isSafeInt(c.file_size) ||
+                    (c.file_size > 0 && c.file_size <= TELEGRAM_MAX_FILE_DOWNLOAD_BYTES),
+            );
+            const chosen =
+                withinLimit.length > 0 ? withinLimit[withinLimit.length - 1] : candidates[0];
+            items.push({
+                kind: "photo",
+                fileId: (chosen.file_id as string).trim(),
+                ...(typeof chosen.file_unique_id === "string" &&
+                chosen.file_unique_id.trim().length > 0
+                    ? { fileUniqueId: chosen.file_unique_id.trim() }
+                    : {}),
+                mimeType: "image/jpeg",
+                fileName: "photo.jpg",
+                ...(isSafeInt(chosen.file_size) && chosen.file_size >= 0
+                    ? { sizeBytes: chosen.file_size }
+                    : {}),
+                ...(isSafeInt(chosen.width) && chosen.width > 0 ? { width: chosen.width } : {}),
+                ...(isSafeInt(chosen.height) && chosen.height > 0 ? { height: chosen.height } : {}),
+            });
+        }
+    }
+
+    if (msg.voice && typeof msg.voice.file_id === "string" && msg.voice.file_id.trim().length > 0) {
+        const mimeType = normalizeMimeType(msg.voice.mime_type) ?? "audio/ogg";
+        items.push({
+            kind: "voice",
+            fileId: msg.voice.file_id.trim(),
+            ...(typeof msg.voice.file_unique_id === "string" &&
+            msg.voice.file_unique_id.trim().length > 0
+                ? { fileUniqueId: msg.voice.file_unique_id.trim() }
+                : {}),
+            mimeType,
+            fileName: defaultFileNameForMime("voice", mimeType, ".ogg"),
+            ...(isSafeInt(msg.voice.file_size) && msg.voice.file_size >= 0
+                ? { sizeBytes: msg.voice.file_size }
+                : {}),
+            ...(isSafeInt(msg.voice.duration) && msg.voice.duration >= 0
+                ? { durationSec: msg.voice.duration }
+                : {}),
+        });
+    }
+
+    if (msg.audio && typeof msg.audio.file_id === "string" && msg.audio.file_id.trim().length > 0) {
+        const sanitizedName = sanitizeMediaFileName(msg.audio.file_name);
+        const mimeType =
+            normalizeMimeType(msg.audio.mime_type) ??
+            inferMimeTypeFromFileName(sanitizedName) ??
+            "audio/mpeg";
+        items.push({
+            kind: "audio",
+            fileId: msg.audio.file_id.trim(),
+            ...(typeof msg.audio.file_unique_id === "string" &&
+            msg.audio.file_unique_id.trim().length > 0
+                ? { fileUniqueId: msg.audio.file_unique_id.trim() }
+                : {}),
+            mimeType,
+            fileName: sanitizedName ?? defaultFileNameForMime("audio", mimeType, ".mp3"),
+            ...(isSafeInt(msg.audio.file_size) && msg.audio.file_size >= 0
+                ? { sizeBytes: msg.audio.file_size }
+                : {}),
+            ...(isSafeInt(msg.audio.duration) && msg.audio.duration >= 0
+                ? { durationSec: msg.audio.duration }
+                : {}),
+        });
+    }
+
+    if (
+        msg.document &&
+        typeof msg.document.file_id === "string" &&
+        msg.document.file_id.trim().length > 0
+    ) {
+        const sanitizedName = sanitizeMediaFileName(msg.document.file_name);
+        const mimeType =
+            normalizeMimeType(msg.document.mime_type) ??
+            inferMimeTypeFromFileName(sanitizedName) ??
+            "application/octet-stream";
+        const kind: TelegramMediaKind = mimeType.startsWith("image/")
+            ? "image"
+            : mimeType.startsWith("audio/")
+              ? "audio"
+              : mimeType === "application/pdf"
+                ? "pdf"
+                : "document";
+        items.push({
+            kind,
+            fileId: msg.document.file_id.trim(),
+            ...(typeof msg.document.file_unique_id === "string" &&
+            msg.document.file_unique_id.trim().length > 0
+                ? { fileUniqueId: msg.document.file_unique_id.trim() }
+                : {}),
+            mimeType,
+            fileName: sanitizedName ?? defaultFileNameForMime(kind, mimeType, ".bin"),
+            ...(isSafeInt(msg.document.file_size) && msg.document.file_size >= 0
+                ? { sizeBytes: msg.document.file_size }
+                : {}),
+        });
+    }
+
+    if (
+        msg.sticker &&
+        msg.sticker.is_animated !== true &&
+        msg.sticker.is_video !== true &&
+        typeof msg.sticker.file_id === "string" &&
+        msg.sticker.file_id.trim().length > 0
+    ) {
+        items.push({
+            kind: "sticker",
+            fileId: msg.sticker.file_id.trim(),
+            ...(typeof msg.sticker.file_unique_id === "string" &&
+            msg.sticker.file_unique_id.trim().length > 0
+                ? { fileUniqueId: msg.sticker.file_unique_id.trim() }
+                : {}),
+            mimeType: "image/webp",
+            fileName: "sticker.webp",
+            ...(isSafeInt(msg.sticker.file_size) && msg.sticker.file_size >= 0
+                ? { sizeBytes: msg.sticker.file_size }
+                : {}),
+            ...(isSafeInt(msg.sticker.width) && msg.sticker.width > 0
+                ? { width: msg.sticker.width }
+                : {}),
+            ...(isSafeInt(msg.sticker.height) && msg.sticker.height > 0
+                ? { height: msg.sticker.height }
+                : {}),
+        });
+    }
+
+    return items;
 }
 
 function parseParticipant(user: TelegramUserWire | undefined): TelegramParticipant | null {
@@ -753,20 +1109,33 @@ export default class TelegramClient implements TelegramTransport {
                           ? msg.caption
                           : "";
 
+                const media = extractMessageMedia(msg);
+
                 if (msg.chat.type === "private") {
-                    if (rawText.trim().length > 0 && isSafeInt(msg.message_id)) {
+                    if ((rawText.trim().length > 0 || media.length > 0) && isSafeInt(msg.message_id)) {
+                        const replyToMessageId = isSafeInt(msg.reply_to_message?.message_id)
+                            ? String(msg.reply_to_message.message_id)
+                            : null;
+                        const replyToMedia = extractMessageMedia(msg.reply_to_message);
                         events.push({
                             kind: "direct_message",
                             chatId: String(msg.chat.id),
                             sender,
                             messageId: String(msg.message_id),
+                            ...(replyToMessageId !== null ? { replyToMessageId } : {}),
                             dateSec,
                             text: rawText.trim(),
+                            ...(media.length > 0 ? { media } : {}),
+                            ...(replyToMedia.length > 0 ? { replyToMedia } : {}),
                         });
                     }
                 } else {
                     const group = parseGroup(msg.chat);
-                    if (group !== null && isSafeInt(msg.message_id) && rawText.trim().length > 0) {
+                    if (
+                        group !== null &&
+                        isSafeInt(msg.message_id) &&
+                        (rawText.trim().length > 0 || media.length > 0)
+                    ) {
                         const rawEntities =
                             typeof msg.text === "string" ? msg.entities : msg.caption_entities;
                         const { isMention, isCommand, strippedText } = analyzeGroupTriggers(
@@ -797,6 +1166,7 @@ export default class TelegramClient implements TelegramTransport {
                         const replyToMessageId = isSafeInt(explicitReply?.message_id)
                             ? String(explicitReply.message_id)
                             : null;
+                        const replyToMedia = extractMessageMedia(explicitReply);
 
                         events.push({
                             kind: "group_message",
@@ -812,6 +1182,8 @@ export default class TelegramClient implements TelegramTransport {
                             isReplyToBot,
                             isCommand,
                             promptText: strippedText,
+                            ...(media.length > 0 ? { media } : {}),
+                            ...(replyToMedia.length > 0 ? { replyToMedia } : {}),
                         });
                     }
                 }
@@ -1044,6 +1416,129 @@ export default class TelegramClient implements TelegramTransport {
             message_id: Number(messageId),
             reaction: [{ type: "emoji", emoji }],
         });
+    }
+
+    async downloadFile(
+        fileId: string,
+        options?: TelegramDownloadOptions,
+    ): Promise<TelegramDownloadedFile> {
+        const trimmedId = fileId.trim();
+        if (trimmedId.length === 0) {
+            throw new HttpError(400, "invalid-file-id", "Bad Request", "Telegram file_id is required.");
+        }
+        const rawMax = options?.maxBytes ?? DEFAULT_MAX_MEDIA_BYTES;
+        const maxBytes = Math.min(
+            Math.max(1, Number.isSafeInteger(rawMax) ? rawMax : DEFAULT_MAX_MEDIA_BYTES),
+            TELEGRAM_MAX_FILE_DOWNLOAD_BYTES,
+        );
+        const fileInfo = await this.#callApi<TelegramFileWire>(
+            "getFile",
+            { file_id: trimmedId },
+            options?.signal,
+        );
+        if (
+            !fileInfo ||
+            typeof fileInfo.file_path !== "string" ||
+            fileInfo.file_path.trim().length === 0
+        ) {
+            throw new Error("Telegram Bot API getFile returned no downloadable file_path.");
+        }
+        const filePath = fileInfo.file_path.trim();
+        if (filePath.startsWith("/") || filePath.includes("://")) {
+            throw new Error("Telegram Bot API getFile returned an invalid file_path.");
+        }
+        const segments = filePath.split("/");
+        if (segments.some((seg) => seg.length === 0 || seg === "." || seg === "..")) {
+            throw new Error("Telegram Bot API getFile returned an unsafe file_path.");
+        }
+        if (isSafeInt(fileInfo.file_size) && fileInfo.file_size > maxBytes) {
+            throw new HttpError(
+                413,
+                "media-too-large",
+                "Payload Too Large",
+                `Telegram media (${fileInfo.file_size} bytes) exceeds limit of ${maxBytes} bytes.`,
+            );
+        }
+
+        const encodedPath = segments.map((seg) => encodeURIComponent(seg)).join("/");
+        const endpoint = `${this.#apiOrigin}/file/bot${this.#botToken}/${encodedPath}`;
+        let response: Response;
+        try {
+            response = await this.#fetch(endpoint, {
+                method: "GET",
+                ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+            });
+        } catch (error) {
+            if (options?.signal?.aborted) {
+                throw error;
+            }
+            const detail = error instanceof Error ? this.#redact(error.message) : "network failure";
+            throw new Error(`Telegram file download failed: ${detail}`);
+        }
+
+        if (!response.ok) {
+            throw new Error(`Telegram file download failed (HTTP ${response.status}).`);
+        }
+
+        const declaredLength = response.headers.get("content-length");
+        if (declaredLength !== null && /^\d+$/u.test(declaredLength)) {
+            const parsedLength = Number(declaredLength);
+            if (Number.isSafeInteger(parsedLength) && parsedLength > maxBytes) {
+                await response.body?.cancel().catch(() => undefined);
+                throw new HttpError(
+                    413,
+                    "media-too-large",
+                    "Payload Too Large",
+                    `Telegram media (${parsedLength} bytes) exceeds limit of ${maxBytes} bytes.`,
+                );
+            }
+        }
+
+        let bytes: Uint8Array;
+        if (response.body !== null) {
+            const reader = response.body.getReader();
+            const chunks: Uint8Array[] = [];
+            let total = 0;
+            try {
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    if (value === undefined || value.byteLength === 0) continue;
+                    total += value.byteLength;
+                    if (total > maxBytes) {
+                        await reader.cancel().catch(() => undefined);
+                        throw new HttpError(
+                            413,
+                            "media-too-large",
+                            "Payload Too Large",
+                            `Telegram media exceeds limit of ${maxBytes} bytes.`,
+                        );
+                    }
+                    chunks.push(value);
+                }
+            } finally {
+                reader.releaseLock();
+            }
+            const merged = Buffer.concat(chunks, total);
+            bytes = new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength);
+        } else {
+            const raw = new Uint8Array(await response.arrayBuffer());
+            if (raw.byteLength > maxBytes) {
+                throw new HttpError(
+                    413,
+                    "media-too-large",
+                    "Payload Too Large",
+                    `Telegram media (${raw.byteLength} bytes) exceeds limit of ${maxBytes} bytes.`,
+                );
+            }
+            bytes = raw;
+        }
+
+        return {
+            bytes,
+            filePath,
+            sizeBytes: bytes.byteLength,
+        };
     }
 
     #redact(message: string): string {

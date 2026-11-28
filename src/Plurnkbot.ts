@@ -211,6 +211,8 @@ export default class Plurnkbot {
                 telegram,
                 acpBridge,
                 transcripts,
+                mcpAlias: this.#config.mcpEnabled ? this.#config.mcpAlias : null,
+                maxMediaBytes: this.#config.maxMediaBytes,
                 ...(canReadAllGroupMessages !== undefined ? { canReadAllGroupMessages } : {}),
                 onError: (stage, error) => {
                     this.#onDiagnostic?.({
@@ -228,6 +230,7 @@ export default class Plurnkbot {
                     authenticateToken: async (token) =>
                         (await backend.authenticateMcpToken?.(token)) ?? null,
                     telegram,
+                    maxMediaBytes: this.#config.maxMediaBytes,
                     onGroupMessageSent: async (
                         workspace,
                         text,

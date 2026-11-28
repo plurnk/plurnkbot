@@ -282,3 +282,91 @@ WHERE update_id NOT IN (
     ORDER BY update_id DESC
     LIMIT $maxRows
 );
+
+-- PREP: upsertTelegramMedia
+INSERT INTO telegram_media (
+    workspace_id,
+    message_id,
+    session_name,
+    file_id,
+    kind,
+    mime_type,
+    file_name,
+    size_bytes,
+    duration_sec
+)
+VALUES (
+    $workspaceId,
+    $messageId,
+    $sessionName,
+    $fileId,
+    $kind,
+    $mimeType,
+    $fileName,
+    $sizeBytes,
+    $durationSec
+)
+ON CONFLICT(workspace_id, message_id) DO UPDATE SET
+    session_name = excluded.session_name,
+    file_id = excluded.file_id,
+    kind = excluded.kind,
+    mime_type = excluded.mime_type,
+    file_name = excluded.file_name,
+    size_bytes = excluded.size_bytes,
+    duration_sec = excluded.duration_sec,
+    created_at = datetime('now')
+RETURNING
+    workspace_id,
+    message_id,
+    session_name,
+    file_id,
+    kind,
+    mime_type,
+    file_name,
+    size_bytes,
+    duration_sec,
+    created_at;
+
+-- PREP: getTelegramMedia
+SELECT
+    workspace_id,
+    message_id,
+    session_name,
+    file_id,
+    kind,
+    mime_type,
+    file_name,
+    size_bytes,
+    duration_sec,
+    created_at
+FROM telegram_media
+WHERE workspace_id = $workspaceId
+  AND message_id = $messageId;
+
+-- PREP: listTelegramMedia
+SELECT
+    workspace_id,
+    message_id,
+    session_name,
+    file_id,
+    kind,
+    mime_type,
+    file_name,
+    size_bytes,
+    duration_sec,
+    created_at
+FROM telegram_media
+WHERE workspace_id = $workspaceId
+ORDER BY created_at DESC, CAST(message_id AS INTEGER) DESC
+LIMIT $limit;
+
+-- PREP: trimTelegramMedia
+DELETE FROM telegram_media
+WHERE workspace_id = $workspaceId
+  AND message_id NOT IN (
+      SELECT message_id
+      FROM telegram_media
+      WHERE workspace_id = $workspaceId
+      ORDER BY created_at DESC, CAST(message_id AS INTEGER) DESC
+      LIMIT $maxRows
+  );
