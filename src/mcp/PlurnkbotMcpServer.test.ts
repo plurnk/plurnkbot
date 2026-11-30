@@ -218,12 +218,26 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
             method: "tools/list",
         });
         const listJson = (await listRes.json()) as {
-            result: { tools: Array<{ name: string }> };
+            result: {
+                tools: Array<{
+                    name: string;
+                    annotations?: {
+                        readOnlyHint?: boolean;
+                        destructiveHint?: boolean;
+                        idempotentHint?: boolean;
+                        openWorldHint?: boolean;
+                    };
+                }>;
+            };
         };
         assert.deepEqual(
             listJson.result.tools.map((tool) => tool.name),
             ["send_message", "react", "room_info"],
         );
+        const byName = new Map(listJson.result.tools.map((tool) => [tool.name, tool]));
+        assert.equal(byName.get("room_info")?.annotations?.readOnlyHint, true);
+        assert.equal(byName.get("send_message")?.annotations?.readOnlyHint, false);
+        assert.equal(byName.get("react")?.annotations?.readOnlyHint, false);
 
         const notifRes = await callMcp(mcpToken, "tg-111", {
             jsonrpc: "2.0",

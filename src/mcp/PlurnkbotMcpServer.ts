@@ -84,7 +84,13 @@ const TOOL_DEFINITIONS = Object.freeze([
     {
         name: "send_message",
         description:
-            "Send a message to the Telegram group or private chat bound to this Plurnk workspace.",
+            "Send an unsolicited or proactive message to the Telegram group or private chat bound to this Plurnk workspace (ordinary turn replies already deliver automatically via plurnk.done).",
+        annotations: {
+            readOnlyHint: false,
+            destructiveHint: false,
+            idempotentHint: false,
+            openWorldHint: true,
+        },
         inputSchema: {
             type: "object",
             additionalProperties: false,
@@ -103,6 +109,12 @@ const TOOL_DEFINITIONS = Object.freeze([
         name: "react",
         description:
             "Set an emoji reaction on a message in the Telegram chat bound to this workspace.",
+        annotations: {
+            readOnlyHint: false,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: true,
+        },
         inputSchema: {
             type: "object",
             additionalProperties: false,
@@ -121,6 +133,12 @@ const TOOL_DEFINITIONS = Object.freeze([
         name: "room_info",
         description:
             "Inspect metadata and active administrators for the Telegram chat bound to this workspace.",
+        annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: false,
+        },
         inputSchema: {
             type: "object",
             additionalProperties: false,
