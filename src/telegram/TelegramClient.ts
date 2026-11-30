@@ -127,6 +127,7 @@ export type TelegramInboundEvent =
           readonly threadId: number | null;
           readonly topicTitle: string | null;
           readonly replyToMessageId: string | null;
+          readonly replyToSender?: TelegramParticipant | null;
           readonly dateSec: number;
           readonly rawText: string;
           readonly isMention: boolean;
@@ -142,6 +143,7 @@ export type TelegramInboundEvent =
           readonly sender: TelegramParticipant;
           readonly messageId: string;
           readonly replyToMessageId?: string | null;
+          readonly replyToSender?: TelegramParticipant | null;
           readonly dateSec: number;
           readonly text: string;
           readonly media?: readonly TelegramMediaItem[];
@@ -1131,6 +1133,7 @@ export default class TelegramClient implements TelegramTransport {
                         const replyToMessageId = isSafeInt(msg.reply_to_message?.message_id)
                             ? String(msg.reply_to_message.message_id)
                             : null;
+                        const replyToSender = parseParticipant(msg.reply_to_message?.from);
                         const replyToMedia = extractMessageMedia(msg.reply_to_message);
                         events.push({
                             kind: "direct_message",
@@ -1138,6 +1141,7 @@ export default class TelegramClient implements TelegramTransport {
                             sender,
                             messageId: String(msg.message_id),
                             ...(replyToMessageId !== null ? { replyToMessageId } : {}),
+                            ...(replyToSender !== null ? { replyToSender } : {}),
                             dateSec,
                             text: rawText.trim(),
                             ...(media.length > 0 ? { media } : {}),
@@ -1181,6 +1185,7 @@ export default class TelegramClient implements TelegramTransport {
                         const replyToMessageId = isSafeInt(explicitReply?.message_id)
                             ? String(explicitReply.message_id)
                             : null;
+                        const replyToSender = parseParticipant(replyFrom);
                         const replyToMedia = extractMessageMedia(explicitReply);
 
                         events.push({
@@ -1191,6 +1196,7 @@ export default class TelegramClient implements TelegramTransport {
                             threadId,
                             topicTitle,
                             replyToMessageId,
+                            ...(replyToSender !== null ? { replyToSender } : {}),
                             dateSec,
                             rawText: rawText.trim(),
                             isMention,

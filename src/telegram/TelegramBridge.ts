@@ -43,8 +43,8 @@ import {
 import { escapeTelegramHtml } from "./TelegramFormatting.ts";
 import type { BoundWorkspace, TelegramStateStore } from "./TelegramStateStore.ts";
 import TranscriptStore, {
-    formatPreviewLine,
     type HooverReceipt,
+    type TranscriptFlushSummary,
     type TranscriptMediaEntry,
 } from "./TranscriptStore.ts";
 
@@ -215,6 +215,24 @@ export function formatTelegramActor(participant: TelegramParticipant): ExteriorA
         ...(handle !== undefined ? { handle } : {}),
         ...(name !== undefined ? { name } : {}),
     };
+}
+
+function formatReplyProvenance(
+    replyToMessageId: string,
+    replyToSender: TelegramParticipant | null,
+): string {
+    if (replyToSender === null) {
+        return `Replying to message ${replyToMessageId}`;
+    }
+    if (replyToSender.isBot && replyToSender.username !== null) {
+        return `Replying to message ${replyToMessageId} by @${replyToSender.username}`;
+    }
+    const cleanName = sanitizeActorDisplayName(replyToSender.displayName) ?? replyToSender.tgid;
+    const label =
+        replyToSender.username !== null
+            ? `${cleanName} (@${replyToSender.username})`
+            : `${cleanName} (tg:${replyToSender.tgid})`;
+    return `Replying to message ${replyToMessageId} by ${label}`;
 }
 
 function parseSlashCommand(
@@ -1093,13 +1111,11 @@ export default class TelegramBridge {
 
     async #onBotGroupLeft(chatId: string): Promise<void> {
         await this.#store.deactivateWorkspaceByChatId(chatId);
-        this.#transcripts.clearChat(chatId);
         this.#clearOwnerAdminCacheForChat(chatId);
     }
 
     async #pauseGroupForOwnerDemotion(chatId: string): Promise<void> {
         await this.#store.deactivateWorkspaceByChatId(chatId);
-        this.#transcripts.clearChat(chatId);
         this.#clearOwnerAdminCacheForChat(chatId);
 
         if (this.#telegram !== null) {
@@ -1130,7 +1146,6 @@ export default class TelegramBridge {
 
     async #onGroupMigrated(oldChatId: string, newChatId: string): Promise<void> {
         await this.#store.migrateWorkspaceChatId(oldChatId, newChatId);
-        this.#transcripts.clearChat(oldChatId);
         this.#clearOwnerAdminCacheForChat(oldChatId);
     }
 
@@ -1337,7 +1352,6 @@ export default class TelegramBridge {
             active: true,
         });
         this.#markOwnerAdminVerified(chatId, ownerTgid);
-        this.#transcripts.clearChat(chatId);
         return null;
     }
 
@@ -1510,7 +1524,6 @@ export default class TelegramBridge {
 
         const hoovered = await this.#transcripts.hoover(
             workspace.id,
-            event.group.chatId,
             {
                 messageId: event.messageId,
                 replyToMessageId: event.replyToMessageId,
@@ -1612,8 +1625,9 @@ export default class TelegramBridge {
             return;
         }
 
+        let flushSummary: TranscriptFlushSummary = { flushedCount: 0, days: [] };
         try {
-            await this.#flushWorkspaceTranscript(workspace, service, sessionName);
+            flushSummary = await this.#flushWorkspaceTranscript(workspace, service, sessionName);
         } catch (error) {
             this.#onError?.("transcript-flush", error);
         }
@@ -1624,11 +1638,6 @@ export default class TelegramBridge {
             topicTitle = topicRow?.title ?? null;
         }
 
-        const unseen = this.#transcripts.drainUnseenPreview(
-            event.group.chatId,
-            event.messageId,
-            sessionName,
-        );
         const mediaCandidates: Array<{
             readonly messageId: string;
             readonly item: TelegramMediaItem;
@@ -1650,14 +1659,26 @@ export default class TelegramBridge {
         if (topicTitle !== null) {
             promptParts.push(`Topic: ${topicTitle}`);
         }
-        if (unseen.length > 0) {
+        if (event.replyToMessageId !== null) {
             promptParts.push(
-                "Recent group messages since your last turn:",
-                ...unseen.map((entry) => formatPreviewLine(entry)),
-                "",
+                formatReplyProvenance(event.replyToMessageId, event.replyToSender ?? null),
             );
         }
-        promptParts.push(`Full group transcript: ${hoovered.entryUri}`);
+        const untaggedCount = Math.max(0, flushSummary.flushedCount - 1);
+        if (untaggedCount > 0 && flushSummary.days.length > 1) {
+            const noun = untaggedCount === 1 ? "message" : "messages";
+            const spans = flushSummary.days.map((d) => `${d.entryUri} (+${d.count})`).join(", ");
+            promptParts.push(
+                `Transcript: ${hoovered.entryUri} (${untaggedCount} new ${noun} since last turn across ${spans})`,
+            );
+        } else if (untaggedCount > 0) {
+            const noun = untaggedCount === 1 ? "message" : "messages";
+            promptParts.push(
+                `Transcript: ${hoovered.entryUri} (${untaggedCount} new ${noun} since last turn; read tail with range "-${flushSummary.flushedCount},-1")`,
+            );
+        } else {
+            promptParts.push(`Transcript: ${hoovered.entryUri}`);
+        }
         if (notes.length > 0) {
             promptParts.push("", ...notes);
         }
@@ -2546,8 +2567,8 @@ export default class TelegramBridge {
             readonly getAuthToken?: () => Promise<string | null>;
         },
         sessionName: string = GROUP_SESSION_NAME,
-    ): Promise<void> {
-        await this.#transcripts.flush(
+    ): Promise<TranscriptFlushSummary> {
+        return await this.#transcripts.flush(
             workspace.id,
             async ({ entryUri, text }) => {
                 await this.#acpBridge.appendSessionEntry({
@@ -2751,7 +2772,6 @@ export default class TelegramBridge {
 
     async #pauseGroupForPublicVisibility(group: TelegramGroupProfile): Promise<void> {
         await this.#store.deactivateWorkspaceByChatId(group.chatId);
-        this.#transcripts.clearChat(group.chatId);
         this.#clearOwnerAdminCacheForChat(group.chatId);
         const username = this.#publicGroupUsername(group);
         if (this.#telegram !== null) {

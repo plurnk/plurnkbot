@@ -71,6 +71,8 @@ export interface PromptSessionRequest extends PlurnkTargetCoords {
     readonly attachments?: readonly PromptAttachment[];
     readonly proposalPolicy?: AcpProposalPolicy;
     readonly interactive?: boolean;
+    readonly reply?: boolean;
+    readonly wake?: boolean;
     readonly messageId: string;
     readonly replyToMessageId?: string;
 }
@@ -440,6 +442,8 @@ class ServiceConnection {
                         ? { proposalPolicy: request.proposalPolicy }
                         : {}),
                     ...(request.interactive !== undefined ? { interactive } : {}),
+                    ...(request.reply !== undefined ? { reply: request.reply } : {}),
+                    ...(request.wake !== undefined ? { wake: request.wake } : {}),
                 },
             },
         });

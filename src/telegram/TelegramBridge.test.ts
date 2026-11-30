@@ -51,7 +51,7 @@ import TelegramClient, {
     type TelegramTransport,
 } from "./TelegramClient.ts";
 import { SqliteTelegramStateStore } from "./TelegramStateStore.ts";
-import { formatPreviewLine, formatTranscriptRecord, transcriptEntryUri } from "./TranscriptStore.ts";
+import { formatTranscriptRecord, transcriptEntryUri } from "./TranscriptStore.ts";
 
 class MockTelegramTransport implements TelegramTransport {
     readonly #parser: TelegramClient;
@@ -426,15 +426,18 @@ describe("{§plurnkbot-telegram-bridge} Telegram client, SSE parser, and transcr
         assert.equal(rec.actor, "1001");
         assert.equal(rec.handle, "alice");
         assert.equal(transcriptEntryUri("2026-11-27", "topic-42"), "session://topic-42/transcript/2026-11-27.jsonl");
-        assert.match(
-            formatPreviewLine({
-                messageId: "55",
-                dateSec: 1_700_000_000,
-                sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+        const replyRec = JSON.parse(
+            formatTranscriptRecord({
+                messageId: "56",
+                replyToMessageId: "55",
+                dateSec: 1_700_000_005,
+                sender: { tgid: "2002", username: "bob", displayName: "Bob", isBot: false },
                 text: "line1\nline2",
             }),
-            /Alice \(@alice\): line1 ↵ line2/u,
-        );
+        ) as { id: string; replyTo: string; text: string };
+        assert.equal(replyRec.id, "56");
+        assert.equal(replyRec.replyTo, "55");
+        assert.equal(replyRec.text, "line1\nline2");
     });
 });
 
@@ -607,11 +610,19 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
             promptText: "add that to checklist",
         });
         assert.equal(acpBridge.appends.length, 1);
+        assert.match(acpBridge.appends[0].text, /"text":"Remember to pack cables"/u);
         assert.equal(acpBridge.prompts.length, 2);
         assert.equal(acpBridge.prompts[1].workspaceId, "notes");
         assert.equal(acpBridge.prompts[1].sessionName, GROUP_SESSION_NAME);
         assert.deepEqual(acpBridge.prompts[1].actor, { id: "2002", handle: "bob", name: "Bob" });
-        assert.match(acpBridge.prompts[1].text, /Remember to pack cables/u);
+        assert.ok(
+            !acpBridge.prompts[1].text.includes("Remember to pack cables"),
+            "waking prompt must not stuff untagged room chatter into the speaker's turn",
+        );
+        assert.match(
+            acpBridge.prompts[1].text,
+            /Transcript: session:\/\/chat\/transcript\/\d{4}-\d{2}-\d{2}\.jsonl \(1 new message since last turn; read tail with range "-2,-1"\)/u,
+        );
 
         // 7. /new creates workspace remotely via workspace.create and resets DM session to #dm
         await bridge.processEvent({
@@ -1215,6 +1226,9 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         if (groupPhotoEvents[0].kind === "group_message") {
             assert.equal(groupPhotoEvents[0].media?.[0].fileId, "p-large");
             assert.equal(groupPhotoEvents[0].media?.[0].mimeType, "image/jpeg");
+            assert.equal(groupPhotoEvents[0].replyToMessageId, "9");
+            assert.equal(groupPhotoEvents[0].replyToSender?.tgid, "1001");
+            assert.equal(groupPhotoEvents[0].replyToSender?.displayName, "Alice");
             assert.equal(groupPhotoEvents[0].replyToMedia?.[0].kind, "pdf");
             assert.equal(groupPhotoEvents[0].replyToMedia?.[0].fileName, "report.pdf");
         }
@@ -1356,7 +1370,8 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         assert.equal(indexed?.fileId, "fid-group-voice");
         assert.equal(indexed?.mimeType, "audio/ogg");
 
-        // 2. Wake mentioning bot while replying to Bob's voice note -> attaches voice.ogg over ACP + includes lazy MCP URI in unseen preview & JSONL flush!
+        // 2. Wake mentioning bot while replying to Bob's voice note -> attaches voice.ogg over ACP,
+        //    emits pure structural reply + transcript provenance, and keeps lazy MCP URI in JSONL flush!
         await bridge.processEvent({
             kind: "group_message",
             group: { chatId: "-100888", title: "Media Lab" },
@@ -1365,6 +1380,7 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
             threadId: null,
             topicTitle: null,
             replyToMessageId: "50",
+            replyToSender: bob,
             dateSec: 1_700_000_010,
             rawText: "@plurnkbot summarize this",
             isMention: true,
@@ -1389,9 +1405,14 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         assert.equal(acpBridge.prompts[0].attachments?.[0].name, "voice.ogg");
         assert.equal(acpBridge.prompts[0].attachments?.[0].uri, "telegram://media/50/voice.ogg");
         assert.deepEqual(acpBridge.prompts[0].attachments?.[0].bytes, voiceBytes);
+        assert.match(acpBridge.prompts[0].text, /Replying to message 50 by Bob \(@bob\)/u);
         assert.match(
             acpBridge.prompts[0].text,
-            /plurnkbot:\/\/\/resources\/telegram%3A%2F%2Fmedia%2F50%2Fvoice\.ogg/u,
+            /Transcript: session:\/\/chat\/transcript\/\d{4}-\d{2}-\d{2}\.jsonl \(1 new message since last turn; read tail with range "-2,-1"\)/u,
+        );
+        assert.ok(
+            !acpBridge.prompts[0].text.includes("Recent group messages"),
+            "waking prompt must not stuff third-party preview lines",
         );
         const flushedJsonl = acpBridge.appends.map((a) => a.text).join("\n");
         assert.match(
@@ -1578,7 +1599,7 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         assert.equal(acpBridge.prompts.length, 0);
         assert.equal(telegram.reactions.length, 0);
 
-        // Owner @mention wakes with proposalPolicy="review" and sees Bob's spooled message in preview
+        // Owner @mention wakes with proposalPolicy="review"; Bob's spooled message stays in the JSONL transcript (never stuffed into Alice's prompt)
         await bridge.processEvent({
             kind: "group_message",
             group: { chatId: "-100666", title: "Private Ops" },
@@ -1596,7 +1617,15 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         });
         assert.equal(acpBridge.prompts.length, 1);
         assert.equal(acpBridge.prompts[0].proposalPolicy, "review");
-        assert.match(acpBridge.prompts[0].text, /delete everything/u);
+        assert.ok(
+            !acpBridge.prompts[0].text.includes("delete everything"),
+            "Bob's untrusted text must not be stuffed into Alice's prompt",
+        );
+        assert.match(
+            acpBridge.prompts[0].text,
+            /Transcript: session:\/\/chat\/transcript\/\d{4}-\d{2}-\d{2}\.jsonl \(1 new message since last turn; read tail with range "-2,-1"\)/u,
+        );
+        assert.match(acpBridge.appends.at(-1)?.text ?? "", /delete everything/u);
 
         // 3. Personal DM workspace inherits daemon policy (proposalPolicy=undefined); DM targeting the group workspace forces "review"
         await bridge.processEvent({

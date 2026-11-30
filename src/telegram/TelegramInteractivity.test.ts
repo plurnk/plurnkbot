@@ -1666,6 +1666,21 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
             data: yesBtn.callbackData,
         });
         assert.deepEqual(await boolPromise, { action: "accept", content: { confirm: true } });
+
+        // 3. Directed non-obligating prompt forwards reply / wake flags cleanly on _meta.plurnk
+        await acpBridge.promptSession({
+            ownerTgid: "1001",
+            origin: `http://127.0.0.1:${daemonPort}`,
+            workspaceId: "plurnkbot",
+            sessionName: "dm",
+            actor: { id: "1001", handle: "alice", name: "Alice" },
+            text: "FYI: deployment window opens at 18:00 UTC",
+            messageId: "dm-1001-99",
+            reply: false,
+            wake: false,
+        });
+        assert.equal(recordedPromptMeta.at(-1)?.reply, false);
+        assert.equal(recordedPromptMeta.at(-1)?.wake, false);
         assert.equal(bridgeErrors.length, 0);
     });
 });

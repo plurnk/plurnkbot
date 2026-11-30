@@ -1,13 +1,12 @@
 // {§plurnkbot-telegram-bridge}
 // Full-chat transcript spooling and flush to in-database session://<session>/transcript/YYYY-MM-DD.jsonl
 // entries (application/jsonl, queryable via JSONPath and XPath) with zero daemon wakes on untagged
-// chatter, plus bounded per-chat preview buffers.
+// chatter and zero in-memory preview ring buffers.
 import type { TelegramMediaKind, TelegramParticipant } from "./TelegramClient.ts";
 import type { TelegramStateStore, TranscriptSpoolRow } from "./TelegramStateStore.ts";
 
 export const TRANSCRIPT_DIR_PREFIX = "transcript";
 export const TRANSCRIPT_EXTENSION = ".jsonl";
-const MAX_RECENT_UNSEEN = 10;
 const MAX_SPOOLED_LINES_PER_WORKSPACE = 5000;
 const MAX_FLUSH_BATCH_BYTES = 48 * 1024;
 
@@ -54,6 +53,17 @@ export interface TranscriptFlushBatch {
     readonly text: string;
 }
 
+export interface TranscriptDayFlush {
+    readonly day: string;
+    readonly entryUri: string;
+    readonly count: number;
+}
+
+export interface TranscriptFlushSummary {
+    readonly flushedCount: number;
+    readonly days: readonly TranscriptDayFlush[];
+}
+
 export type TranscriptFlushWriter = (batch: TranscriptFlushBatch) => Promise<void>;
 
 export interface TranscriptStoreOptions {
@@ -64,23 +74,12 @@ export interface TranscriptStoreOptions {
 function formatUtcParts(dateSec: number): {
     readonly iso: string;
     readonly day: string;
-    readonly time: string;
 } {
     const rawIso = new Date(dateSec * 1000).toISOString();
     return {
         iso: rawIso.replace(".000Z", "Z"),
         day: rawIso.slice(0, 10),
-        time: rawIso.slice(11, 19),
     };
-}
-
-function formatSenderLabel(sender: TelegramParticipant): string {
-    if (sender.isBot && sender.username !== null) {
-        return `@${sender.username}`;
-    }
-    return sender.username !== null
-        ? `${sender.displayName} (@${sender.username})`
-        : `${sender.displayName} (tg:${sender.tgid})`;
 }
 
 export function transcriptEntryUri(day: string, sessionName: string = "chat"): string {
@@ -111,35 +110,9 @@ export function formatTranscriptRecord(entry: HooveredMessage): string {
     return JSON.stringify(buildTranscriptRecord(entry));
 }
 
-function formatMediaPreviewTag(item: TranscriptMediaEntry): string {
-    const details: string[] = [item.kind];
-    if (item.durationSec !== undefined) {
-        details.push(`${item.durationSec}s`);
-    }
-    details.push(item.mimeType);
-    if (item.sizeBytes !== undefined) {
-        details.push(`${Math.max(1, Math.round(item.sizeBytes / 1024))}KB`);
-    }
-    const label = `[${details.join(", ")}]`;
-    return item.uri !== undefined ? `${label} <${item.uri}>` : label;
-}
-
-export function formatPreviewLine(entry: HooveredMessage): string {
-    const { time } = formatUtcParts(entry.dateSec);
-    const collapsed = entry.text.replace(/\r?\n/gu, " ↵ ").trim();
-    const mediaTags =
-        entry.media !== undefined && entry.media.length > 0
-            ? entry.media.map(formatMediaPreviewTag).join(" ")
-            : "";
-    const body = [collapsed, mediaTags].filter((part) => part.length > 0).join(" ");
-    const idSegment = entry.messageId !== null ? ` (#${entry.messageId})` : "";
-    return `- [${time}Z]${idSegment} ${formatSenderLabel(entry.sender)}: ${body}`;
-}
-
 export default class TranscriptStore {
     readonly #store: TelegramStateStore;
     readonly #sessionName: string;
-    readonly #unseenByChat = new Map<string, HooveredMessage[]>();
     readonly #flushChains = new Map<string, Promise<void>>();
 
     constructor(options: TranscriptStoreOptions) {
@@ -149,24 +122,10 @@ export default class TranscriptStore {
 
     async hoover(
         workspaceBindingId: number,
-        chatId: string,
         entry: HooveredMessage,
         sessionName: string = this.#sessionName,
     ): Promise<HooverReceipt> {
-        const receipt = await this.#spool(workspaceBindingId, entry, sessionName);
-
-        const queueKey = `${chatId}:${sessionName}`;
-        let queue = this.#unseenByChat.get(queueKey);
-        if (queue === undefined) {
-            queue = [];
-            this.#unseenByChat.set(queueKey, queue);
-        }
-        queue.push(entry);
-        if (queue.length > MAX_RECENT_UNSEEN) {
-            queue.splice(0, queue.length - MAX_RECENT_UNSEEN);
-        }
-
-        return receipt;
+        return await this.#spool(workspaceBindingId, entry, sessionName);
     }
 
     async recordOutbound(
@@ -181,14 +140,14 @@ export default class TranscriptStore {
         workspaceBindingId: number,
         writer: TranscriptFlushWriter,
         sessionName: string = this.#sessionName,
-    ): Promise<number> {
+    ): Promise<TranscriptFlushSummary> {
         const chainKey = `${workspaceBindingId}:${sessionName}`;
         const previous = this.#flushChains.get(chainKey) ?? Promise.resolve();
-        let flushedCount = 0;
+        let summary: TranscriptFlushSummary = { flushedCount: 0, days: [] };
         const current = previous
             .catch(() => undefined)
             .then(async () => {
-                flushedCount = await this.#flushUnlocked(workspaceBindingId, sessionName, writer);
+                summary = await this.#flushUnlocked(workspaceBindingId, sessionName, writer);
             });
         const tracked = current.finally(() => {
             if (this.#flushChains.get(chainKey) === tracked) {
@@ -197,7 +156,7 @@ export default class TranscriptStore {
         });
         this.#flushChains.set(chainKey, tracked);
         await current;
-        return flushedCount;
+        return summary;
     }
 
     async readSpooledByDay(
@@ -239,31 +198,6 @@ export default class TranscriptStore {
         return out;
     }
 
-    drainUnseenPreview(
-        chatId: string,
-        excludeMessageId?: string,
-        sessionName: string = this.#sessionName,
-    ): readonly HooveredMessage[] {
-        const queueKey = `${chatId}:${sessionName}`;
-        const queue = this.#unseenByChat.get(queueKey);
-        if (queue === undefined || queue.length === 0) {
-            return [];
-        }
-        this.#unseenByChat.delete(queueKey);
-        return excludeMessageId === undefined
-            ? queue
-            : queue.filter((item) => item.messageId !== excludeMessageId);
-    }
-
-    clearChat(chatId: string): void {
-        const prefix = `${chatId}:`;
-        for (const key of this.#unseenByChat.keys()) {
-            if (key.startsWith(prefix)) {
-                this.#unseenByChat.delete(key);
-            }
-        }
-    }
-
     async #spool(
         workspaceBindingId: number,
         entry: HooveredMessage,
@@ -289,10 +223,10 @@ export default class TranscriptStore {
         workspaceBindingId: number,
         sessionName: string,
         writer: TranscriptFlushWriter,
-    ): Promise<number> {
+    ): Promise<TranscriptFlushSummary> {
         const rows = await this.#store.listTranscriptSpool(workspaceBindingId, sessionName);
         if (rows.length === 0) {
-            return 0;
+            return { flushedCount: 0, days: [] };
         }
 
         const byDay = new Map<string, TranscriptSpoolRow[]>();
@@ -305,10 +239,12 @@ export default class TranscriptStore {
             bucket.push(row);
         }
 
-        let flushed = 0;
+        let flushedCount = 0;
+        const days: TranscriptDayFlush[] = [];
         for (const day of [...byDay.keys()].toSorted()) {
             const dayRows = byDay.get(day)!;
             const entryUri = transcriptEntryUri(day, sessionName);
+            let dayFlushed = 0;
             let batchLines: string[] = [];
             let batchBytes = 0;
             let batchMaxId = 0;
@@ -326,7 +262,8 @@ export default class TranscriptStore {
                     day,
                     batchMaxId,
                 );
-                flushed += batchLines.length;
+                dayFlushed += batchLines.length;
+                flushedCount += batchLines.length;
                 batchLines = [];
                 batchBytes = 0;
             };
@@ -341,7 +278,10 @@ export default class TranscriptStore {
                 batchMaxId = row.id;
             }
             await commitBatch();
+            if (dayFlushed > 0) {
+                days.push({ day, entryUri, count: dayFlushed });
+            }
         }
-        return flushed;
+        return { flushedCount, days };
     }
 }
