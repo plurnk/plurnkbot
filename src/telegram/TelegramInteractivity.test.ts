@@ -500,7 +500,9 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
             const deadline = Date.now() + 5000;
             while (!predicate()) {
                 if (Date.now() > deadline) {
-                    throw new Error(`Timed out waiting for: ${label}`);
+                    throw new Error(
+                        `Timed out waiting for: ${label} | sent=${JSON.stringify(telegram.sent.map((m) => ({ chatId: m.chatId, text: m.text.slice(0, 80) })))} | errors=${JSON.stringify(bridgeErrors.map((e) => ({ stage: e.stage, msg: String(e.error) })))}`,
+                    );
                 }
                 await new Promise((r) => setTimeout(r, 15));
             }
@@ -1110,5 +1112,560 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
                 text: "# Notes\n",
             },
         });
+    });
+
+    it("{§plurnkbot-telegram-bridge} delivers ACP session/update speech with 1:1 reply threading, skips bodied waits, deduplicates Watch session/replied, and handles owner-DM elicitation/create (form + url)", async (t) => {
+        let agentConn: AgentConnection | null = null;
+        const activeSseResponses = new Set<ServerResponse>();
+        const recordedPromptMeta: Array<Record<string, unknown>> = [];
+        let logReadCount = 0;
+
+        const acpServer = new AcpServer({
+            createAgent: () =>
+                createAcpAgent()
+                    .onConnect((conn) => {
+                        agentConn = conn;
+                    })
+                    .onRequest(methods.agent.initialize, () => ({
+                        protocolVersion: PROTOCOL_VERSION,
+                        info: { name: "mock-plurnk", version: "1.0.0" },
+                        capabilities: {},
+                    }))
+                    .onRequest(methods.agent.session.list, () => ({
+                        sessions: [],
+                        _meta: {
+                            plurnk: {
+                                workspaces: [
+                                    { id: 1, name: "tg-100888" },
+                                    { id: 2, name: "plurnkbot" },
+                                ],
+                            },
+                        },
+                    }))
+                    .onRequest(methods.agent.session.new, ({ params }) => {
+                        const p = (
+                            params._meta as {
+                                plurnk?: { workspaceName?: string; sessionName?: string };
+                            }
+                        )?.plurnk;
+                        const wsName = p?.workspaceName ?? "plurnkbot";
+                        const sessName = p?.sessionName ?? "dm";
+                        const wsId = wsName === "tg-100888" ? 1 : 2;
+                        return {
+                            sessionId: `${wsId}#${sessName}`,
+                            _meta: {
+                                plurnk: {
+                                    sessionId: wsId === 1 ? 11 : 22,
+                                    workspace: { id: wsId, name: wsName },
+                                    session: { id: wsId === 1 ? 11 : 22, name: sessName },
+                                },
+                            },
+                        };
+                    })
+                    .onRequest(methods.agent.session.prompt, ({ params }) => {
+                        const plurnkMeta =
+                            (params._meta as { plurnk?: Record<string, unknown> } | undefined)
+                                ?.plurnk ?? {};
+                        recordedPromptMeta.push(plurnkMeta);
+                        return {
+                            stopReason: "end_turn",
+                            messageId: String(plurnkMeta.messageId ?? "m-1"),
+                            _meta: { plurnk: { loopId: 77 } },
+                        };
+                    })
+                    .onRequest(
+                        "_plurnk/action",
+                        (raw) => raw as Record<string, unknown>,
+                        async ({ params }) => {
+                            if (params.kind === "log.read") {
+                                logReadCount += 1;
+                            }
+                            if (params.kind === "workspace.list") {
+                                return {
+                                    workspaces: [
+                                        { id: 1, name: "tg-100888" },
+                                        { id: 2, name: "plurnkbot" },
+                                    ],
+                                };
+                            }
+                            return { results: [{ status: 200 }] };
+                        },
+                    ),
+        });
+        const acpHandler = createNodeHttpHandler(acpServer);
+        const mockDaemon = createServer((req: IncomingMessage, res: ServerResponse) => {
+            if (req.url?.startsWith("/acp")) {
+                void acpHandler(req, res);
+                return;
+            }
+            if (req.url?.startsWith("/notifications")) {
+                activeSseResponses.add(res);
+                res.once("close", () => activeSseResponses.delete(res));
+                res.writeHead(200, {
+                    "Content-Type": "text/event-stream; charset=utf-8",
+                    "Cache-Control": "no-store",
+                });
+                res.write(": connected\n\n");
+                return;
+            }
+            res.writeHead(200).end("ok");
+        });
+        await new Promise<void>((resolve) => mockDaemon.listen(0, "127.0.0.1", () => resolve()));
+        const daemonPort = (mockDaemon.address() as AddressInfo).port;
+        t.after(async () => {
+            for (const sseRes of activeSseResponses) sseRes.destroy();
+            activeSseResponses.clear();
+            await acpServer.close();
+            await new Promise<void>((resolve) => {
+                mockDaemon.close(() => resolve());
+                mockDaemon.closeAllConnections();
+            });
+        });
+
+        const store = await SqliteTelegramStateStore.open(":memory:");
+        t.after(() => store.close());
+        await store.upsertWorkspace({
+            ownerTgid: "1001",
+            workspaceId: "tg-100888",
+            label: "Voice Group",
+            kind: "group",
+            chatId: "-100888",
+            active: true,
+        });
+        await store.upsertWorkspace({
+            ownerTgid: "1001",
+            workspaceId: "plurnkbot",
+            label: "Personal",
+            kind: "personal",
+            chatId: null,
+            active: true,
+        });
+        await store.setDmActiveWorkspace("1001", "plurnkbot");
+
+        const telegram = new InteractiveMockTelegram();
+        telegram.roles.set("-100888:1001", "admin");
+        const backend = new SingleServiceBackend({
+            plurnkUrl: `http://127.0.0.1:${daemonPort}`,
+            ownerTgids: ["1001"],
+            publicUrl: "https://plurnk.example.com",
+        });
+
+        let bridgeRef: TelegramBridge | null = null;
+        const bridgeErrors: Array<{ stage: string; error: unknown }> = [];
+        const acpBridge = new PlurnkAcpBridge({
+            onReply: async (reply) => {
+                await bridgeRef?.deliverAcpReply(reply);
+            },
+            onProposal: async (proposal) => {
+                await bridgeRef?.deliverProposal(proposal);
+            },
+            onElicitation: async (elicitation) => {
+                await bridgeRef?.deliverElicitation(elicitation);
+            },
+            onLoopState: (event) => {
+                bridgeRef?.handleLoopState(event);
+            },
+            onError: (_tgid, stage, error) => {
+                bridgeErrors.push({ stage, error });
+            },
+        });
+        t.after(() => acpBridge.stopAll());
+
+        const bridge = new TelegramBridge({
+            botHandle: "plurnkbot",
+            store,
+            backend,
+            telegram,
+            acpBridge,
+        });
+        bridgeRef = bridge;
+
+        const waitFor = async (predicate: () => boolean, label: string): Promise<void> => {
+            const deadline = Date.now() + 5000;
+            while (!predicate()) {
+                if (Date.now() > deadline) {
+                    throw new Error(
+                        `Timed out waiting for: ${label} | sent=${JSON.stringify(telegram.sent.map((m) => ({ chatId: m.chatId, text: m.text.slice(0, 80) })))} | errors=${JSON.stringify(bridgeErrors.map((e) => ({ stage: e.stage, msg: String(e.error) })))}`,
+                    );
+                }
+                await new Promise((r) => setTimeout(r, 15));
+            }
+        };
+
+        // 1. Two group messages folded into same loop -> group interactive=false; ACP session/update threads 1:1 via repliedToMessageIds!
+        await bridge.processEvent({
+            kind: "group_message",
+            group: { chatId: "-100888", title: "Voice Group" },
+            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            messageId: "50",
+            threadId: null,
+            topicTitle: null,
+            replyToMessageId: null,
+            dateSec: 1_700_000_000,
+            rawText: "@plurnkbot first question",
+            isMention: true,
+            isReplyToBot: false,
+            isCommand: false,
+            promptText: "first question",
+        });
+        assert.equal(recordedPromptMeta.at(-1)?.interactive, false);
+
+        await bridge.processEvent({
+            kind: "group_message",
+            group: { chatId: "-100888", title: "Voice Group" },
+            sender: { tgid: "2002", username: "bob", displayName: "Bob", isBot: false },
+            messageId: "51",
+            threadId: null,
+            topicTitle: null,
+            replyToMessageId: null,
+            dateSec: 1_700_000_005,
+            rawText: "@plurnkbot second question",
+            isMention: true,
+            isReplyToBot: false,
+            isCommand: false,
+            promptText: "second question",
+        });
+
+        const conn = agentConn as AgentConnection | null;
+        assert.ok(conn !== null);
+
+        // Bodied wait & proposed speech must be ignored
+        conn.client.notify(methods.client.session.update, {
+            sessionId: "1#chat",
+            update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "1/1/1",
+                content: { type: "text", text: "waiting on background stream..." },
+                _meta: { plurnk: { id: 500, op: "wait", coordinate: "1/1/1", loopId: 77 } },
+            },
+        });
+        conn.client.notify(methods.client.session.update, {
+            sessionId: "1#chat",
+            update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "1/1/2",
+                content: { type: "text", text: "proposed text should not send" },
+                _meta: {
+                    plurnk: { id: 501, op: "send", state: "proposed", coordinate: "1/1/2", loopId: 77 },
+                },
+            },
+        });
+
+        // Intermediate progress `send` targeting Alice's message #50 even though Bob's #51 came later!
+        conn.client.notify(methods.client.session.update, {
+            sessionId: "1#chat",
+            update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "1/2/1",
+                content: { type: "text", text: "Working on Alice's request..." },
+                _meta: {
+                    plurnk: {
+                        id: 502,
+                        op: "send",
+                        state: "resolved",
+                        coordinate: "1/2/1",
+                        loopId: 77,
+                        inReplyTo: "tg--100888-50",
+                        repliedToMessageIds: ["tg--100888-50"],
+                    },
+                },
+            },
+        });
+        await waitFor(
+            () => telegram.sent.some((m) => m.text.includes("Working on Alice's request")),
+            "intermediate ACP send progress delivery",
+        );
+        const progressMsg = telegram.sent.find((m) => m.text.includes("Working on Alice's request"))!;
+        assert.equal(progressMsg.chatId, "-100888");
+        assert.equal(progressMsg.options?.replyToMessageId, "50");
+        assert.ok(!telegram.sent.some((m) => m.text.includes("waiting on background stream")));
+        assert.ok(!telegram.sent.some((m) => m.text.includes("proposed text should not send")));
+
+        // Terminal `done` delivered via ACP session/update -> subsequent Watch session/replied with same id is deduplicated!
+        conn.client.notify(methods.client.session.update, {
+            sessionId: "1#chat",
+            update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "1/2/2",
+                content: { type: "text", text: "Final answer for Alice (full inline body)." },
+                _meta: {
+                    plurnk: {
+                        id: 503,
+                        op: "done",
+                        state: "resolved",
+                        coordinate: "1/2/2",
+                        loopId: 77,
+                        repliedToMessageIds: ["tg--100888-50"],
+                    },
+                },
+            },
+        });
+        await waitFor(
+            () => telegram.sent.some((m) => m.text.includes("Final answer for Alice")),
+            "terminal ACP done delivery",
+        );
+        const sentCountBeforeWatchDup = telegram.sent.length;
+        for (const sseRes of activeSseResponses) {
+            sseRes.write(
+                `id: 901\nevent: session/replied\ndata: ${JSON.stringify({
+                    workspaceId: 1,
+                    sessionId: 11,
+                    loopId: 77,
+                    loopSeq: 1,
+                    reply: {
+                        id: 503,
+                        coordinate: "1/2/2",
+                        completion: 200,
+                        at: Date.now(),
+                        excerpt: "Final answer for Alice...",
+                        continued: true,
+                    },
+                })}\n\n`,
+            );
+        }
+        await new Promise((r) => setTimeout(r, 60));
+        assert.equal(
+            telegram.sent.length,
+            sentCountBeforeWatchDup,
+            "Watch session/replied matching ACP entry id must not double-deliver",
+        );
+        assert.equal(logReadCount, 0, "ACP session/update delivery avoids log.read round-trips");
+
+        // 2. Owner DM sets interactive=true and handles form choice, free-text (+ /status passthrough & /cancel), and url elicitations!
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            messageId: "70",
+            dateSec: 1_700_000_010,
+            text: "Deploy now",
+        });
+        assert.equal(recordedPromptMeta.at(-1)?.interactive, true);
+
+        // 2a. Choice form (oneOf) -> inline buttons in owner DM
+        const choicePromise = conn.client.request(methods.client.elicitation.create, {
+            scope: "session",
+            sessionId: "2#dm",
+            mode: "form",
+            message: "Which environment should I deploy?",
+            requestedSchema: {
+                type: "object",
+                required: ["answer"],
+                properties: {
+                    answer: {
+                        type: "string",
+                        oneOf: [
+                            { const: "staging", title: "Staging", description: "Safe preview" },
+                            { const: "prod", title: "Production" },
+                        ],
+                    },
+                },
+            },
+        });
+        let choiceError: unknown = null;
+        void choicePromise.catch((err: unknown) => {
+            choiceError = err;
+        });
+        await waitFor(
+            () => {
+                if (choiceError !== null) {
+                    throw choiceError;
+                }
+                return telegram.sent.some(
+                    (m) => m.chatId === "1001" && m.text.includes("Which environment"),
+                );
+            },
+            "choice elicitation card in owner DM",
+        );
+        const choiceCard = telegram.sent.find(
+            (m) => m.chatId === "1001" && m.text.includes("Which environment"),
+        )!;
+        assert.match(choiceCard.text, /Safe preview/u);
+        const prodBtn = choiceCard.options!.inlineKeyboard![0][1];
+        assert.ok("callbackData" in prodBtn && prodBtn.callbackData.startsWith("elic:c:"));
+
+        // Stranger callback rejected
+        await bridge.processEvent({
+            kind: "callback_query",
+            callbackQueryId: "cb-elic-stranger",
+            from: { tgid: "2002", username: "bob", displayName: "Bob", isBot: false },
+            chatId: "1001",
+            messageId: choiceCard.messageId,
+            threadId: null,
+            data: prodBtn.callbackData,
+        });
+        assert.equal(telegram.answers.at(-1)?.options?.showAlert, true);
+
+        // Owner selects Production
+        await bridge.processEvent({
+            kind: "callback_query",
+            callbackQueryId: "cb-elic-owner",
+            from: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            chatId: "1001",
+            messageId: choiceCard.messageId,
+            threadId: null,
+            data: prodBtn.callbackData,
+        });
+        const choiceOutcome = await choicePromise;
+        assert.deepEqual(choiceOutcome, { action: "accept", content: { answer: "prod" } });
+        assert.ok(telegram.edits.some((e) => e.messageId === choiceCard.messageId && /Production/u.test(e.text)));
+
+        // 2b. Free-text form -> /status passes through, plain text answers without spawning a new prompt
+        const textPromise = conn.client.request(methods.client.elicitation.create, {
+            scope: "session",
+            sessionId: "2#dm",
+            mode: "form",
+            message: "Enter release tag name:",
+            requestedSchema: {
+                type: "object",
+                required: ["answer"],
+                properties: { answer: { type: "string" } },
+            },
+        });
+        await waitFor(
+            () => telegram.sent.some((m) => m.chatId === "1001" && m.text.includes("release tag name")),
+            "free-text elicitation card",
+        );
+        const promptCountBeforeStatus = recordedPromptMeta.length;
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            messageId: "71",
+            dateSec: 1_700_000_012,
+            text: "/status",
+        });
+        assert.match(telegram.sent.at(-1)!.text, /Workspace:/u);
+
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            messageId: "72",
+            dateSec: 1_700_000_015,
+            text: "v2.4.0",
+        });
+        const textOutcome = await textPromise;
+        assert.deepEqual(textOutcome, { action: "accept", content: { answer: "v2.4.0" } });
+        assert.equal(
+            recordedPromptMeta.length,
+            promptCountBeforeStatus,
+            "answering free-text elicitation must not dispatch a competing session/prompt",
+        );
+
+        // 2c. Free-text elicitation cancelled via /cancel
+        const cancelPromise = conn.client.request(methods.client.elicitation.create, {
+            scope: "session",
+            sessionId: "2#dm",
+            mode: "form",
+            message: "Optional notes?",
+            requestedSchema: {
+                type: "object",
+                properties: { notes: { type: "string" } },
+            },
+        });
+        await waitFor(
+            () => telegram.sent.some((m) => m.chatId === "1001" && m.text.includes("Optional notes")),
+            "cancelable free-text card",
+        );
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            messageId: "73",
+            dateSec: 1_700_000_018,
+            text: "/cancel",
+        });
+        assert.deepEqual(await cancelPromise, { action: "cancel" });
+
+        // 2d. URL elicitation (MCP OAuth) -> HTTPS link button collapses on elicitation/complete; non-HTTPS rejected cleanly
+        const urlPromise = conn.client
+            .request(methods.client.elicitation.create, {
+                scope: "session",
+                sessionId: "2#dm",
+                mode: "url",
+                elicitationId: "mcp-oauth:2:github",
+                url: "https://github.com/login/oauth/authorize?client_id=abc",
+                message: "Authorize MCP server 'github'",
+            })
+            .catch(() => "completed");
+        await waitFor(
+            () => telegram.sent.some((m) => m.chatId === "1001" && m.text.includes("Authorize MCP server")),
+            "url elicitation card",
+        );
+        const urlCard = telegram.sent.find(
+            (m) => m.chatId === "1001" && m.text.includes("Authorize MCP server"),
+        )!;
+        const openBtn = urlCard.options!.inlineKeyboard![0][0];
+        assert.ok("url" in openBtn && openBtn.url.startsWith("https://github.com/"));
+
+        conn.client.notify(methods.client.elicitation.complete, {
+            elicitationId: "mcp-oauth:2:github",
+        });
+        await urlPromise;
+        await waitFor(
+            () => telegram.edits.some((e) => e.messageId === urlCard.messageId && /Completed or dismissed/u.test(e.text)),
+            "url elicitation card collapse on elicitation/complete",
+        );
+
+        // Non-HTTPS URL elicitation and multi-field forms are refused via methodNotFound
+        await assert.rejects(() =>
+            conn.client.request(methods.client.elicitation.create, {
+                scope: "session",
+                sessionId: "2#dm",
+                mode: "url",
+                elicitationId: "bad-url",
+                url: "http://127.0.0.1:9999/oauth",
+                message: "Insecure link",
+            }),
+        );
+        await assert.rejects(() =>
+            conn.client.request(methods.client.elicitation.create, {
+                scope: "session",
+                sessionId: "2#dm",
+                mode: "form",
+                message: "Multi-field form belongs to Web",
+                requestedSchema: {
+                    type: "object",
+                    properties: {
+                        first: { type: "string" },
+                        second: { type: "string" },
+                    },
+                },
+            }),
+        );
+
+        // Boolean form renders Yes / No buttons and returns boolean true
+        const boolPromise = conn.client.request(methods.client.elicitation.create, {
+            scope: "session",
+            sessionId: "2#dm",
+            mode: "form",
+            message: "Proceed with database vacuum?",
+            requestedSchema: {
+                type: "object",
+                required: ["confirm"],
+                properties: { confirm: { type: "boolean" } },
+            },
+        });
+        await waitFor(
+            () => telegram.sent.some((m) => m.chatId === "1001" && m.text.includes("database vacuum")),
+            "boolean elicitation card",
+        );
+        const boolCard = telegram.sent.find(
+            (m) => m.chatId === "1001" && m.text.includes("database vacuum"),
+        )!;
+        const yesBtn = boolCard.options!.inlineKeyboard![0][0];
+        assert.ok("callbackData" in yesBtn && yesBtn.callbackData.startsWith("elic:c:"));
+        await bridge.processEvent({
+            kind: "callback_query",
+            callbackQueryId: "cb-elic-bool",
+            from: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            chatId: "1001",
+            messageId: boolCard.messageId,
+            threadId: null,
+            data: yesBtn.callbackData,
+        });
+        assert.deepEqual(await boolPromise, { action: "accept", content: { confirm: true } });
+        assert.equal(bridgeErrors.length, 0);
     });
 });

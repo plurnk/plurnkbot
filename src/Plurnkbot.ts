@@ -189,6 +189,9 @@ export default class Plurnkbot {
                     onProposal: async (proposal) => {
                         await this.#telegramBridge?.deliverProposal(proposal);
                     },
+                    onElicitation: async (elicitation) => {
+                        await this.#telegramBridge?.deliverElicitation(elicitation);
+                    },
                     onLoopState: (event) => {
                         this.#telegramBridge?.handleLoopState(event);
                     },

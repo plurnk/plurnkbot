@@ -17,6 +17,7 @@ import {
 import type {
     AcpBridgePort,
     AcpProposalPolicy,
+    AgentElicitationRequest,
     AgentLoopStateEvent,
     AgentProposalRequest,
     AgentReplyEvent,
@@ -276,6 +277,15 @@ interface PendingProposalRecord {
     settled: boolean;
 }
 
+interface PendingElicitationRecord {
+    readonly ownerTgid: string;
+    readonly chatId: string;
+    readonly messageId: string;
+    readonly summaryHtml: string;
+    readonly elicitation: AgentElicitationRequest;
+    settled: boolean;
+}
+
 interface TypingHandle {
     readonly timer: ReturnType<typeof setInterval>;
     readonly deadline: ReturnType<typeof setTimeout>;
@@ -308,6 +318,8 @@ export default class TelegramBridge {
     readonly #pendingByKey = new Map<string, Promise<void>>();
     readonly #inFlight = new Set<Promise<void>>();
     readonly #pendingProposals = new Map<string, PendingProposalRecord>();
+    readonly #pendingElicitations = new Map<string, PendingElicitationRecord>();
+    readonly #activeTextElicitationByOwner = new Map<string, PendingElicitationRecord>();
     readonly #typingHandles = new Map<string, TypingHandle>();
     readonly #callbackTokens = new Map<string, string>();
     readonly #ownerAdminVerifiedAt = new Map<string, number>();
@@ -725,6 +737,141 @@ export default class TelegramBridge {
             onAbort();
         } else {
             proposal.signal.addEventListener("abort", onAbort, { once: true });
+        }
+    }
+
+    async deliverElicitation(elicitation: AgentElicitationRequest): Promise<void> {
+        if (this.#telegram === null) {
+            throw new Error("Telegram transport is not configured.");
+        }
+
+        const workspace = await this.#store.getWorkspaceByOwnerAndId(
+            elicitation.ownerTgid,
+            elicitation.workspaceId,
+        );
+        const isGroupSession =
+            workspace !== null &&
+            workspace.kind === "group" &&
+            isGroupSessionName(elicitation.sessionName);
+        const contextLabel = `<code>${escapeTelegramHtml(elicitation.workspaceId)}#${escapeTelegramHtml(elicitation.sessionName)}</code>`;
+
+        const webUrl =
+            this.#backend.buildWebSessionUrl?.(elicitation.workspaceId, elicitation.sessionName) ??
+            null;
+        let summaryHtml: string;
+        let inlineKeyboard: TelegramInlineKeyboard;
+
+        if (elicitation.kind === "url") {
+            summaryHtml = [
+                `<b>Action required</b> — ${contextLabel}`,
+                escapeTelegramHtml(elicitation.message.slice(0, 600)),
+            ].join("\n");
+            inlineKeyboard = [
+                [{ text: "🔗 Open link", url: elicitation.url }],
+                [{ text: "❌ Dismiss", callbackData: `elic:x:${elicitation.requestId}` }],
+            ];
+        } else if (elicitation.choices !== undefined && elicitation.choices.length > 0) {
+            const lines = [
+                `<b>Question</b> — ${contextLabel}`,
+                escapeTelegramHtml(elicitation.message.slice(0, 600)),
+            ];
+            const described = elicitation.choices.filter((c) => c.description !== undefined);
+            if (described.length > 0) {
+                lines.push(
+                    "",
+                    ...described.map(
+                        (c) =>
+                            `• <b>${escapeTelegramHtml(c.title)}</b> — ${escapeTelegramHtml(c.description!)}`,
+                    ),
+                );
+            }
+            summaryHtml = lines.join("\n");
+            const perRow = elicitation.choices.some((c) => c.title.length > 22) ? 1 : 2;
+            const rows: Array<
+                Array<{ readonly text: string; readonly callbackData: string } | { readonly text: string; readonly url: string }>
+            > = [];
+            for (let i = 0; i < elicitation.choices.length; i += perRow) {
+                rows.push(
+                    elicitation.choices.slice(i, i + perRow).map((choice, offset) => ({
+                        text: choice.title.slice(0, 48),
+                        callbackData: `elic:c:${elicitation.requestId}:${i + offset}`,
+                    })),
+                );
+            }
+            rows.push([{ text: "❌ Cancel", callbackData: `elic:x:${elicitation.requestId}` }]);
+            if (webUrl !== null) {
+                rows.push([{ text: "🌐 Answer in Web", url: webUrl }]);
+            }
+            inlineKeyboard = rows;
+        } else {
+            summaryHtml = [
+                `<b>Question</b> — ${contextLabel}`,
+                escapeTelegramHtml(elicitation.message.slice(0, 600)),
+                "",
+                "<i>Reply below to answer, or tap Cancel (/cancel).</i>",
+            ].join("\n");
+            inlineKeyboard =
+                webUrl !== null
+                    ? [
+                          [{ text: "❌ Cancel", callbackData: `elic:x:${elicitation.requestId}` }],
+                          [{ text: "🌐 Answer in Web", url: webUrl }],
+                      ]
+                    : [[{ text: "❌ Cancel", callbackData: `elic:x:${elicitation.requestId}` }]];
+        }
+
+        const dmMessageId = await this.#telegram.sendMessage(elicitation.ownerTgid, summaryHtml, {
+            format: "html",
+            inlineKeyboard,
+            ...(!isGroupSession &&
+            elicitation.kind === "form" &&
+            elicitation.replyToMessageId !== undefined
+                ? { replyToMessageId: elicitation.replyToMessageId }
+                : {}),
+        });
+        if (dmMessageId === null) {
+            throw new Error("Telegram did not return a message_id for elicitation card.");
+        }
+
+        const record: PendingElicitationRecord = {
+            ownerTgid: elicitation.ownerTgid,
+            chatId: elicitation.ownerTgid,
+            messageId: dmMessageId,
+            summaryHtml,
+            elicitation,
+            settled: false,
+        };
+        this.#pendingElicitations.set(elicitation.requestId, record);
+        if (
+            elicitation.kind === "form" &&
+            (elicitation.choices === undefined || elicitation.choices.length === 0)
+        ) {
+            this.#activeTextElicitationByOwner.set(elicitation.ownerTgid, record);
+        }
+
+        const onAbort = (): void => {
+            if (record.settled) return;
+            record.settled = true;
+            this.#pendingElicitations.delete(elicitation.requestId);
+            if (this.#activeTextElicitationByOwner.get(record.ownerTgid) === record) {
+                this.#activeTextElicitationByOwner.delete(record.ownerTgid);
+            }
+            const statusHtml =
+                elicitation.kind === "url"
+                    ? "<i>Completed or dismissed.</i>"
+                    : "<i>Resolved elsewhere or expired.</i>";
+            void this.#telegram
+                ?.editMessageText?.(
+                    record.chatId,
+                    record.messageId,
+                    `${record.summaryHtml}\n\n${statusHtml}`,
+                    { format: "html", inlineKeyboard: [] },
+                )
+                .catch(() => undefined);
+        };
+        if (elicitation.signal.aborted) {
+            onAbort();
+        } else {
+            elicitation.signal.addEventListener("abort", onAbort, { once: true });
         }
     }
 
@@ -1536,6 +1683,7 @@ export default class TelegramBridge {
                 text: promptParts.join("\n"),
                 ...(attachments.length > 0 ? { attachments } : {}),
                 ...(proposalPolicy !== undefined ? { proposalPolicy } : {}),
+                interactive: false,
                 messageId: `tg-${event.group.chatId}-${event.messageId}`,
                 replyToMessageId: event.messageId,
             });
@@ -1619,6 +1767,100 @@ export default class TelegramBridge {
                     )
                     .catch(() => undefined);
             }
+            return;
+        }
+
+        if (event.data.startsWith("elic:")) {
+            const parts = event.data.split(":");
+            const action = parts[1];
+            const requestId = parts[2];
+            if ((action !== "c" && action !== "x") || !requestId) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "Invalid question action.",
+                });
+                return;
+            }
+            const record = this.#pendingElicitations.get(requestId);
+            if (record === undefined || record.settled) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "This question is no longer pending.",
+                });
+                return;
+            }
+            if (event.from.tgid !== record.ownerTgid || event.chatId !== record.ownerTgid) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "Only the workspace owner can answer from private DM.",
+                    showAlert: true,
+                });
+                return;
+            }
+            if (action === "x") {
+                record.settled = true;
+                this.#pendingElicitations.delete(requestId);
+                if (this.#activeTextElicitationByOwner.get(record.ownerTgid) === record) {
+                    this.#activeTextElicitationByOwner.delete(record.ownerTgid);
+                }
+                const cancelled = record.elicitation.cancel();
+                if (!cancelled) {
+                    await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                        text: "This question was already settled.",
+                    });
+                    return;
+                }
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "Cancelled.",
+                });
+                await this.#telegram
+                    .editMessageText?.(
+                        record.chatId,
+                        record.messageId,
+                        `${record.summaryHtml}\n\n❌ <b>Cancelled</b>`,
+                        { format: "html", inlineKeyboard: [] },
+                    )
+                    .catch(() => undefined);
+                return;
+            }
+
+            if (record.elicitation.kind !== "form" || record.elicitation.choices === undefined) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "Invalid choice selection.",
+                });
+                return;
+            }
+            const idx = Number(parts[3]);
+            const choice =
+                Number.isSafeInteger(idx) && idx >= 0 ? record.elicitation.choices[idx] : undefined;
+            if (choice === undefined) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "Invalid choice selection.",
+                });
+                return;
+            }
+            record.settled = true;
+            this.#pendingElicitations.delete(requestId);
+            if (this.#activeTextElicitationByOwner.get(record.ownerTgid) === record) {
+                this.#activeTextElicitationByOwner.delete(record.ownerTgid);
+            }
+            const value =
+                record.elicitation.valueType === "boolean" ? choice.value === "true" : choice.value;
+            const accepted = record.elicitation.accept({ [record.elicitation.fieldName]: value });
+            if (!accepted) {
+                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    text: "This question was already settled.",
+                });
+                return;
+            }
+            await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                text: `Selected: ${choice.title.slice(0, 80)}`,
+            });
+            await this.#telegram
+                .editMessageText?.(
+                    record.chatId,
+                    record.messageId,
+                    `${record.summaryHtml}\n\n✅ <b>Answered:</b> <code>${escapeTelegramHtml(choice.title)}</code>`,
+                    { format: "html", inlineKeyboard: [] },
+                )
+                .catch(() => undefined);
             return;
         }
 
@@ -1982,6 +2224,59 @@ export default class TelegramBridge {
             return;
         }
 
+        if (slash !== null && slash.command === "cancel") {
+            const pendingText = this.#activeTextElicitationByOwner.get(ownerTgid);
+            if (pendingText !== undefined && !pendingText.settled) {
+                pendingText.settled = true;
+                this.#pendingElicitations.delete(pendingText.elicitation.requestId);
+                this.#activeTextElicitationByOwner.delete(ownerTgid);
+                pendingText.elicitation.cancel();
+                await this.#telegram
+                    ?.editMessageText?.(
+                        pendingText.chatId,
+                        pendingText.messageId,
+                        `${pendingText.summaryHtml}\n\n❌ <b>Cancelled</b>`,
+                        { format: "html", inlineKeyboard: [] },
+                    )
+                    .catch(() => undefined);
+                await this.#telegram?.sendMessage(event.chatId, "Cancelled pending question.", {
+                    replyToMessageId: event.messageId,
+                });
+            } else {
+                await this.#telegram?.sendMessage(event.chatId, "No pending question to cancel.", {
+                    replyToMessageId: event.messageId,
+                });
+            }
+            return;
+        }
+
+        if (slash === null && trimmed.length > 0) {
+            const pendingText = this.#activeTextElicitationByOwner.get(ownerTgid);
+            if (
+                pendingText !== undefined &&
+                !pendingText.settled &&
+                pendingText.elicitation.kind === "form"
+            ) {
+                pendingText.settled = true;
+                this.#pendingElicitations.delete(pendingText.elicitation.requestId);
+                this.#activeTextElicitationByOwner.delete(ownerTgid);
+                const accepted = pendingText.elicitation.accept({
+                    [pendingText.elicitation.fieldName]: trimmed,
+                });
+                if (accepted) {
+                    await this.#telegram
+                        ?.editMessageText?.(
+                            pendingText.chatId,
+                            pendingText.messageId,
+                            `${pendingText.summaryHtml}\n\n✅ <b>Answered:</b> ${escapeTelegramHtml(trimmed.slice(0, 200))}`,
+                            { format: "html", inlineKeyboard: [] },
+                        )
+                        .catch(() => undefined);
+                    return;
+                }
+            }
+        }
+
         const active = await this.#resolveActiveDmWorkspace(ownerTgid);
         const activeSession = await this.#resolveActiveDmSession(ownerTgid);
 
@@ -2070,6 +2365,7 @@ export default class TelegramBridge {
                 text: dmPromptText,
                 ...(attachments.length > 0 ? { attachments } : {}),
                 ...(proposalPolicy !== undefined ? { proposalPolicy } : {}),
+                interactive: true,
                 messageId: `dm-${event.chatId}-${event.messageId}`,
                 replyToMessageId: event.messageId,
             });

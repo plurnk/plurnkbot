@@ -10,7 +10,10 @@ import {
     RequestError,
     type ClientConnection,
     type ContentBlock,
+    type CreateElicitationResponse,
+    type ElicitationContentValue,
     type RequestPermissionResponse,
+    type UpdateSessionNotification,
 } from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import NotificationsClient, {
     extractLogEntryReply,
@@ -67,6 +70,7 @@ export interface PromptSessionRequest extends PlurnkTargetCoords {
     readonly text: string;
     readonly attachments?: readonly PromptAttachment[];
     readonly proposalPolicy?: AcpProposalPolicy;
+    readonly interactive?: boolean;
     readonly messageId: string;
     readonly replyToMessageId?: string;
 }
@@ -126,6 +130,44 @@ export interface AgentProposalRequest {
     resolve(decision: "allow" | "reject"): boolean;
 }
 
+export interface ElicitationChoiceOption {
+    readonly value: string;
+    readonly title: string;
+    readonly description?: string;
+}
+
+export type AgentElicitationRequest =
+    | {
+          readonly kind: "form";
+          readonly requestId: string;
+          readonly ownerTgid: string;
+          readonly workspaceId: string;
+          readonly sessionName: string;
+          readonly message: string;
+          readonly fieldName: string;
+          readonly valueType: "string" | "boolean";
+          readonly choices?: readonly ElicitationChoiceOption[];
+          readonly replyToMessageId?: string;
+          readonly signal: AbortSignal;
+          accept(content: Readonly<Record<string, ElicitationContentValue>>): boolean;
+          decline(): boolean;
+          cancel(): boolean;
+      }
+    | {
+          readonly kind: "url";
+          readonly requestId: string;
+          readonly ownerTgid: string;
+          readonly workspaceId: string;
+          readonly sessionName: string;
+          readonly elicitationId: string;
+          readonly message: string;
+          readonly url: string;
+          readonly signal: AbortSignal;
+          accept(): boolean;
+          decline(): boolean;
+          cancel(): boolean;
+      };
+
 export interface AgentLoopStateEvent {
     readonly ownerTgid: string;
     readonly workspaceId: string;
@@ -148,6 +190,7 @@ export interface PlurnkAcpBridgeOptions {
     readonly getAuthToken?: (ownerTgid: string) => Promise<string | null>;
     readonly onReply: (reply: AgentReplyEvent) => Promise<void> | void;
     readonly onProposal?: (proposal: AgentProposalRequest) => Promise<void> | void;
+    readonly onElicitation?: (elicitation: AgentElicitationRequest) => Promise<void> | void;
     readonly onLoopState?: (event: AgentLoopStateEvent) => void;
     readonly onError?: (ownerTgid: string, stage: string, error: unknown) => void;
     readonly fetchImpl?: typeof globalThis.fetch;
@@ -167,6 +210,91 @@ function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const TELEGRAM_PROMPT_MESSAGE_ID_PATTERN = /^(?:tg|dm)--?[0-9]+-([0-9]+)$/u;
+
+function parseTelegramReplyMessageId(rawMessageId: string): string | undefined {
+    const match = TELEGRAM_PROMPT_MESSAGE_ID_PATTERN.exec(rawMessageId.trim());
+    return match?.[1];
+}
+
+function isSafeHttpsUrl(rawUrl: string): boolean {
+    try {
+        const parsed = new URL(rawUrl);
+        return parsed.protocol === "https:";
+    } catch {
+        return false;
+    }
+}
+
+function parseSingleFieldFormSchema(
+    requestedSchema: unknown,
+): {
+    readonly fieldName: string;
+    readonly valueType: "string" | "boolean";
+    readonly choices?: readonly ElicitationChoiceOption[];
+} | null {
+    if (!isRecord(requestedSchema) || requestedSchema.type !== "object") {
+        return null;
+    }
+    if (!isRecord(requestedSchema.properties)) {
+        return null;
+    }
+    const entries = Object.entries(requestedSchema.properties);
+    if (entries.length !== 1) {
+        return null;
+    }
+    const [fieldName, rawProp] = entries[0];
+    if (!isRecord(rawProp)) {
+        return null;
+    }
+    if (rawProp.type === "boolean") {
+        return {
+            fieldName,
+            valueType: "boolean",
+            choices: [
+                { value: "true", title: "Yes" },
+                { value: "false", title: "No" },
+            ],
+        };
+    }
+    if (rawProp.type !== "string") {
+        return null;
+    }
+    if (Array.isArray(rawProp.oneOf) && rawProp.oneOf.length > 0) {
+        const choices: ElicitationChoiceOption[] = [];
+        for (const item of rawProp.oneOf) {
+            if (!isRecord(item) || typeof item.const !== "string" || item.const.length === 0) {
+                return null;
+            }
+            const title =
+                typeof item.title === "string" && item.title.trim().length > 0
+                    ? item.title.trim()
+                    : item.const;
+            const description =
+                typeof item.description === "string" && item.description.trim().length > 0
+                    ? item.description.trim()
+                    : undefined;
+            choices.push({
+                value: item.const,
+                title,
+                ...(description !== undefined ? { description } : {}),
+            });
+        }
+        return { fieldName, valueType: "string", choices };
+    }
+    if (Array.isArray(rawProp.enum) && rawProp.enum.length > 0) {
+        const choices: ElicitationChoiceOption[] = [];
+        for (const value of rawProp.enum) {
+            if (typeof value !== "string" || value.length === 0) {
+                return null;
+            }
+            choices.push({ value, title: value });
+        }
+        return { fieldName, valueType: "string", choices };
+    }
+    return { fieldName, valueType: "string" };
+}
+
 class ServiceConnection {
     readonly #ownerTgid: string;
     readonly #origin: string;
@@ -174,6 +302,7 @@ class ServiceConnection {
     readonly #fetchImpl: typeof globalThis.fetch;
     readonly #onReply: PlurnkAcpBridgeOptions["onReply"];
     readonly #onProposal: PlurnkAcpBridgeOptions["onProposal"];
+    readonly #onElicitation: PlurnkAcpBridgeOptions["onElicitation"];
     readonly #onLoopState: PlurnkAcpBridgeOptions["onLoopState"];
     readonly #onError: PlurnkAcpBridgeOptions["onError"];
     readonly #notifications: NotificationsClient;
@@ -184,7 +313,10 @@ class ServiceConnection {
     readonly #sessionByAcpId = new Map<string, BoundSession>();
     readonly #sessionIdToName = new Map<number, string>();
     readonly #loopReplyTargets = new Map<string, string>();
+    readonly #promptReplyTargets = new Map<string, string>();
     readonly #deliveredReplyIds = new Set<number>();
+    readonly #deliveredReplyCoords = new Set<string>();
+    readonly #urlElicitationControllers = new Map<string, AbortController>();
     readonly #ensureInFlight = new Map<string, Promise<BoundSession>>();
 
     #connection: ClientConnection | null = null;
@@ -204,6 +336,7 @@ class ServiceConnection {
         this.#fetchImpl = options.fetchImpl ?? globalThis.fetch;
         this.#onReply = options.onReply;
         this.#onProposal = options.onProposal;
+        this.#onElicitation = options.onElicitation;
         this.#onLoopState = options.onLoopState;
         this.#onError = options.onError;
 
@@ -241,12 +374,17 @@ class ServiceConnection {
 
     async prompt(request: PromptSessionRequest): Promise<PromptSessionReceipt> {
         await this.#notifications.waitUntilConnected(500);
+        const interactive = this.#onElicitation !== undefined && request.interactive === true;
         const bound = await this.#ensureSession(
             request.workspaceId,
             request.workspacePath,
             request.sessionName,
+            interactive,
         );
         const conn = await this.#getConnection();
+        if (request.replyToMessageId !== undefined) {
+            this.#trackPromptReply(request.messageId, request.replyToMessageId);
+        }
         const promptBlocks: ContentBlock[] = [];
         if (request.text.trim().length > 0) {
             promptBlocks.push({ type: "text", text: request.text });
@@ -260,6 +398,9 @@ class ServiceConnection {
                     ...(attachment.uri !== undefined ? { uri: attachment.uri } : {}),
                 });
             } else if (attachment.kind === "audio" && attachment.uri === undefined) {
+                // ACP AudioContent omits `uri`, causing plurnk-acp to stage extensionless `name: "audio"`.
+                // URI-bearing Telegram audio intentionally falls through to `resource` below so `voice.ogg`
+                // filename/extension and target provenance are preserved identically on MessageResource.
                 promptBlocks.push({
                     type: "audio",
                     data: Buffer.from(attachment.bytes).toString("base64"),
@@ -298,6 +439,7 @@ class ServiceConnection {
                     ...(request.proposalPolicy !== undefined
                         ? { proposalPolicy: request.proposalPolicy }
                         : {}),
+                    ...(request.interactive !== undefined ? { interactive } : {}),
                 },
             },
         });
@@ -580,6 +722,7 @@ class ServiceConnection {
         workspaceName: string,
         workspacePath: string | undefined,
         sessionName: string,
+        interactive = false,
     ): Promise<BoundSession> {
         const key = `${workspaceName}#${sessionName}`;
         const existing = this.#sessionByKey.get(key);
@@ -590,11 +733,14 @@ class ServiceConnection {
         if (pending !== undefined) {
             return await pending;
         }
-        const task = this.#createOrBindSession(workspaceName, workspacePath, sessionName).finally(
-            () => {
-                this.#ensureInFlight.delete(key);
-            },
-        );
+        const task = this.#createOrBindSession(
+            workspaceName,
+            workspacePath,
+            sessionName,
+            interactive,
+        ).finally(() => {
+            this.#ensureInFlight.delete(key);
+        });
         this.#ensureInFlight.set(key, task);
         return await task;
     }
@@ -603,6 +749,7 @@ class ServiceConnection {
         workspaceName: string,
         workspacePath: string | undefined,
         sessionName: string,
+        interactive: boolean,
     ): Promise<BoundSession> {
         const conn = await this.#getConnection();
         const created = await conn.agent.request(methods.agent.session.new, {
@@ -612,7 +759,7 @@ class ServiceConnection {
                     workspaceName,
                     sessionName,
                     ...(workspacePath !== undefined ? { projectRoot: workspacePath } : {}),
-                    interactive: false,
+                    interactive,
                 },
             },
         });
@@ -699,8 +846,15 @@ class ServiceConnection {
             void conn.agent.request(methods.agent.initialize, {
                 protocolVersion: PROTOCOL_VERSION,
                 info: { name: "plurnkbot", version: "0.1.0" },
-                capabilities: {},
+                capabilities:
+                    this.#onElicitation !== undefined
+                        ? { elicitation: { form: {}, url: {} } }
+                        : {},
             });
+        });
+
+        app.onNotification(methods.client.session.update, async ({ params }) => {
+            await this.#handleSessionUpdate(params);
         });
 
         // Race session/requestPermission natively alongside plurnk-web via plurnk-acp's GateTracker.
@@ -843,6 +997,259 @@ class ServiceConnection {
             );
         }
 
+        // Race elicitation/create (plurnk.question form + MCP OAuth url) alongside plurnk-web.
+        if (this.#onElicitation !== undefined) {
+            const onElicitation = this.#onElicitation;
+            app.onNotification(methods.client.elicitation.complete, ({ params }) => {
+                if (typeof params.elicitationId === "string" && params.elicitationId.length > 0) {
+                    const ctrl = this.#urlElicitationControllers.get(params.elicitationId);
+                    if (ctrl !== undefined) {
+                        this.#urlElicitationControllers.delete(params.elicitationId);
+                        if (!ctrl.signal.aborted) {
+                            ctrl.abort();
+                        }
+                    }
+                }
+            });
+            app.onRequest(
+                methods.client.elicitation.create,
+                async ({ params, signal }): Promise<CreateElicitationResponse> => {
+                    const sessionId =
+                        "sessionId" in params && typeof params.sessionId === "string"
+                            ? params.sessionId
+                            : null;
+                    if (sessionId === null) {
+                        throw RequestError.methodNotFound(methods.client.elicitation.create);
+                    }
+                    const resolvedSession = await this.#resolveSessionFromAcpId(sessionId);
+                    if (resolvedSession === null) {
+                        throw RequestError.methodNotFound(methods.client.elicitation.create);
+                    }
+
+                    const message =
+                        typeof params.message === "string" && params.message.trim().length > 0
+                            ? params.message.trim()
+                            : "Input requested";
+
+                    const combined = new AbortController();
+                    const abortCombined = (): void => {
+                        if (!combined.signal.aborted) {
+                            combined.abort();
+                        }
+                    };
+                    if (signal.aborted || this.#stopController.signal.aborted) {
+                        throw RequestError.methodNotFound(methods.client.elicitation.create);
+                    }
+                    signal.addEventListener("abort", abortCombined, { once: true });
+                    this.#stopController.signal.addEventListener("abort", abortCombined, {
+                        once: true,
+                    });
+
+                    const requestId = randomBytes(12).toString("base64url");
+
+                    if (params.mode === "url") {
+                        const rawUrl = typeof params.url === "string" ? params.url.trim() : "";
+                        const elicitationId =
+                            typeof params.elicitationId === "string" &&
+                            params.elicitationId.trim().length > 0
+                                ? params.elicitationId.trim()
+                                : requestId;
+                        if (!isSafeHttpsUrl(rawUrl)) {
+                            signal.removeEventListener("abort", abortCombined);
+                            this.#stopController.signal.removeEventListener("abort", abortCombined);
+                            throw RequestError.methodNotFound(methods.client.elicitation.create);
+                        }
+                        this.#urlElicitationControllers.set(elicitationId, combined);
+
+                        return await new Promise<CreateElicitationResponse>(
+                            (resolvePromise, rejectPromise) => {
+                                let settled = false;
+                                const cleanup = (): void => {
+                                    if (
+                                        this.#urlElicitationControllers.get(elicitationId) ===
+                                        combined
+                                    ) {
+                                        this.#urlElicitationControllers.delete(elicitationId);
+                                    }
+                                    signal.removeEventListener("abort", abortCombined);
+                                    this.#stopController.signal.removeEventListener(
+                                        "abort",
+                                        abortCombined,
+                                    );
+                                    combined.signal.removeEventListener("abort", onAbort);
+                                };
+                                const onAbort = (): void => {
+                                    if (settled) return;
+                                    settled = true;
+                                    cleanup();
+                                    rejectPromise(
+                                        RequestError.methodNotFound(
+                                            methods.client.elicitation.create,
+                                        ),
+                                    );
+                                };
+                                combined.signal.addEventListener("abort", onAbort, { once: true });
+
+                                const elicitation: AgentElicitationRequest = {
+                                    kind: "url",
+                                    requestId,
+                                    ownerTgid: this.#ownerTgid,
+                                    workspaceId: resolvedSession.workspaceName,
+                                    sessionName: resolvedSession.sessionName,
+                                    elicitationId,
+                                    message,
+                                    url: rawUrl,
+                                    signal: combined.signal,
+                                    accept: (): boolean => {
+                                        if (settled || combined.signal.aborted) return false;
+                                        settled = true;
+                                        cleanup();
+                                        resolvePromise({ action: "accept" });
+                                        return true;
+                                    },
+                                    decline: (): boolean => {
+                                        if (settled || combined.signal.aborted) return false;
+                                        settled = true;
+                                        cleanup();
+                                        resolvePromise({ action: "decline" });
+                                        return true;
+                                    },
+                                    cancel: (): boolean => {
+                                        if (settled || combined.signal.aborted) return false;
+                                        settled = true;
+                                        cleanup();
+                                        resolvePromise({ action: "cancel" });
+                                        return true;
+                                    },
+                                };
+
+                                void Promise.resolve(onElicitation(elicitation)).catch(
+                                    (error: unknown) => {
+                                        this.#onError?.(
+                                            this.#ownerTgid,
+                                            "elicitation-delivery",
+                                            error,
+                                        );
+                                        if (settled) return;
+                                        settled = true;
+                                        cleanup();
+                                        rejectPromise(
+                                            RequestError.methodNotFound(
+                                                methods.client.elicitation.create,
+                                            ),
+                                        );
+                                    },
+                                );
+                            },
+                        );
+                    }
+
+                    const parsedForm =
+                        params.mode === "form"
+                            ? parseSingleFieldFormSchema(params.requestedSchema)
+                            : null;
+                    if (parsedForm === null) {
+                        signal.removeEventListener("abort", abortCombined);
+                        this.#stopController.signal.removeEventListener("abort", abortCombined);
+                        throw RequestError.methodNotFound(methods.client.elicitation.create);
+                    }
+
+                    const plurnkMeta =
+                        isRecord(params._meta) && isRecord(params._meta.plurnk)
+                            ? params._meta.plurnk
+                            : null;
+                    const interactionMeta =
+                        plurnkMeta !== null && isRecord(plurnkMeta.interaction)
+                            ? plurnkMeta.interaction
+                            : null;
+                    const loopId =
+                        typeof interactionMeta?.loopId === "number" ? interactionMeta.loopId : null;
+                    const replyToMessageId =
+                        loopId !== null
+                            ? this.#loopReplyTargets.get(
+                                  `${resolvedSession.workspaceName}#${resolvedSession.sessionName}:${loopId}`,
+                              )
+                            : undefined;
+
+                    return await new Promise<CreateElicitationResponse>(
+                        (resolvePromise, rejectPromise) => {
+                            let settled = false;
+                            const cleanup = (): void => {
+                                signal.removeEventListener("abort", abortCombined);
+                                this.#stopController.signal.removeEventListener(
+                                    "abort",
+                                    abortCombined,
+                                );
+                                combined.signal.removeEventListener("abort", onAbort);
+                            };
+                            const onAbort = (): void => {
+                                if (settled) return;
+                                settled = true;
+                                cleanup();
+                                rejectPromise(
+                                    RequestError.methodNotFound(methods.client.elicitation.create),
+                                );
+                            };
+                            combined.signal.addEventListener("abort", onAbort, { once: true });
+
+                            const elicitation: AgentElicitationRequest = {
+                                kind: "form",
+                                requestId,
+                                ownerTgid: this.#ownerTgid,
+                                workspaceId: resolvedSession.workspaceName,
+                                sessionName: resolvedSession.sessionName,
+                                message,
+                                fieldName: parsedForm.fieldName,
+                                valueType: parsedForm.valueType,
+                                ...(parsedForm.choices !== undefined
+                                    ? { choices: parsedForm.choices }
+                                    : {}),
+                                ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
+                                signal: combined.signal,
+                                accept: (
+                                    content: Readonly<Record<string, ElicitationContentValue>>,
+                                ): boolean => {
+                                    if (settled || combined.signal.aborted) return false;
+                                    settled = true;
+                                    cleanup();
+                                    resolvePromise({ action: "accept", content: { ...content } });
+                                    return true;
+                                },
+                                decline: (): boolean => {
+                                    if (settled || combined.signal.aborted) return false;
+                                    settled = true;
+                                    cleanup();
+                                    resolvePromise({ action: "decline" });
+                                    return true;
+                                },
+                                cancel: (): boolean => {
+                                    if (settled || combined.signal.aborted) return false;
+                                    settled = true;
+                                    cleanup();
+                                    resolvePromise({ action: "cancel" });
+                                    return true;
+                                },
+                            };
+
+                            void Promise.resolve(onElicitation(elicitation)).catch(
+                                (error: unknown) => {
+                                    this.#onError?.(this.#ownerTgid, "elicitation-delivery", error);
+                                    if (settled) return;
+                                    settled = true;
+                                    cleanup();
+                                    rejectPromise(
+                                        RequestError.methodNotFound(
+                                            methods.client.elicitation.create,
+                                        ),
+                                    );
+                                },
+                            );
+                        },
+                    );
+                },
+            );
+        }
+
         const conn = app.connect(stream);
         try {
             await conn.initialized;
@@ -969,7 +1376,6 @@ class ServiceConnection {
         if (envelope.event === "session/replied") {
             const replied = parseSessionReplied(envelope.data);
             if (replied === null) return;
-            if (this.#deliveredReplyIds.has(replied.reply.id)) return;
 
             let workspaceName = this.#workspaceIdToName.get(envelope.workspaceId);
             let sessionName = this.#sessionIdToName.get(replied.sessionId);
@@ -979,6 +1385,12 @@ class ServiceConnection {
                 sessionName = this.#sessionIdToName.get(replied.sessionId);
             }
             if (workspaceName === undefined || sessionName === undefined) return;
+
+            const coordKey =
+                replied.reply.coordinate.length > 0
+                    ? `${workspaceName}#${sessionName}:${replied.reply.coordinate}`
+                    : null;
+            if (this.#hasDeliveredReply(replied.reply.id, coordKey)) return;
 
             let text = replied.reply.excerpt;
             let op: "send" | "done" | "fail" = replied.reply.completion === 499 ? "fail" : "done";
@@ -995,8 +1407,8 @@ class ServiceConnection {
                 }
             }
             if (text.trim().length === 0) return;
-            if (this.#deliveredReplyIds.has(replied.reply.id)) return;
-            this.#rememberDeliveredReply(replied.reply.id);
+            if (this.#hasDeliveredReply(replied.reply.id, coordKey)) return;
+            this.#rememberDeliveredReply(replied.reply.id, coordKey);
 
             const replyKey = `${workspaceName}#${sessionName}:${replied.loopId}`;
             const replyToMessageId = this.#loopReplyTargets.get(replyKey);
@@ -1105,13 +1517,168 @@ class ServiceConnection {
         }
     }
 
-    #rememberDeliveredReply(replyId: number): void {
-        this.#deliveredReplyIds.delete(replyId);
-        this.#deliveredReplyIds.add(replyId);
-        if (this.#deliveredReplyIds.size > MAX_DELIVERED_REPLIES_PER_TARGET) {
-            const oldest = this.#deliveredReplyIds.values().next().value;
+    async #handleSessionUpdate(params: UpdateSessionNotification): Promise<void> {
+        const update = params.update;
+        if (update.sessionUpdate !== "agent_message_chunk") {
+            return;
+        }
+        if (
+            !isRecord(update.content) ||
+            update.content.type !== "text" ||
+            typeof update.content.text !== "string"
+        ) {
+            return;
+        }
+        const text = update.content.text;
+        if (text.trim().length === 0) {
+            return;
+        }
+        const plurnkMeta =
+            isRecord(update._meta) && isRecord(update._meta.plurnk) ? update._meta.plurnk : null;
+        if (plurnkMeta !== null && plurnkMeta.state === "proposed") {
+            return;
+        }
+        // SessionTranslator also emits agent_message_chunk for bodied `wait` rows;
+        // deliver only explicit speech operations (send / done / fail).
+        let op: "send" | "done" | "fail" = "done";
+        if (plurnkMeta !== null && plurnkMeta.op !== undefined) {
+            if (
+                plurnkMeta.op !== "send" &&
+                plurnkMeta.op !== "done" &&
+                plurnkMeta.op !== "fail"
+            ) {
+                return;
+            }
+            op = plurnkMeta.op;
+        }
+
+        const resolvedSession = await this.#resolveSessionFromAcpId(params.sessionId);
+        if (resolvedSession === null) {
+            return;
+        }
+        const { workspaceName, sessionName } = resolvedSession;
+        const entryId =
+            plurnkMeta !== null &&
+            typeof plurnkMeta.id === "number" &&
+            Number.isSafeInteger(plurnkMeta.id)
+                ? plurnkMeta.id
+                : null;
+        const coordinate =
+            plurnkMeta !== null &&
+            typeof plurnkMeta.coordinate === "string" &&
+            plurnkMeta.coordinate.length > 0
+                ? plurnkMeta.coordinate
+                : typeof update.messageId === "string" && update.messageId.length > 0
+                  ? update.messageId
+                  : null;
+        const coordKey =
+            coordinate !== null ? `${workspaceName}#${sessionName}:${coordinate}` : null;
+        if (this.#hasDeliveredReply(entryId, coordKey)) {
+            return;
+        }
+        this.#rememberDeliveredReply(entryId, coordKey);
+
+        const loopId =
+            plurnkMeta !== null &&
+            typeof plurnkMeta.loopId === "number" &&
+            Number.isSafeInteger(plurnkMeta.loopId)
+                ? plurnkMeta.loopId
+                : null;
+        const replyToMessageId = this.#resolveReplyTarget(
+            workspaceName,
+            sessionName,
+            loopId,
+            plurnkMeta,
+        );
+        try {
+            await this.#onReply({
+                ownerTgid: this.#ownerTgid,
+                workspaceId: workspaceName,
+                sessionName,
+                text,
+                op,
+                ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
+            });
+        } catch (error) {
+            this.#onError?.(this.#ownerTgid, "reply-delivery", error);
+        }
+    }
+
+    #resolveReplyTarget(
+        workspaceName: string,
+        sessionName: string,
+        loopId: number | null,
+        plurnkMeta: Record<string, unknown> | null,
+    ): string | undefined {
+        const candidates: string[] = [];
+        if (plurnkMeta !== null) {
+            if (Array.isArray(plurnkMeta.repliedToMessageIds)) {
+                for (const item of plurnkMeta.repliedToMessageIds) {
+                    if (typeof item === "string" && item.length > 0) {
+                        candidates.push(item);
+                    }
+                }
+            }
+            if (typeof plurnkMeta.inReplyTo === "string" && plurnkMeta.inReplyTo.length > 0) {
+                candidates.push(plurnkMeta.inReplyTo);
+            }
+        }
+        for (const msgId of candidates) {
+            const mapped = this.#promptReplyTargets.get(msgId);
+            if (mapped !== undefined) {
+                return mapped;
+            }
+            const parsed = parseTelegramReplyMessageId(msgId);
+            if (parsed !== undefined) {
+                return parsed;
+            }
+        }
+        if (loopId !== null) {
+            return this.#loopReplyTargets.get(`${workspaceName}#${sessionName}:${loopId}`);
+        }
+        return undefined;
+    }
+
+    #hasDeliveredReply(replyId: number | null, coordKey: string | null): boolean {
+        if (replyId !== null && this.#deliveredReplyIds.has(replyId)) {
+            return true;
+        }
+        if (coordKey !== null && this.#deliveredReplyCoords.has(coordKey)) {
+            return true;
+        }
+        return false;
+    }
+
+    #rememberDeliveredReply(replyId: number | null, coordKey: string | null): void {
+        if (replyId !== null) {
+            this.#deliveredReplyIds.delete(replyId);
+            this.#deliveredReplyIds.add(replyId);
+            if (this.#deliveredReplyIds.size > MAX_DELIVERED_REPLIES_PER_TARGET) {
+                const oldest = this.#deliveredReplyIds.values().next().value;
+                if (oldest !== undefined) {
+                    this.#deliveredReplyIds.delete(oldest);
+                }
+            }
+        }
+        if (coordKey !== null) {
+            this.#deliveredReplyCoords.delete(coordKey);
+            this.#deliveredReplyCoords.add(coordKey);
+            if (this.#deliveredReplyCoords.size > MAX_DELIVERED_REPLIES_PER_TARGET) {
+                const oldest = this.#deliveredReplyCoords.values().next().value;
+                if (oldest !== undefined) {
+                    this.#deliveredReplyCoords.delete(oldest);
+                }
+            }
+        }
+    }
+
+    #trackPromptReply(messageId: string, replyToMessageId: string): void {
+        this.#promptReplyTargets.delete(messageId);
+        this.#promptReplyTargets.set(messageId, replyToMessageId);
+        if (this.#promptReplyTargets.size > MAX_DELIVERED_REPLIES_PER_TARGET) {
+            const oldest = this.#promptReplyTargets.keys().next().value;
             if (oldest !== undefined) {
-                this.#deliveredReplyIds.delete(oldest);
+                this.#promptReplyTargets.delete(oldest);
             }
         }
     }
