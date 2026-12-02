@@ -89,11 +89,16 @@ export interface ChatStateStore {
         oldRoomId: string,
         newRoomId: string,
     ): Promise<BoundWorkspace | null>;
+    deleteWorkspaceByOwnerAndId(
+        ownerId: string,
+        workspaceId: string,
+    ): Promise<BoundWorkspace | null>;
     touchWorkspaceHoovered(bindingId: number, hooveredAt: number): Promise<void>;
 
     getDmPreference(ownerId: string): Promise<DmPreferenceRecord | null>;
     setDmActiveWorkspace(ownerId: string, workspaceId: string): Promise<void>;
     setDmActiveSession(ownerId: string, sessionName: string): Promise<void>;
+    clearDmPreferenceForWorkspace(ownerId: string, workspaceId: string): Promise<void>;
 
     upsertTopic(
         bindingId: number,
@@ -341,6 +346,17 @@ export class SqliteChatStateStore implements ChatStateStore {
         return row ? mapWorkspaceRow(row) : null;
     }
 
+    async deleteWorkspaceByOwnerAndId(
+        ownerId: string,
+        workspaceId: string,
+    ): Promise<BoundWorkspace | null> {
+        const row = await this.#db.deleteWorkspaceByOwnerAndId.get<RawWorkspaceRow>({
+            ownerId,
+            workspaceId,
+        });
+        return row ? mapWorkspaceRow(row) : null;
+    }
+
     async touchWorkspaceHoovered(bindingId: number, hooveredAt: number): Promise<void> {
         await this.#db.touchWorkspaceHoovered.run({ id: bindingId, hooveredAt });
     }
@@ -366,6 +382,13 @@ export class SqliteChatStateStore implements ChatStateStore {
         await this.#db.setDmActiveSession.get({
             ownerId,
             activeSessionName: sessionName,
+        });
+    }
+
+    async clearDmPreferenceForWorkspace(ownerId: string, workspaceId: string): Promise<void> {
+        await this.#db.clearDmPreferenceForWorkspace.run({
+            ownerId,
+            workspaceId,
         });
     }
 

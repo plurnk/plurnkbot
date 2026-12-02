@@ -177,14 +177,20 @@ export interface AgentLoopStateEvent {
     readonly state: "started" | "terminated";
 }
 
+export interface WorkspaceDeletedEvent {
+    readonly ownerId: string;
+    readonly workspaceId: string;
+    readonly deletedFiles: boolean;
+    readonly reclaimedBytes: number;
+}
+
 export type ServiceStorageQuotaState = "unlimited" | "normal" | "pressure" | "exceeded";
 
 export interface ServiceStorageBreakdown {
-    readonly databaseBytes: number;
-    readonly freelistBytes: number;
-    readonly walBytes: number;
-    readonly stateBytes: number;
     readonly filesBytes: number;
+    readonly extendedBytes: number;
+    readonly sessionsBytes: number;
+    readonly otherBytes: number;
 }
 
 export interface ServiceStorageStatus {
@@ -227,6 +233,7 @@ export interface PlurnkAcpBridgeOptions {
     readonly onProposal?: (proposal: AgentProposalRequest) => Promise<void> | void;
     readonly onElicitation?: (elicitation: AgentElicitationRequest) => Promise<void> | void;
     readonly onLoopState?: (event: AgentLoopStateEvent) => void;
+    readonly onWorkspaceDeleted?: (event: WorkspaceDeletedEvent) => Promise<void> | void;
     readonly onError?: (ownerId: string, stage: string, error: unknown) => void;
     readonly fetchImpl?: typeof globalThis.fetch;
     readonly initialReconnectMs?: number;
@@ -381,6 +388,14 @@ function parseServiceStorageStatus(raw: unknown): ServiceStorageStatus | null {
         return null;
     }
     const b = raw.breakdown;
+    if (
+        typeof b.filesBytes !== "number" ||
+        typeof b.extendedBytes !== "number" ||
+        typeof b.sessionsBytes !== "number" ||
+        typeof b.otherBytes !== "number"
+    ) {
+        return null;
+    }
     return {
         state,
         quotaBytes,
@@ -388,11 +403,10 @@ function parseServiceStorageStatus(raw: unknown): ServiceStorageStatus | null {
         percent,
         reclaimableBytes,
         breakdown: {
-            databaseBytes: typeof b.databaseBytes === "number" ? b.databaseBytes : 0,
-            freelistBytes: typeof b.freelistBytes === "number" ? b.freelistBytes : 0,
-            walBytes: typeof b.walBytes === "number" ? b.walBytes : 0,
-            stateBytes: typeof b.stateBytes === "number" ? b.stateBytes : 0,
-            filesBytes: typeof b.filesBytes === "number" ? b.filesBytes : 0,
+            filesBytes: b.filesBytes,
+            extendedBytes: b.extendedBytes,
+            sessionsBytes: b.sessionsBytes,
+            otherBytes: b.otherBytes,
         },
         measuredAt,
     };
@@ -407,6 +421,7 @@ class ServiceConnection {
     readonly #onProposal: PlurnkAcpBridgeOptions["onProposal"];
     readonly #onElicitation: PlurnkAcpBridgeOptions["onElicitation"];
     readonly #onLoopState: PlurnkAcpBridgeOptions["onLoopState"];
+    readonly #onWorkspaceDeleted: PlurnkAcpBridgeOptions["onWorkspaceDeleted"];
     readonly #onError: PlurnkAcpBridgeOptions["onError"];
     readonly #notifications: NotificationsClient;
     readonly #stopController = new AbortController();
@@ -441,6 +456,7 @@ class ServiceConnection {
         this.#onProposal = options.onProposal;
         this.#onElicitation = options.onElicitation;
         this.#onLoopState = options.onLoopState;
+        this.#onWorkspaceDeleted = options.onWorkspaceDeleted;
         this.#onError = options.onError;
 
         this.#notifications = new NotificationsClient({
@@ -1474,6 +1490,27 @@ class ServiceConnection {
         }
     }
 
+    #evictWorkspace(workspaceId: number): string | null {
+        const previousName = this.#workspaceIdToName.get(workspaceId) ?? null;
+        this.#workspaceIdToName.delete(workspaceId);
+        for (const [key, bound] of this.#sessionByKey) {
+            if (bound.workspaceId === workspaceId) {
+                this.#sessionByKey.delete(key);
+                this.#sessionByAcpId.delete(bound.acpSessionId);
+                this.#sessionIdToName.delete(bound.sessionId);
+            }
+        }
+        if (previousName !== null) {
+            const prefix = `${previousName}#`;
+            for (const key of this.#loopReplyTargets.keys()) {
+                if (key.startsWith(prefix)) {
+                    this.#loopReplyTargets.delete(key);
+                }
+            }
+        }
+        return previousName;
+    }
+
     async #handleNotification(envelope: DaemonNotificationEnvelope): Promise<void> {
         if (envelope.event === "workspace/created" && isRecord(envelope.data)) {
             if (
@@ -1493,6 +1530,29 @@ class ServiceConnection {
                 envelope.data.name.length > 0
             ) {
                 this.#renameWorkspace(envelope.data.id, envelope.data.name);
+            }
+            return;
+        }
+
+        if (envelope.event === "workspace/deleted" && isRecord(envelope.data)) {
+            const numericId =
+                typeof envelope.data.id === "number" ? envelope.data.id : envelope.workspaceId;
+            if (numericId === null) return;
+            const workspaceName = this.#evictWorkspace(numericId);
+            if (workspaceName !== null && this.#onWorkspaceDeleted !== undefined) {
+                try {
+                    await this.#onWorkspaceDeleted({
+                        ownerId: this.#ownerId,
+                        workspaceId: workspaceName,
+                        deletedFiles: envelope.data.deletedFiles === true,
+                        reclaimedBytes:
+                            typeof envelope.data.reclaimedBytes === "number"
+                                ? envelope.data.reclaimedBytes
+                                : 0,
+                    });
+                } catch (error) {
+                    this.#onError?.(this.#ownerId, "workspace-deleted", error);
+                }
             }
             return;
         }

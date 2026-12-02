@@ -4,6 +4,7 @@
 export const SUBSCRIBED_NOTIFICATION_EVENTS = Object.freeze([
     "workspace/created",
     "workspace/renamed",
+    "workspace/deleted",
     "session/created",
     "session/replied",
     "loop/started",

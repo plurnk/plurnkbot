@@ -125,12 +125,32 @@ RETURNING
     active,
     last_hoovered_at;
 
+-- PREP: deleteWorkspaceByOwnerAndId
+DELETE FROM workspaces
+WHERE owner_id = $ownerId
+  AND workspace_id = $workspaceId
+RETURNING
+    id,
+    owner_id,
+    workspace_id,
+    label,
+    kind,
+    engine,
+    room_id,
+    active,
+    last_hoovered_at;
+
 -- PREP: touchWorkspaceHoovered
 UPDATE workspaces
 SET
     last_hoovered_at = $hooveredAt,
     updated_at = datetime('now')
 WHERE id = $id;
+
+-- PREP: clearDmPreferenceForWorkspace
+DELETE FROM dm_preferences
+WHERE owner_id = $ownerId
+  AND active_workspace_id = $workspaceId;
 
 -- PREP: setDmActiveWorkspace
 INSERT INTO dm_preferences (

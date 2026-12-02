@@ -490,6 +490,9 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             onLoopState: (event) => {
                 bridgeRef?.handleLoopState(event);
             },
+            onWorkspaceDeleted: async (event) => {
+                await bridgeRef?.handleWorkspaceDeleted(event);
+            },
         });
         t.after(() => acpBridge.stopAll());
 
@@ -1243,11 +1246,10 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                                     percent: 81.1,
                                     reclaimableBytes: 1_048_576,
                                     breakdown: {
-                                        databaseBytes: 40_000_000,
-                                        freelistBytes: 1_048_576,
-                                        walBytes: 2_000_000,
-                                        stateBytes: 3_000_000,
                                         filesBytes: 40_000_000,
+                                        extendedBytes: 15_000_000,
+                                        sessionsBytes: 25_000_000,
+                                        otherBytes: 5_000_000,
                                     },
                                     measuredAt: "2026-12-01T00:00:00.000Z",
                                 };
@@ -1264,11 +1266,10 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                                         percent: 80.1,
                                         reclaimableBytes: 0,
                                         breakdown: {
-                                            databaseBytes: 38_951_424,
-                                            freelistBytes: 0,
-                                            walBytes: 2_000_000,
-                                            stateBytes: 3_000_000,
                                             filesBytes: 40_000_000,
+                                            extendedBytes: 15_000_000,
+                                            sessionsBytes: 24_000_000,
+                                            otherBytes: 4_951_424,
                                         },
                                         measuredAt: "2026-12-01T00:00:01.000Z",
                                     },
@@ -1353,6 +1354,9 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             },
             onLoopState: (event) => {
                 bridgeRef?.handleLoopState(event);
+            },
+            onWorkspaceDeleted: async (event) => {
+                await bridgeRef?.handleWorkspaceDeleted(event);
             },
             onError: (_ownerId, stage, error) => {
                 bridgeErrors.push({ stage, error });
@@ -1815,6 +1819,9 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         assert.equal(storage.usedBytes, 85_000_000);
         assert.equal(storage.reclaimableBytes, 1_048_576);
         assert.equal(storage.breakdown.filesBytes, 40_000_000);
+        assert.equal(storage.breakdown.extendedBytes, 15_000_000);
+        assert.equal(storage.breakdown.sessionsBytes, 25_000_000);
+        assert.equal(storage.breakdown.otherBytes, 5_000_000);
         await acpBridge.connectOwner(target);
 
         await bridge.processEvent({
@@ -1828,7 +1835,14 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         });
         assert.ok(
             telegram.sent.some(
-                (m) => m.chatId === "1001" && m.text.includes("Storage:") && m.text.includes("[pressure]"),
+                (m) =>
+                    m.chatId === "1001" &&
+                    m.text.includes("Storage:") &&
+                    m.text.includes("[pressure]") &&
+                    m.text.includes("Files ") &&
+                    m.text.includes("Extended ") &&
+                    m.text.includes("Sessions ") &&
+                    m.text.includes("Other "),
             ),
         );
 
@@ -1849,6 +1863,30 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                     m.text.includes("state: normal"),
             ),
         );
+
+        // 5. External workspace/deleted Watch notification reconciles bound room + DM preference
+        await store.setDmActiveWorkspace("1001", "telegram-100888");
+        const sentBeforeDelete = telegram.sent.length;
+        const deletedEnvelope = JSON.stringify({
+            id: 50,
+            event: "workspace/deleted",
+            timestamp: Date.now(),
+            workspaceId: 1,
+            sessionId: null,
+            data: { id: 1, deletedFiles: true, reclaimedBytes: 4096 },
+        });
+        for (const sseRes of activeSseResponses) {
+            sseRes.write(`id: ep-1:50\nevent: workspace/deleted\ndata: ${deletedEnvelope}\n\n`);
+        }
+        await waitFor(
+            () =>
+                telegram.sent
+                    .slice(sentBeforeDelete)
+                    .some((m) => m.chatId === "-100888" && m.text.includes("was deleted")),
+            "workspace/deleted room unlink notice",
+        );
+        assert.equal(await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100888"), null);
+        assert.equal(await store.getDmPreference("1001"), null);
         assert.equal(bridgeErrors.length, 0);
     });
 });

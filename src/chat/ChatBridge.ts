@@ -39,6 +39,7 @@ import {
     type ExteriorActorPayload,
     type PromptAttachment,
     type RemoteWorkspaceSummary,
+    type WorkspaceDeletedEvent,
 } from "./PlurnkAcpBridge.ts";
 import type { PlurnkBackend } from "./PlurnkBackend.ts";
 import TranscriptStore, {
@@ -594,6 +595,29 @@ export default class ChatBridge {
                 }
             })
             .catch(() => undefined);
+    }
+
+    async handleWorkspaceDeleted(event: WorkspaceDeletedEvent): Promise<void> {
+        const typingPrefix = `${event.ownerId}:${event.workspaceId}:`;
+        for (const key of [...this.#typingHandles.keys()]) {
+            if (key.startsWith(typingPrefix)) {
+                this.#stopTyping(key);
+            }
+        }
+        const deleted = await this.#store.deleteWorkspaceByOwnerAndId(
+            event.ownerId,
+            event.workspaceId,
+        );
+        await this.#store.clearDmPreferenceForWorkspace(event.ownerId, event.workspaceId);
+        if (deleted !== null && deleted.kind === "group" && deleted.active && deleted.roomId !== null) {
+            const adapter = this.#adapterFor(deleted.engine);
+            await adapter
+                ?.sendMessage(
+                    deleted.roomId,
+                    `Plurnk workspace "${deleted.workspaceId}" was deleted, so @${this.#botHandle} has unlinked this room. Run /bind to attach another workspace.`,
+                )
+                .catch(() => undefined);
+        }
     }
 
     async deliverProposal(proposal: AgentProposalRequest): Promise<void> {
@@ -3027,7 +3051,7 @@ export default class ChatBridge {
         const b = status.breakdown;
         const lines = [
             `Storage: ${quotaStr} [${status.state}]`,
-            `DB ${formatBytes(b.databaseBytes)} · WAL ${formatBytes(b.walBytes)} · State ${formatBytes(b.stateBytes)} · Files ${formatBytes(b.filesBytes)}`,
+            `Files ${formatBytes(b.filesBytes)} · Extended ${formatBytes(b.extendedBytes)} · Sessions ${formatBytes(b.sessionsBytes)} · Other ${formatBytes(b.otherBytes)}`,
         ];
         if (status.reclaimableBytes > 0) {
             lines.push(

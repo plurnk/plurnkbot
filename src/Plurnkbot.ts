@@ -221,6 +221,9 @@ export default class Plurnkbot {
                     onLoopState: (event) => {
                         this.#chatBridge?.handleLoopState(event);
                     },
+                    onWorkspaceDeleted: async (event) => {
+                        await this.#chatBridge?.handleWorkspaceDeleted(event);
+                    },
                     onError: (ownerId, stage, error) => {
                         this.#onDiagnostic?.({
                             level: "warn",

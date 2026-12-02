@@ -145,6 +145,7 @@ export {
     type ServiceStorageReclaimResult,
     type ServiceStorageStatus,
     type TranscriptReadRequest,
+    type WorkspaceDeletedEvent,
 } from "./chat/PlurnkAcpBridge.ts";
 export {
     buildWebSessionUrl,

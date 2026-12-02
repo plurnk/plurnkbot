@@ -529,6 +529,35 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
             "DM photo must download over HTTP and forward via ACP v2",
         );
 
+        // ------------------------------------------------------------------
+        // Scenario 5: Real DM /storage domain storage buckets
+        // ------------------------------------------------------------------
+        const sentBeforeScenario5 = fakeTg.sentMessages.length;
+        fakeTg.pushUpdate({
+            message: {
+                message_id: 41,
+                from: alice,
+                chat: { id: 1001, type: "private" },
+                date: msgDateSec + 35,
+                text: "/storage",
+            },
+        });
+        await waitFor(
+            () =>
+                fakeTg.sentMessages
+                    .slice(sentBeforeScenario5)
+                    .some(
+                        (m) =>
+                            m.chatId === "1001" &&
+                            m.text.includes("Storage:") &&
+                            m.text.includes("Files ") &&
+                            m.text.includes("Extended ") &&
+                            m.text.includes("Sessions ") &&
+                            m.text.includes("Other "),
+                    ),
+            "Scenario 5 real /storage domain breakdown",
+        );
+
         const fatalDiagnostics = diagnostics.filter((d) => d.event.includes("error"));
         assert.deepEqual(fatalDiagnostics, [], `unexpected error diagnostics: ${JSON.stringify(fatalDiagnostics)}`);
         } catch (err) {
