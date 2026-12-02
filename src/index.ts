@@ -1,35 +1,101 @@
 export {
-    isValidWorkspaceId,
-    readConfig,
-    type Environment,
-    type GroupProposalPolicy,
-    type GroupWakePolicy,
-    type PlurnkbotConfig,
-    type PlurnkbotSecrets,
-    type TelegramTransportMode,
-} from "./Config.ts";
+    default as TelegramAdapter,
+    TELEGRAM_ENGINE,
+    type TelegramAdapterOptions,
+} from "./adapters/telegram/TelegramAdapter.ts";
 export {
-    default as HttpError,
-    PROBLEM_TYPE_PREFIX,
-    type HttpErrorOptions,
-    type ProblemDetails,
-} from "./HttpError.ts";
+    chunkTelegramMessage,
+    default as TelegramClient,
+    deriveTelegramWebhookSecret,
+    extractTelegramUpdateId,
+    fetchTelegramBotProfile,
+    TELEGRAM_MAX_FILE_DOWNLOAD_BYTES,
+    TELEGRAM_MAX_MESSAGE_LENGTH,
+    TELEGRAM_WEBHOOK_PATH,
+    type TelegramBotCommand,
+    type TelegramBotProfile,
+    type TelegramCallbackAnswerOptions,
+    type TelegramChatActionOptions,
+    type TelegramChatRole,
+    type TelegramClientOptions,
+    type TelegramCommandScope,
+    type TelegramDownloadedFile,
+    type TelegramDownloadOptions,
+    type TelegramEditOptions,
+    type TelegramGetUpdatesOptions,
+    type TelegramGroupProfile,
+    type TelegramInboundEvent,
+    type TelegramInlineButton,
+    type TelegramInlineKeyboard,
+    type TelegramMediaItem,
+    type TelegramMediaKind,
+    type TelegramParticipant,
+    type TelegramSendOptions,
+    type TelegramTransport,
+} from "./adapters/telegram/TelegramClient.ts";
 export {
-    buildPlurnkMcpResourceUri,
-    buildTelegramMediaResourceUri,
-    DEFAULT_MCP_ALIAS,
-    default as PlurnkbotMcpServer,
-    MCP_ENDPOINT_PATH,
-    parseTelegramMediaResourceUri,
-    TELEGRAM_MEDIA_URI_TEMPLATE,
-    type PlurnkbotMcpServerOptions,
-} from "./mcp/PlurnkbotMcpServer.ts";
+    escapeTelegramHtml,
+    markdownToTelegramHtml,
+} from "./adapters/telegram/TelegramFormatting.ts";
 export {
-    default as Plurnkbot,
-    type DiagnosticEvent,
-    type PlurnkbotOptions,
-    type PlurnkbotStartSummary,
-} from "./Plurnkbot.ts";
+    default as TelegramPoller,
+    type TelegramPollerOptions,
+} from "./adapters/telegram/TelegramPoller.ts";
+export {
+    DEFAULT_MAX_MEDIA_BYTES,
+    isSupportedMediaMimeType,
+    isTextMediaMimeType,
+    type ChatAdapter,
+    type ChatButton,
+    type ChatButtonGrid,
+    type ChatCapabilities,
+    type ChatCommand,
+    type ChatCommandScope,
+    type ChatDownloadedMedia,
+    type ChatDownloadOptions,
+    type ChatEditOptions,
+    type ChatEngine,
+    type ChatInboundEvent,
+    type ChatInteractionAnswerOptions,
+    type ChatJoinDisclosureContext,
+    type ChatMediaItem,
+    type ChatMediaKind,
+    type ChatMemberRole,
+    type ChatParticipant,
+    type ChatRoomProfile,
+    type ChatSendOptions,
+    type ChatSentMessage,
+} from "./chat/ChatAdapter.ts";
+export {
+    DEFAULT_GROUP_BOT_COMMANDS,
+    DEFAULT_PERSONAL_WORKSPACE_ID,
+    DEFAULT_PRIVATE_BOT_COMMANDS,
+    default as ChatBridge,
+    defaultDmWorkspaceId,
+    deriveGroupWorkspaceId,
+    DM_SESSION_NAME,
+    formatChatActor,
+    GROUP_SESSION_NAME,
+    isGroupSessionName,
+    sessionNameForThread,
+    slugifyWorkspaceSegment,
+    threadIdFromSessionName,
+    workspaceIdForRoom,
+    type ChatBridgeOptions,
+    type IngestEventsResult,
+} from "./chat/ChatBridge.ts";
+export {
+    openChatDatabase,
+    SqliteChatStateStore,
+    type BoundWorkspace,
+    type ChatMediaRecord,
+    type ChatStateStore,
+    type ChatTopicRecord,
+    type DmPreferenceRecord,
+    type TranscriptSpoolRow,
+    type UpsertBoundWorkspaceInput,
+    type WorkspaceKind,
+} from "./chat/ChatStateStore.ts";
 export {
     buildNotificationsUrl,
     default as NotificationsClient,
@@ -52,8 +118,9 @@ export {
     type SessionRepliedPayload,
     type SessionReplySummary,
     type SseFrame,
-} from "./telegram/NotificationsClient.ts";
+} from "./chat/NotificationsClient.ts";
 export {
+    buildPromptMessageId,
     default as PlurnkAcpBridge,
     type AcpBridgePort,
     type AcpProposalPolicy,
@@ -78,7 +145,7 @@ export {
     type ServiceStorageReclaimResult,
     type ServiceStorageStatus,
     type TranscriptReadRequest,
-} from "./telegram/PlurnkAcpBridge.ts";
+} from "./chat/PlurnkAcpBridge.ts";
 export {
     buildWebSessionUrl,
     SingleServiceBackend,
@@ -86,78 +153,7 @@ export {
     type QuotaCheckResult,
     type ResolvedPlurnkService,
     type SingleServiceBackendOptions,
-} from "./telegram/PlurnkBackend.ts";
-export {
-    DEFAULT_GROUP_BOT_COMMANDS,
-    DEFAULT_PERSONAL_WORKSPACE_ID,
-    DEFAULT_PRIVATE_BOT_COMMANDS,
-    default as TelegramBridge,
-    defaultDmWorkspaceId,
-    deriveGroupWorkspaceId,
-    DM_SESSION_NAME,
-    formatTelegramActor,
-    GROUP_SESSION_NAME,
-    isGroupSessionName,
-    sessionNameForThread,
-    slugifyWorkspaceSegment,
-    threadIdFromSessionName,
-    workspaceIdForGroup,
-    type IngestUpdateResult,
-    type TelegramBridgeOptions,
-} from "./telegram/TelegramBridge.ts";
-export {
-    chunkTelegramMessage,
-    DEFAULT_MAX_MEDIA_BYTES,
-    default as TelegramClient,
-    deriveTelegramWebhookSecret,
-    extractTelegramUpdateId,
-    fetchTelegramBotProfile,
-    isSupportedMediaMimeType,
-    isTextMediaMimeType,
-    TELEGRAM_MAX_FILE_DOWNLOAD_BYTES,
-    TELEGRAM_MAX_MESSAGE_LENGTH,
-    TELEGRAM_WEBHOOK_PATH,
-    type TelegramBotCommand,
-    type TelegramBotProfile,
-    type TelegramCallbackAnswerOptions,
-    type TelegramChatActionOptions,
-    type TelegramChatRole,
-    type TelegramClientOptions,
-    type TelegramCommandScope,
-    type TelegramDownloadedFile,
-    type TelegramDownloadOptions,
-    type TelegramEditOptions,
-    type TelegramGetUpdatesOptions,
-    type TelegramGroupProfile,
-    type TelegramInboundEvent,
-    type TelegramInlineButton,
-    type TelegramInlineKeyboard,
-    type TelegramMediaItem,
-    type TelegramMediaKind,
-    type TelegramParticipant,
-    type TelegramSendOptions,
-    type TelegramTransport,
-} from "./telegram/TelegramClient.ts";
-export {
-    escapeTelegramHtml,
-    markdownToTelegramHtml,
-} from "./telegram/TelegramFormatting.ts";
-export {
-    default as TelegramPoller,
-    type TelegramPollerOptions,
-} from "./telegram/TelegramPoller.ts";
-export {
-    openTelegramDatabase,
-    SqliteTelegramStateStore,
-    type BoundWorkspace,
-    type DmPreferenceRecord,
-    type TelegramMediaRecord,
-    type TelegramStateStore,
-    type TelegramTopicRecord,
-    type TranscriptSpoolRow,
-    type UpsertBoundWorkspaceInput,
-    type WorkspaceKind,
-} from "./telegram/TelegramStateStore.ts";
+} from "./chat/PlurnkBackend.ts";
 export {
     buildTranscriptRecord,
     default as TranscriptStore,
@@ -174,4 +170,36 @@ export {
     type TranscriptMediaEntry,
     type TranscriptRecord,
     type TranscriptStoreOptions,
-} from "./telegram/TranscriptStore.ts";
+} from "./chat/TranscriptStore.ts";
+export {
+    isValidWorkspaceId,
+    readConfig,
+    type Environment,
+    type GroupProposalPolicy,
+    type GroupWakePolicy,
+    type PlurnkbotConfig,
+    type PlurnkbotSecrets,
+    type TelegramTransportMode,
+} from "./Config.ts";
+export {
+    default as HttpError,
+    PROBLEM_TYPE_PREFIX,
+    type HttpErrorOptions,
+    type ProblemDetails,
+} from "./HttpError.ts";
+export {
+    buildChatMediaResourceUri,
+    buildPlurnkMcpResourceUri,
+    CHAT_MEDIA_URI_TEMPLATE,
+    DEFAULT_MCP_ALIAS,
+    default as PlurnkbotMcpServer,
+    MCP_ENDPOINT_PATH,
+    parseChatMediaResourceUri,
+    type PlurnkbotMcpServerOptions,
+} from "./mcp/PlurnkbotMcpServer.ts";
+export {
+    default as Plurnkbot,
+    type DiagnosticEvent,
+    type PlurnkbotOptions,
+    type PlurnkbotStartSummary,
+} from "./Plurnkbot.ts";

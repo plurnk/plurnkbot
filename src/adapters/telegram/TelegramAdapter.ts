@@ -1,0 +1,506 @@
+// {§plurnkbot-chat-bridge}
+// Telegram implementation of the engine-neutral ChatAdapter contract.
+// Encapsulates Telegram Bot API wire mapping, 64-byte callback_data compaction,
+// Privacy Mode join/role disclosures, and HKDF-verified webhook ingress.
+import { randomBytes } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type {
+    ChatAdapter,
+    ChatButtonGrid,
+    ChatCapabilities,
+    ChatCommand,
+    ChatCommandScope,
+    ChatDownloadedMedia,
+    ChatDownloadOptions,
+    ChatEditOptions,
+    ChatInboundEvent,
+    ChatInteractionAnswerOptions,
+    ChatJoinDisclosureContext,
+    ChatMediaItem,
+    ChatMemberRole,
+    ChatParticipant,
+    ChatRoomProfile,
+    ChatSendOptions,
+    ChatSentMessage,
+} from "../../chat/ChatAdapter.ts";
+import type ChatBridge from "../../chat/ChatBridge.ts";
+import type { IngestEventsResult } from "../../chat/ChatBridge.ts";
+import HttpError from "../../HttpError.ts";
+import {
+    extractTelegramUpdateId,
+    TELEGRAM_MAX_FILE_DOWNLOAD_BYTES,
+    type TelegramCommandScope,
+    type TelegramGroupProfile,
+    type TelegramInboundEvent,
+    type TelegramInlineKeyboard,
+    type TelegramMediaItem,
+    type TelegramParticipant,
+    type TelegramTransport,
+} from "./TelegramClient.ts";
+
+export const TELEGRAM_ENGINE = "telegram" as const;
+const MAX_CALLBACK_DATA_BYTES = 64;
+const MAX_CALLBACK_TOKENS = 512;
+const MAX_WEBHOOK_BODY_BYTES = 256 * 1024;
+const NUMERIC_ID_PATTERN = /^[0-9]+$/u;
+
+export interface TelegramAdapterOptions {
+    readonly telegram: TelegramTransport;
+    readonly botHandle: string;
+    readonly canReadAllGroupMessages?: boolean;
+}
+
+function toChatParticipant(participant: TelegramParticipant): ChatParticipant {
+    return {
+        engine: TELEGRAM_ENGINE,
+        userId: participant.tgid,
+        username: participant.username,
+        displayName: participant.displayName,
+        isBot: participant.isBot,
+    };
+}
+
+function toChatRoom(group: TelegramGroupProfile): ChatRoomProfile {
+    const cleanHandle =
+        typeof group.username === "string" && group.username.trim().length > 0
+            ? group.username.trim().replace(/^@+/u, "")
+            : null;
+    return {
+        engine: TELEGRAM_ENGINE,
+        roomId: group.chatId,
+        title: group.title,
+        handle: cleanHandle,
+        isPublic: cleanHandle !== null,
+    };
+}
+
+function toChatMedia(items: readonly TelegramMediaItem[] | undefined): readonly ChatMediaItem[] | undefined {
+    if (items === undefined || items.length === 0) return undefined;
+    return items.map((item) => ({
+        kind: item.kind,
+        mediaRef: item.fileId,
+        mimeType: item.mimeType,
+        fileName: item.fileName,
+        ...(item.sizeBytes !== undefined ? { sizeBytes: item.sizeBytes } : {}),
+        ...(item.durationSec !== undefined ? { durationSec: item.durationSec } : {}),
+        ...(item.width !== undefined ? { width: item.width } : {}),
+        ...(item.height !== undefined ? { height: item.height } : {}),
+    }));
+}
+
+function parseTelegramThreadId(threadId: string | undefined): number | undefined {
+    if (threadId === undefined) return undefined;
+    const parsed = Number(threadId);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function toTelegramCommandScope(scope: ChatCommandScope | undefined): TelegramCommandScope {
+    if (scope === "private") return { type: "all_private_chats" };
+    if (scope === "group") return { type: "all_group_chats" };
+    return { type: "default" };
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array | string);
+        total += buf.byteLength;
+        if (total > MAX_WEBHOOK_BODY_BYTES) {
+            throw new HttpError(
+                413,
+                "payload-too-large",
+                "Payload Too Large",
+                "Telegram webhook payload exceeds size limit.",
+            );
+        }
+        chunks.push(buf);
+    }
+    const raw = Buffer.concat(chunks).toString("utf8");
+    try {
+        return JSON.parse(raw) as unknown;
+    } catch (cause) {
+        throw new HttpError(
+            400,
+            "invalid-json",
+            "Bad Request",
+            "Telegram webhook body must be valid JSON.",
+            { cause },
+        );
+    }
+}
+
+function writeJson(res: ServerResponse, status: number, payload: unknown): void {
+    const body = `${JSON.stringify(payload)}\n`;
+    res.writeHead(status, {
+        "Cache-Control": "no-store",
+        "Content-Length": String(Buffer.byteLength(body, "utf8")),
+        "Content-Type": "application/json; charset=utf-8",
+        "X-Content-Type-Options": "nosniff",
+    });
+    res.end(body);
+}
+
+export default class TelegramAdapter implements ChatAdapter {
+    readonly engine = TELEGRAM_ENGINE;
+    readonly botHandle: string;
+    readonly capabilities: ChatCapabilities = Object.freeze({
+        reactions: true,
+        typing: true,
+        inlineButtons: true,
+        editMessage: true,
+        threads: true,
+        mediaDownload: true,
+        maxMediaBytes: TELEGRAM_MAX_FILE_DOWNLOAD_BYTES,
+    });
+
+    readonly #telegram: TelegramTransport;
+    readonly #callbackTokens = new Map<string, string>();
+    #canReadAllGroupMessages: boolean;
+
+    constructor(options: TelegramAdapterOptions) {
+        this.#telegram = options.telegram;
+        this.botHandle = options.botHandle.trim().replace(/^@+/u, "");
+        this.#canReadAllGroupMessages = options.canReadAllGroupMessages ?? true;
+    }
+
+    get transport(): TelegramTransport {
+        return this.#telegram;
+    }
+
+    setCanReadAllGroupMessages(canReadAll: boolean): void {
+        this.#canReadAllGroupMessages = canReadAll;
+    }
+
+    isValidMessageId(messageId: string): boolean {
+        return NUMERIC_ID_PATTERN.test(messageId);
+    }
+
+    async getMemberRole(roomId: string, userId: string): Promise<ChatMemberRole | null> {
+        return await this.#telegram.getChatMember(roomId, userId);
+    }
+
+    async listRoomAdmins(roomId: string): Promise<readonly ChatParticipant[]> {
+        const admins = await this.#telegram.listChatAdministrators(roomId);
+        return admins.map(toChatParticipant);
+    }
+
+    async sendMessage(
+        roomId: string,
+        text: string,
+        options: ChatSendOptions = {},
+    ): Promise<string | null> {
+        const threadId = parseTelegramThreadId(options.threadId);
+        const inlineKeyboard =
+            options.buttons !== undefined ? this.#toInlineKeyboard(options.buttons) : undefined;
+        return await this.#telegram.sendMessage(roomId, text, {
+            ...(options.format !== undefined ? { format: options.format } : {}),
+            ...(options.replyToMessageId !== undefined
+                ? { replyToMessageId: options.replyToMessageId }
+                : {}),
+            ...(threadId !== undefined ? { threadId } : {}),
+            ...(inlineKeyboard !== undefined ? { inlineKeyboard } : {}),
+        });
+    }
+
+    async sendDirectMessage(
+        userId: string,
+        text: string,
+        options: ChatSendOptions = {},
+    ): Promise<ChatSentMessage> {
+        const messageId = await this.sendMessage(userId, text, options);
+        return { roomId: userId, messageId };
+    }
+
+    async editMessage(
+        roomId: string,
+        messageId: string,
+        text: string,
+        options: ChatEditOptions = {},
+    ): Promise<void> {
+        if (this.#telegram.editMessageText === undefined) return;
+        const inlineKeyboard =
+            options.buttons !== undefined ? this.#toInlineKeyboard(options.buttons) : undefined;
+        await this.#telegram.editMessageText(roomId, messageId, text, {
+            ...(options.format !== undefined ? { format: options.format } : {}),
+            ...(inlineKeyboard !== undefined ? { inlineKeyboard } : {}),
+        });
+    }
+
+    async answerInteraction(
+        interactionId: string,
+        options?: ChatInteractionAnswerOptions,
+    ): Promise<void> {
+        await this.#telegram.answerCallbackQuery?.(interactionId, options);
+    }
+
+    async sendTyping(roomId: string, options?: { readonly threadId?: string }): Promise<void> {
+        const threadId = parseTelegramThreadId(options?.threadId);
+        await this.#telegram.sendChatAction(
+            roomId,
+            "typing",
+            threadId !== undefined ? { threadId } : undefined,
+        );
+    }
+
+    async react(roomId: string, messageId: string, emoji: string): Promise<void> {
+        await this.#telegram.setMessageReaction(roomId, messageId, emoji);
+    }
+
+    async downloadMedia(
+        mediaRef: string,
+        options?: ChatDownloadOptions,
+    ): Promise<ChatDownloadedMedia> {
+        if (this.#telegram.downloadFile === undefined) {
+            throw new Error("Telegram file download is unavailable on this transport.");
+        }
+        const downloaded = await this.#telegram.downloadFile(mediaRef, options);
+        return {
+            bytes: downloaded.bytes,
+            pathHint: downloaded.filePath,
+            sizeBytes: downloaded.sizeBytes,
+        };
+    }
+
+    async registerCommands(
+        commands: readonly ChatCommand[],
+        scope?: ChatCommandScope,
+    ): Promise<void> {
+        await this.#telegram.registerCommands?.(commands, toTelegramCommandScope(scope));
+    }
+
+    formatJoinDisclosure(context: ChatJoinDisclosureContext): string {
+        const webNote = context.webHomeUrl
+            ? ` Configure in the web UI at ${context.webHomeUrl}.`
+            : "";
+        const bindHint = context.discoverRemoteWorkspaces
+            ? " Tip: run /bind to link this group to an existing Plurnk workspace instead."
+            : "";
+        const hasFullVisibility = this.#canReadAllGroupMessages || context.botRole === "admin";
+        const wakeClause =
+            context.groupWake === "owners"
+                ? `wake only when the workspace owner mentions (@${context.botHandle}) or replies to me`
+                : `wake when mentioned (@${context.botHandle}) or replied to`;
+        const visibilityNote = hasFullVisibility
+            ? `I remember group messages in the room's session transcript and ${wakeClause}.`
+            : `Telegram Privacy Mode is enabled and I am a regular member, so I can only see /commands and direct replies to my messages (not untagged room messages or plain @${context.botHandle} mentions). Promote me to admin (no moderation permissions needed) or disable Privacy Mode in @BotFather for full room memory and @mentions.`;
+        return (
+            `@${context.botHandle} is linked to Plurnk workspace "${context.workspaceId}". ` +
+            `${visibilityNote}${bindHint}${webNote}`
+        );
+    }
+
+    formatBotRoleChangeNotice(
+        botHandle: string,
+        _previousRole: ChatMemberRole,
+        newRole: ChatMemberRole,
+    ): string | null {
+        if (this.#canReadAllGroupMessages) {
+            return null;
+        }
+        return newRole === "admin"
+            ? `@${botHandle} now has full group message visibility (admin role) — room messages are remembered in the transcript and @${botHandle} mentions work.`
+            : `@${botHandle} is now a regular member with Telegram Privacy Mode enabled — I can only see /commands and direct replies to my messages (not untagged messages or plain @${botHandle} mentions).`;
+    }
+
+    parseUpdate(payload: unknown): {
+        readonly eventId: string | null;
+        readonly events: readonly ChatInboundEvent[];
+    } {
+        const updateId = extractTelegramUpdateId(payload);
+        const rawEvents = this.#telegram.parseUpdate(payload);
+        const events = rawEvents.map((ev) => this.#convertEvent(ev));
+        return {
+            eventId: updateId !== null ? String(updateId) : null,
+            events,
+        };
+    }
+
+    async ingestUpdate(payload: unknown, bridge: ChatBridge): Promise<IngestEventsResult> {
+        const { eventId, events } = this.parseUpdate(payload);
+        return await bridge.ingestEvents(TELEGRAM_ENGINE, eventId, events);
+    }
+
+    async handleWebhook(
+        req: IncomingMessage,
+        res: ServerResponse,
+        bridge: ChatBridge,
+    ): Promise<void> {
+        const method = req.method ?? "GET";
+        if (method !== "POST") {
+            throw new HttpError(
+                405,
+                "method-not-allowed",
+                "Method Not Allowed",
+                `Method ${method} is not allowed on Telegram webhook endpoint.`,
+                { headers: { Allow: "POST" } },
+            );
+        }
+        const rawToken = req.headers["x-telegram-bot-api-secret-token"];
+        const suppliedToken = typeof rawToken === "string" ? rawToken : undefined;
+        this.#telegram.verifyWebhookSecret(suppliedToken);
+
+        const payload = await readJsonBody(req);
+        const result = await this.ingestUpdate(payload, bridge);
+        writeJson(res, 200, { ok: true, ...result });
+    }
+
+    #toInlineKeyboard(buttons: ChatButtonGrid): TelegramInlineKeyboard {
+        return buttons.map((row) =>
+            row.map((btn) => {
+                if ("url" in btn) {
+                    return { text: btn.text, url: btn.url };
+                }
+                return { text: btn.text, callbackData: this.#compactCallbackData(btn.callbackData) };
+            }),
+        );
+    }
+
+    #compactCallbackData(rawData: string): string {
+        if (Buffer.byteLength(rawData, "utf8") <= MAX_CALLBACK_DATA_BYTES) {
+            return rawData;
+        }
+        const colonIdx = rawData.indexOf(":");
+        const prefix = colonIdx > 0 && colonIdx <= 8 ? rawData.slice(0, colonIdx) : "cb";
+        const token = `${prefix}~${randomBytes(8).toString("base64url")}`;
+        this.#callbackTokens.delete(token);
+        this.#callbackTokens.set(token, rawData);
+        if (this.#callbackTokens.size > MAX_CALLBACK_TOKENS) {
+            const oldest = this.#callbackTokens.keys().next().value;
+            if (oldest !== undefined) {
+                this.#callbackTokens.delete(oldest);
+            }
+        }
+        return token;
+    }
+
+    #expandCallbackData(rawData: string): string {
+        const tildeIdx = rawData.indexOf("~");
+        if (tildeIdx > 0 && tildeIdx <= 8) {
+            const expanded = this.#callbackTokens.get(rawData);
+            if (expanded !== undefined) {
+                return expanded;
+            }
+            // Expired compacted token: preserve "<prefix>:" with empty value so ChatBridge reports expiry cleanly.
+            return `${rawData.slice(0, tildeIdx)}:`;
+        }
+        return rawData;
+    }
+
+    #convertEvent(event: TelegramInboundEvent): ChatInboundEvent {
+        switch (event.kind) {
+            case "bot_group_joined":
+                return {
+                    kind: "bot_room_joined",
+                    room: toChatRoom(event.group),
+                    actor: event.actor !== null ? toChatParticipant(event.actor) : null,
+                    ...(event.botRole !== undefined ? { botRole: event.botRole } : {}),
+                    ...(event.previousBotRole !== undefined
+                        ? { previousBotRole: event.previousBotRole }
+                        : {}),
+                };
+            case "bot_group_left":
+                return {
+                    kind: "bot_room_left",
+                    engine: TELEGRAM_ENGINE,
+                    roomId: event.chatId,
+                };
+            case "member_updated":
+                return {
+                    kind: "member_updated",
+                    room: toChatRoom(event.group),
+                    member: toChatParticipant(event.member),
+                    role: event.role,
+                };
+            case "group_migrated":
+                return {
+                    kind: "room_migrated",
+                    engine: TELEGRAM_ENGINE,
+                    oldRoomId: event.oldChatId,
+                    newRoomId: event.newChatId,
+                };
+            case "topic_updated":
+                return {
+                    kind: "topic_updated",
+                    room: toChatRoom(event.group),
+                    threadId: String(event.threadId),
+                    ...(event.title !== undefined ? { title: event.title } : {}),
+                    ...(event.closed !== undefined ? { closed: event.closed } : {}),
+                };
+            case "group_message": {
+                const media = toChatMedia(event.media);
+                const replyToMedia = toChatMedia(event.replyToMedia);
+                return {
+                    kind: "room_message",
+                    room: toChatRoom(event.group),
+                    sender: toChatParticipant(event.sender),
+                    messageId: event.messageId,
+                    threadId: event.threadId !== null ? String(event.threadId) : null,
+                    topicTitle: event.topicTitle,
+                    replyToMessageId: event.replyToMessageId,
+                    ...(event.replyToSender !== undefined
+                        ? {
+                              replyToSender:
+                                  event.replyToSender !== null
+                                      ? toChatParticipant(event.replyToSender)
+                                      : null,
+                          }
+                        : {}),
+                    dateSec: event.dateSec,
+                    rawText: event.rawText,
+                    isMention: event.isMention,
+                    isReplyToBot: event.isReplyToBot,
+                    isCommand: event.isCommand,
+                    promptText: event.promptText,
+                    ...(media !== undefined ? { media } : {}),
+                    ...(replyToMedia !== undefined ? { replyToMedia } : {}),
+                };
+            }
+            case "direct_message": {
+                const media = toChatMedia(event.media);
+                const replyToMedia = toChatMedia(event.replyToMedia);
+                return {
+                    kind: "direct_message",
+                    engine: TELEGRAM_ENGINE,
+                    roomId: event.chatId,
+                    sender: toChatParticipant(event.sender),
+                    messageId: event.messageId,
+                    ...(event.replyToMessageId !== undefined
+                        ? { replyToMessageId: event.replyToMessageId }
+                        : {}),
+                    ...(event.replyToSender !== undefined
+                        ? {
+                              replyToSender:
+                                  event.replyToSender !== null
+                                      ? toChatParticipant(event.replyToSender)
+                                      : null,
+                          }
+                        : {}),
+                    dateSec: event.dateSec,
+                    text: event.text,
+                    ...(media !== undefined ? { media } : {}),
+                    ...(replyToMedia !== undefined ? { replyToMedia } : {}),
+                };
+            }
+            case "callback_query": {
+                const cleanHandle =
+                    typeof event.chatUsername === "string" && event.chatUsername.trim().length > 0
+                        ? event.chatUsername.trim().replace(/^@+/u, "")
+                        : null;
+                return {
+                    kind: "interaction",
+                    engine: TELEGRAM_ENGINE,
+                    interactionId: event.callbackQueryId,
+                    actor: toChatParticipant(event.from),
+                    roomId: event.chatId,
+                    isDirectMessage: event.chatId !== null && event.chatId === event.from.tgid,
+                    roomHandle: cleanHandle,
+                    isPublicRoom: cleanHandle !== null,
+                    messageId: event.messageId,
+                    threadId: event.threadId !== null ? String(event.threadId) : null,
+                    data: this.#expandCallbackData(event.data),
+                };
+            }
+        }
+    }
+}

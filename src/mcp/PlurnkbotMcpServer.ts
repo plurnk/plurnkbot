@@ -1,28 +1,25 @@
-// {§plurnkbot-telegram-bridge} {§plurnkbot-mcp}
+// {§plurnkbot-chat-bridge} {§plurnkbot-mcp}
 // Loopback-only, workspace-scoped Streamable HTTP MCP server (/mcp) authenticating Plurnk
-// via PlurnkBackend and strictly binding every Telegram action to X-Plurnk-Workspace / X-Plurnk-Session.
+// via PlurnkBackend and strictly binding every chat action to X-Plurnk-Workspace / X-Plurnk-Session.
 import type { IncomingMessage, ServerResponse } from "node:http";
-import HttpError from "../HttpError.ts";
+import {
+    DEFAULT_MAX_MEDIA_BYTES,
+    isTextMediaMimeType,
+    type ChatAdapter,
+    type ChatEngine,
+} from "../chat/ChatAdapter.ts";
 import {
     DM_SESSION_NAME,
     GROUP_SESSION_NAME,
     isGroupSessionName,
     threadIdFromSessionName,
-} from "../telegram/TelegramBridge.ts";
-import {
-    DEFAULT_MAX_MEDIA_BYTES,
-    isTextMediaMimeType,
-    type TelegramTransport,
-} from "../telegram/TelegramClient.ts";
-import type {
-    BoundWorkspace,
-    TelegramMediaRecord,
-    TelegramStateStore,
-} from "../telegram/TelegramStateStore.ts";
+} from "../chat/ChatBridge.ts";
+import type { BoundWorkspace, ChatMediaRecord, ChatStateStore } from "../chat/ChatStateStore.ts";
+import HttpError from "../HttpError.ts";
 
 export const MCP_ENDPOINT_PATH = "/mcp";
 export const DEFAULT_MCP_ALIAS = "plurnkbot";
-export const TELEGRAM_MEDIA_URI_TEMPLATE = "telegram://media/{messageId}";
+export const CHAT_MEDIA_URI_TEMPLATE = "chat://media/{messageId}";
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 const MAX_MCP_BODY_BYTES = 128 * 1024;
 const MAX_LISTED_MEDIA_RESOURCES = 50;
@@ -30,20 +27,21 @@ const LOOPBACK_REMOTE_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1
 
 const RESOURCE_TEMPLATES = Object.freeze([
     {
-        uriTemplate: TELEGRAM_MEDIA_URI_TEMPLATE,
-        name: "telegram-media",
-        title: "Telegram chat media attachment",
+        uriTemplate: CHAT_MEDIA_URI_TEMPLATE,
+        name: "chat-media",
+        title: "Chat media attachment",
         description:
-            "Lazily fetch a photo, voice note, audio clip, PDF, or document from the Telegram chat bound to this workspace by message ID.",
+            "Lazily fetch a photo, voice note, audio clip, PDF, or document from the chat bound to this workspace by message ID.",
     },
 ]);
 
-export function buildTelegramMediaResourceUri(messageId: string, fileName?: string): string {
+export function buildChatMediaResourceUri(messageId: string, fileName?: string): string {
+    const encodedId = encodeURIComponent(messageId.trim());
     const cleanName = typeof fileName === "string" ? fileName.trim() : "";
     if (cleanName.length === 0) {
-        return `telegram://media/${messageId}`;
+        return `chat://media/${encodedId}`;
     }
-    return `telegram://media/${messageId}/${encodeURIComponent(cleanName)}`;
+    return `chat://media/${encodedId}/${encodeURIComponent(cleanName)}`;
 }
 
 export function buildPlurnkMcpResourceUri(mcpAlias: string, resourceUri: string): string {
@@ -51,25 +49,45 @@ export function buildPlurnkMcpResourceUri(mcpAlias: string, resourceUri: string)
     return `${cleanAlias}:///resources/${encodeURIComponent(resourceUri)}`;
 }
 
-export function parseTelegramMediaResourceUri(
+function isSafeOpaqueSegment(segment: string): boolean {
+    if (
+        segment.length === 0 ||
+        segment.length > 255 ||
+        segment === "." ||
+        segment === ".." ||
+        segment.includes("/") ||
+        segment.includes("\\")
+    ) {
+        return false;
+    }
+    for (let i = 0; i < segment.length; i += 1) {
+        const code = segment.charCodeAt(i);
+        if (code <= 0x1f || code === 0x7f) return false;
+    }
+    return true;
+}
+
+export function parseChatMediaResourceUri(
     uri: string,
 ): { readonly messageId: string; readonly fileName: string | null } | null {
-    const match = /^telegram:\/\/media\/([0-9]+)(?:\/([^/?#]+))?$/u.exec(uri.trim());
+    const match = /^chat:\/\/media\/([^/?#]+)(?:\/([^/?#]+))?$/u.exec(uri.trim());
     if (!match) {
         return null;
     }
-    const messageId = match[1];
+    let messageId: string;
+    try {
+        messageId = decodeURIComponent(match[1]).trim();
+    } catch {
+        return null;
+    }
+    if (!isSafeOpaqueSegment(messageId) || messageId.length > 128) {
+        return null;
+    }
     let fileName: string | null = null;
     if (match[2] !== undefined) {
         try {
             const decoded = decodeURIComponent(match[2]).trim();
-            if (
-                decoded.length === 0 ||
-                decoded === "." ||
-                decoded === ".." ||
-                decoded.includes("/") ||
-                decoded.includes("\\")
-            ) {
+            if (!isSafeOpaqueSegment(decoded)) {
                 return null;
             }
             fileName = decoded;
@@ -84,7 +102,7 @@ const TOOL_DEFINITIONS = Object.freeze([
     {
         name: "send_message",
         description:
-            "Send an unsolicited or proactive message to the Telegram group or private chat bound to this Plurnk workspace (ordinary turn replies already deliver automatically via plurnk.done).",
+            "Send an unsolicited or proactive message to the group room or private chat bound to this Plurnk workspace (ordinary turn replies already deliver automatically via plurnk.done).",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -99,8 +117,9 @@ const TOOL_DEFINITIONS = Object.freeze([
                 text: { type: "string", minLength: 1, description: "Message text to send." },
                 replyToMessageId: {
                     type: "string",
-                    pattern: "^[0-9]+$",
-                    description: "Optional Telegram message ID to reply to.",
+                    minLength: 1,
+                    maxLength: 128,
+                    description: "Optional chat message ID to reply to.",
                 },
             },
         },
@@ -108,7 +127,7 @@ const TOOL_DEFINITIONS = Object.freeze([
     {
         name: "react",
         description:
-            "Set an emoji reaction on a message in the Telegram chat bound to this workspace.",
+            "Set an emoji reaction on a message in the chat room bound to this workspace.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -122,8 +141,9 @@ const TOOL_DEFINITIONS = Object.freeze([
             properties: {
                 messageId: {
                     type: "string",
-                    pattern: "^[0-9]+$",
-                    description: "Telegram message ID to react to.",
+                    minLength: 1,
+                    maxLength: 128,
+                    description: "Chat message ID to react to.",
                 },
                 emoji: { type: "string", minLength: 1, description: "Emoji reaction." },
             },
@@ -132,7 +152,7 @@ const TOOL_DEFINITIONS = Object.freeze([
     {
         name: "room_info",
         description:
-            "Inspect metadata and active administrators for the Telegram chat bound to this workspace.",
+            "Inspect metadata and active administrators for the chat room bound to this workspace.",
         annotations: {
             readOnlyHint: true,
             destructiveHint: false,
@@ -148,9 +168,14 @@ const TOOL_DEFINITIONS = Object.freeze([
 ]);
 
 export interface PlurnkbotMcpServerOptions {
-    readonly store: TelegramStateStore;
+    readonly store: ChatStateStore;
     readonly authenticateToken: (token: string) => Promise<string | null>;
-    readonly telegram: TelegramTransport | null;
+    readonly adapter?: ChatAdapter | null;
+    readonly adapters?: readonly ChatAdapter[];
+    readonly resolveOwnerChatUserId?: (
+        ownerId: string,
+        engine: ChatEngine,
+    ) => Promise<string | null>;
     readonly maxMediaBytes?: number;
     readonly onGroupMessageSent?: (
         workspace: BoundWorkspace,
@@ -231,18 +256,32 @@ function toolResult(payload: unknown, isError = false): Record<string, unknown> 
 }
 
 export default class PlurnkbotMcpServer {
-    readonly #store: TelegramStateStore;
+    readonly #store: ChatStateStore;
     readonly #authenticateToken: PlurnkbotMcpServerOptions["authenticateToken"];
-    readonly #telegram: TelegramTransport | null;
+    readonly #adapters = new Map<ChatEngine, ChatAdapter>();
+    readonly #defaultAdapter: ChatAdapter | null;
+    readonly #resolveOwnerChatUserId: PlurnkbotMcpServerOptions["resolveOwnerChatUserId"];
     readonly #maxMediaBytes: number;
     readonly #onGroupMessageSent: PlurnkbotMcpServerOptions["onGroupMessageSent"];
 
     constructor(options: PlurnkbotMcpServerOptions) {
         this.#store = options.store;
         this.#authenticateToken = options.authenticateToken;
-        this.#telegram = options.telegram;
+        if (options.adapter !== undefined && options.adapter !== null) {
+            this.#adapters.set(options.adapter.engine, options.adapter);
+        }
+        for (const candidate of options.adapters ?? []) {
+            this.#adapters.set(candidate.engine, candidate);
+        }
+        this.#defaultAdapter =
+            options.adapter ?? options.adapters?.[0] ?? null;
+        this.#resolveOwnerChatUserId = options.resolveOwnerChatUserId;
         this.#maxMediaBytes = options.maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
         this.#onGroupMessageSent = options.onGroupMessageSent;
+    }
+
+    #adapterFor(engine: ChatEngine): ChatAdapter | null {
+        return this.#adapters.get(engine) ?? this.#defaultAdapter;
     }
 
     async handleRoute(
@@ -273,7 +312,7 @@ export default class PlurnkbotMcpServer {
             );
         }
 
-        const ownerTgid = await this.#authenticateRequest(req);
+        const ownerId = await this.#authenticateRequest(req);
         const rawWorkspace = req.headers["x-plurnk-workspace"];
         const workspaceId = typeof rawWorkspace === "string" ? rawWorkspace.trim() : "";
         if (workspaceId.length === 0) {
@@ -337,7 +376,7 @@ export default class PlurnkbotMcpServer {
         }
 
         if (rpcMethod === "resources/list") {
-            const resources = await this.#listResources(ownerTgid, workspaceId);
+            const resources = await this.#listResources(ownerId, workspaceId);
             writeJson(res, 200, {
                 jsonrpc: "2.0",
                 id,
@@ -347,7 +386,7 @@ export default class PlurnkbotMcpServer {
         }
 
         if (rpcMethod === "resources/read") {
-            const outcome = await this.#readResource(ownerTgid, workspaceId, rpc.params);
+            const outcome = await this.#readResource(ownerId, workspaceId, rpc.params);
             writeJson(
                 res,
                 200,
@@ -359,7 +398,7 @@ export default class PlurnkbotMcpServer {
         }
 
         if (rpcMethod === "tools/call") {
-            const workspace = await this.#store.getWorkspaceByOwnerAndId(ownerTgid, workspaceId);
+            const workspace = await this.#store.getWorkspaceByOwnerAndId(ownerId, workspaceId);
             if (workspace === null) {
                 writeJson(res, 200, {
                     jsonrpc: "2.0",
@@ -392,7 +431,7 @@ export default class PlurnkbotMcpServer {
                         ? requestedSession
                         : GROUP_SESSION_NAME
                     : (requestedSession ?? DM_SESSION_NAME);
-            const result = await this.#invokeTool(ownerTgid, workspace, sessionName, rpc.params);
+            const result = await this.#invokeTool(ownerId, workspace, sessionName, rpc.params);
             writeJson(res, 200, { jsonrpc: "2.0", id, result });
             return true;
         }
@@ -410,15 +449,15 @@ export default class PlurnkbotMcpServer {
         if (token === null) {
             throw new HttpError(401, "unauthorized-mcp", "Unauthorized", "Missing bearer token.");
         }
-        const ownerTgid = await this.#authenticateToken(token);
-        if (ownerTgid === null) {
+        const ownerId = await this.#authenticateToken(token);
+        if (ownerId === null) {
             throw new HttpError(401, "unauthorized-mcp", "Unauthorized", "Invalid bearer token.");
         }
-        return ownerTgid;
+        return ownerId;
     }
 
     async #invokeTool(
-        ownerTgid: string,
+        ownerId: string,
         workspace: BoundWorkspace,
         sessionName: string,
         rawParams: unknown,
@@ -427,17 +466,18 @@ export default class PlurnkbotMcpServer {
             return toolResult({ error: "invalid-params", detail: "Tool name is required." }, true);
         }
         const args = isRecord(rawParams.arguments) ? rawParams.arguments : {};
-        const targetChatId =
-            workspace.kind === "group" ? (workspace.active ? workspace.chatId : null) : ownerTgid;
+        const adapter = this.#adapterFor(workspace.engine);
+        const targetRoomId =
+            workspace.kind === "group" ? (workspace.active ? workspace.roomId : null) : null;
         const threadId = workspace.kind === "group" ? threadIdFromSessionName(sessionName) : null;
 
         if (rawParams.name === "room_info") {
             const admins =
                 workspace.kind === "group" &&
                 workspace.active &&
-                workspace.chatId !== null &&
-                this.#telegram !== null
-                    ? await this.#telegram.listChatAdministrators(workspace.chatId)
+                workspace.roomId !== null &&
+                adapter !== null
+                    ? await adapter.listRoomAdmins(workspace.roomId)
                     : [];
             const topicRow =
                 threadId !== null ? await this.#store.getTopic(workspace.id, threadId) : null;
@@ -445,32 +485,37 @@ export default class PlurnkbotMcpServer {
                 workspaceId: workspace.workspaceId,
                 label: workspace.label,
                 kind: workspace.kind,
+                engine: workspace.engine,
                 active: workspace.active,
-                chatId: targetChatId,
+                roomId: targetRoomId,
                 sessionName,
                 ...(threadId !== null ? { threadId } : {}),
                 ...(topicRow !== null
                     ? { topicTitle: topicRow.title, topicClosed: topicRow.closed }
                     : {}),
                 admins: admins.map((a) => ({
-                    tgid: a.tgid,
+                    userId: a.userId,
                     username: a.username,
                     displayName: a.displayName,
                 })),
             });
         }
 
-        if (this.#telegram === null) {
+        if (adapter === null) {
             return toolResult(
-                { error: "telegram-unconfigured", detail: "Telegram bot is not configured." },
+                {
+                    error: "adapter-unconfigured",
+                    detail: `Chat adapter '${workspace.engine}' is not configured.`,
+                },
                 true,
             );
         }
-        if (targetChatId === null) {
+
+        if (workspace.kind === "group" && targetRoomId === null) {
             return toolResult(
                 {
                     error: "chat-inactive",
-                    detail: `Workspace '${workspace.workspaceId}' is not linked to an active Telegram chat.`,
+                    detail: `Workspace '${workspace.workspaceId}' is not linked to an active chat room.`,
                 },
                 true,
             );
@@ -481,15 +526,44 @@ export default class PlurnkbotMcpServer {
             if (text.length === 0) {
                 return toolResult({ error: "invalid-params", detail: "text must be non-empty." }, true);
             }
+            const rawReply =
+                typeof args.replyToMessageId === "string" ? args.replyToMessageId.trim() : "";
             const replyToMessageId =
-                typeof args.replyToMessageId === "string" && /^\d+$/u.test(args.replyToMessageId)
-                    ? args.replyToMessageId
+                rawReply.length > 0 && (adapter.isValidMessageId?.(rawReply) ?? true)
+                    ? rawReply
                     : undefined;
-            const sentMessageId = await this.#telegram.sendMessage(targetChatId, text, {
-                format: "markdown",
-                ...(replyToMessageId === undefined ? {} : { replyToMessageId }),
-                ...(threadId === null ? {} : { threadId }),
-            });
+
+            let deliveredRoomId: string;
+            let sentMessageId: string | null;
+            if (workspace.kind === "group" && targetRoomId !== null) {
+                deliveredRoomId = targetRoomId;
+                sentMessageId = await adapter.sendMessage(targetRoomId, text, {
+                    format: "markdown",
+                    ...(replyToMessageId === undefined ? {} : { replyToMessageId }),
+                    ...(threadId === null ? {} : { threadId }),
+                });
+            } else {
+                const ownerUserId =
+                    this.#resolveOwnerChatUserId !== undefined
+                        ? await this.#resolveOwnerChatUserId(ownerId, adapter.engine)
+                        : ownerId;
+                if (ownerUserId === null) {
+                    return toolResult(
+                        {
+                            error: "owner-unreachable",
+                            detail: `No ${adapter.engine} account is linked for this owner.`,
+                        },
+                        true,
+                    );
+                }
+                const sent = await adapter.sendDirectMessage(ownerUserId, text, {
+                    format: "markdown",
+                    ...(replyToMessageId === undefined ? {} : { replyToMessageId }),
+                });
+                deliveredRoomId = sent.roomId;
+                sentMessageId = sent.messageId;
+            }
+
             if (workspace.kind === "group" && this.#onGroupMessageSent !== undefined) {
                 try {
                     await this.#onGroupMessageSent(
@@ -501,33 +575,62 @@ export default class PlurnkbotMcpServer {
                         sessionName,
                     );
                 } catch {
-                    // Best-effort transcript capture; Telegram delivery already succeeded.
+                    // Best-effort transcript capture; chat delivery already succeeded.
                 }
             }
             return toolResult({
                 ok: true,
                 workspaceId: workspace.workspaceId,
+                engine: workspace.engine,
                 sessionName,
-                chatId: targetChatId,
+                roomId: deliveredRoomId,
                 ...(threadId === null ? {} : { threadId }),
                 ...(sentMessageId === null ? {} : { messageId: sentMessageId }),
             });
         }
 
         if (rawParams.name === "react") {
-            const messageId = typeof args.messageId === "string" ? args.messageId.trim() : "";
-            const emoji = typeof args.emoji === "string" ? args.emoji.trim() : "";
-            if (!/^\d+$/u.test(messageId) || emoji.length === 0) {
+            if (adapter.react === undefined) {
                 return toolResult(
-                    { error: "invalid-params", detail: "Numeric messageId and emoji are required." },
+                    {
+                        error: "unsupported-capability",
+                        detail: `Chat adapter '${adapter.engine}' does not support message reactions.`,
+                    },
                     true,
                 );
             }
-            await this.#telegram.setMessageReaction(targetChatId, messageId, emoji);
+            const messageId = typeof args.messageId === "string" ? args.messageId.trim() : "";
+            const emoji = typeof args.emoji === "string" ? args.emoji.trim() : "";
+            if (
+                messageId.length === 0 ||
+                emoji.length === 0 ||
+                (adapter.isValidMessageId !== undefined && !adapter.isValidMessageId(messageId))
+            ) {
+                return toolResult(
+                    { error: "invalid-params", detail: "Valid messageId and emoji are required." },
+                    true,
+                );
+            }
+            let reactRoomId = targetRoomId;
+            if (reactRoomId === null) {
+                const ownerUserId =
+                    this.#resolveOwnerChatUserId !== undefined
+                        ? await this.#resolveOwnerChatUserId(ownerId, adapter.engine)
+                        : ownerId;
+                reactRoomId = ownerUserId;
+            }
+            if (reactRoomId === null) {
+                return toolResult(
+                    { error: "chat-inactive", detail: "No active chat target for reaction." },
+                    true,
+                );
+            }
+            await adapter.react(reactRoomId, messageId, emoji);
             return toolResult({
                 ok: true,
                 workspaceId: workspace.workspaceId,
-                chatId: targetChatId,
+                engine: workspace.engine,
+                roomId: reactRoomId,
                 messageId,
                 emoji,
             });
@@ -537,25 +640,22 @@ export default class PlurnkbotMcpServer {
     }
 
     async #listResources(
-        ownerTgid: string,
+        ownerId: string,
         workspaceId: string,
     ): Promise<readonly Record<string, unknown>[]> {
-        if (this.#store.listTelegramMedia === undefined) {
+        if (this.#store.listChatMedia === undefined) {
             return [];
         }
-        const workspace = await this.#store.getWorkspaceByOwnerAndId(ownerTgid, workspaceId);
+        const workspace = await this.#store.getWorkspaceByOwnerAndId(ownerId, workspaceId);
         if (workspace === null || (workspace.kind === "group" && !workspace.active)) {
             return [];
         }
-        const records = await this.#store.listTelegramMedia(
-            workspace.id,
-            MAX_LISTED_MEDIA_RESOURCES,
-        );
+        const records = await this.#store.listChatMedia(workspace.id, MAX_LISTED_MEDIA_RESOURCES);
         return records.map((record) => this.#formatResourceMetadata(record));
     }
 
-    #formatResourceMetadata(record: TelegramMediaRecord): Record<string, unknown> {
-        const uri = buildTelegramMediaResourceUri(record.messageId, record.fileName);
+    #formatResourceMetadata(record: ChatMediaRecord): Record<string, unknown> {
+        const uri = buildChatMediaResourceUri(record.messageId, record.fileName);
         const parts: string[] = [record.kind];
         if (record.durationSec !== null) {
             parts.push(`${record.durationSec}s`);
@@ -566,7 +666,7 @@ export default class PlurnkbotMcpServer {
         return {
             uri,
             name: record.fileName,
-            title: `Telegram #${record.messageId} (${record.kind})`,
+            title: `Chat #${record.messageId} (${record.kind})`,
             description: `Message #${record.messageId} attachment (${parts.join(", ")}).`,
             mimeType: record.mimeType,
             ...(record.sizeBytes !== null ? { size: record.sizeBytes } : {}),
@@ -574,7 +674,7 @@ export default class PlurnkbotMcpServer {
     }
 
     async #readResource(
-        ownerTgid: string,
+        ownerId: string,
         workspaceId: string,
         rawParams: unknown,
     ): Promise<
@@ -585,17 +685,17 @@ export default class PlurnkbotMcpServer {
             return { error: { code: -32602, message: "Resource 'uri' string is required." } };
         }
         const uri = rawParams.uri.trim();
-        const parsed = parseTelegramMediaResourceUri(uri);
+        const parsed = parseChatMediaResourceUri(uri);
         if (parsed === null) {
             return {
                 error: {
                     code: -32602,
-                    message: `Unsupported Telegram media resource URI '${uri}'.`,
+                    message: `Unsupported chat media resource URI '${uri}'.`,
                 },
             };
         }
 
-        const workspace = await this.#store.getWorkspaceByOwnerAndId(ownerTgid, workspaceId);
+        const workspace = await this.#store.getWorkspaceByOwnerAndId(ownerId, workspaceId);
         if (workspace === null) {
             return {
                 error: {
@@ -608,25 +708,25 @@ export default class PlurnkbotMcpServer {
             return {
                 error: {
                     code: -32002,
-                    message: `Workspace '${workspaceId}' is not linked to an active Telegram chat.`,
+                    message: `Workspace '${workspaceId}' is not linked to an active chat room.`,
                 },
             };
         }
-        if (this.#store.getTelegramMedia === undefined) {
+        if (this.#store.getChatMedia === undefined) {
             return {
                 error: {
                     code: -32002,
-                    message: "Telegram media indexing is not enabled on this state store.",
+                    message: "Chat media indexing is not enabled on this state store.",
                 },
             };
         }
 
-        const record = await this.#store.getTelegramMedia(workspace.id, parsed.messageId);
+        const record = await this.#store.getChatMedia(workspace.id, parsed.messageId);
         if (record === null) {
             return {
                 error: {
                     code: -32002,
-                    message: `No Telegram media recorded for message #${parsed.messageId} in workspace '${workspaceId}'.`,
+                    message: `No chat media recorded for message #${parsed.messageId} in workspace '${workspaceId}'.`,
                 },
             };
         }
@@ -634,21 +734,22 @@ export default class PlurnkbotMcpServer {
             return {
                 error: {
                     code: -32000,
-                    message: `Telegram media #${record.messageId} (${record.sizeBytes} bytes) exceeds limit of ${this.#maxMediaBytes} bytes.`,
+                    message: `Chat media #${record.messageId} (${record.sizeBytes} bytes) exceeds limit of ${this.#maxMediaBytes} bytes.`,
                 },
             };
         }
-        if (this.#telegram === null || this.#telegram.downloadFile === undefined) {
+        const adapter = this.#adapterFor(workspace.engine);
+        if (adapter === null || adapter.downloadMedia === undefined) {
             return {
                 error: {
                     code: -32000,
-                    message: "Telegram file download is unavailable on this transport.",
+                    message: "Media download is unavailable on this chat adapter.",
                 },
             };
         }
 
         try {
-            const downloaded = await this.#telegram.downloadFile(record.fileId, {
+            const downloaded = await adapter.downloadMedia(record.mediaRef, {
                 maxBytes: this.#maxMediaBytes,
             });
             const content = isTextMediaMimeType(record.mimeType)
@@ -664,8 +765,7 @@ export default class PlurnkbotMcpServer {
                   };
             return { result: { contents: [content] } };
         } catch (error) {
-            const detail =
-                error instanceof Error ? error.message : "Telegram media download failed.";
+            const detail = error instanceof Error ? error.message : "Chat media download failed.";
             return { error: { code: -32000, message: detail } };
         }
     }

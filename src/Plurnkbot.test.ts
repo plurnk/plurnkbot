@@ -10,7 +10,7 @@ import type {
     EntryAppendRequest,
     PromptSessionReceipt,
     PromptSessionRequest,
-} from "./telegram/PlurnkAcpBridge.ts";
+} from "./chat/PlurnkAcpBridge.ts";
 
 class StubAcpBridge implements AcpBridgePort {
     readonly prompts: PromptSessionRequest[] = [];
@@ -131,7 +131,7 @@ describe("{§plurnkbot-runner} Standalone Plurnkbot polling lifecycle and getMe 
         }
 
         assert.equal(acpBridge.prompts[0].text, "hello from polling");
-        assert.equal(acpBridge.prompts[0].ownerTgid, "1001");
+        assert.equal(acpBridge.prompts[0].ownerId, "1001");
         assert.ok(apiCalls.some((c) => c.method === "getMe"));
         assert.ok(apiCalls.some((c) => c.method === "deleteWebhook"));
         assert.ok(apiCalls.some((c) => c.method === "getUpdates" && c.body.offset === 501));

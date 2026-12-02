@@ -1,5 +1,5 @@
-// {§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam}
-// ACP v2 + /notifications SSE bridge connecting Telegram chats to one or more plurnk-service daemons
+// {§plurnkbot-chat-bridge} {§plurnkbot-backend-seam}
+// ACP v2 + /notifications SSE bridge connecting chat adapters to one or more plurnk-service daemons
 // with optional bearer authentication, live workspace/session discovery, and inline proposal gating.
 import { randomBytes } from "node:crypto";
 import { createHttpStream } from "@agentclientprotocol/sdk/experimental/http-client";
@@ -23,7 +23,7 @@ import NotificationsClient, {
     type NotificationsSnapshotPayload,
     type SessionRepliedPayload,
 } from "./NotificationsClient.ts";
-import { isTextMediaMimeType } from "./TelegramClient.ts";
+import { isTextMediaMimeType } from "./ChatAdapter.ts";
 
 const MAX_TRACKED_LOOPS_PER_TARGET = 256;
 const MAX_DELIVERED_REPLIES_PER_TARGET = 512;
@@ -35,7 +35,7 @@ export interface ExteriorActorPayload {
 }
 
 export interface PlurnkTargetCoords {
-    readonly ownerTgid: string;
+    readonly ownerId: string;
     readonly origin: string;
     readonly getAuthToken?: () => Promise<string | null>;
 }
@@ -109,7 +109,7 @@ export interface ListSessionsRequest extends PlurnkTargetCoords {
 }
 
 export interface AgentReplyEvent {
-    readonly ownerTgid: string;
+    readonly ownerId: string;
     readonly workspaceId: string;
     readonly sessionName: string;
     readonly text: string;
@@ -119,7 +119,7 @@ export interface AgentReplyEvent {
 
 export interface AgentProposalRequest {
     readonly requestId: string;
-    readonly ownerTgid: string;
+    readonly ownerId: string;
     readonly workspaceId: string;
     readonly sessionName: string;
     readonly title: string;
@@ -142,7 +142,7 @@ export type AgentElicitationRequest =
     | {
           readonly kind: "form";
           readonly requestId: string;
-          readonly ownerTgid: string;
+          readonly ownerId: string;
           readonly workspaceId: string;
           readonly sessionName: string;
           readonly message: string;
@@ -158,7 +158,7 @@ export type AgentElicitationRequest =
     | {
           readonly kind: "url";
           readonly requestId: string;
-          readonly ownerTgid: string;
+          readonly ownerId: string;
           readonly workspaceId: string;
           readonly sessionName: string;
           readonly elicitationId: string;
@@ -171,7 +171,7 @@ export type AgentElicitationRequest =
       };
 
 export interface AgentLoopStateEvent {
-    readonly ownerTgid: string;
+    readonly ownerId: string;
     readonly workspaceId: string;
     readonly sessionName: string;
     readonly state: "started" | "terminated";
@@ -217,17 +217,17 @@ export interface AcpBridgePort {
     ): Promise<ServiceStorageStatus | null>;
     reclaimStorage?(target: PlurnkTargetCoords): Promise<ServiceStorageReclaimResult | null>;
     connectOwner?(target: PlurnkTargetCoords): Promise<void>;
-    stopOwner(ownerTgid: string): Promise<void>;
+    stopOwner(ownerId: string): Promise<void>;
     stopAll(): Promise<void>;
 }
 
 export interface PlurnkAcpBridgeOptions {
-    readonly getAuthToken?: (ownerTgid: string) => Promise<string | null>;
+    readonly getAuthToken?: (ownerId: string) => Promise<string | null>;
     readonly onReply: (reply: AgentReplyEvent) => Promise<void> | void;
     readonly onProposal?: (proposal: AgentProposalRequest) => Promise<void> | void;
     readonly onElicitation?: (elicitation: AgentElicitationRequest) => Promise<void> | void;
     readonly onLoopState?: (event: AgentLoopStateEvent) => void;
-    readonly onError?: (ownerTgid: string, stage: string, error: unknown) => void;
+    readonly onError?: (ownerId: string, stage: string, error: unknown) => void;
     readonly fetchImpl?: typeof globalThis.fetch;
     readonly initialReconnectMs?: number;
     readonly maxReconnectMs?: number;
@@ -245,11 +245,26 @@ function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-const TELEGRAM_PROMPT_MESSAGE_ID_PATTERN = /^(?:tg|dm)--?[0-9]+-([0-9]+)$/u;
+const CHAT_PROMPT_MESSAGE_ID_PATTERN = /^(?:chat|dm):[^:]+:[^:]+:([^:]+)$/u;
 
-function parseTelegramReplyMessageId(rawMessageId: string): string | undefined {
-    const match = TELEGRAM_PROMPT_MESSAGE_ID_PATTERN.exec(rawMessageId.trim());
-    return match?.[1];
+export function buildPromptMessageId(
+    scope: "chat" | "dm",
+    engine: string,
+    roomId: string,
+    messageId: string,
+): string {
+    return `${scope}:${encodeURIComponent(engine)}:${encodeURIComponent(roomId)}:${encodeURIComponent(messageId)}`;
+}
+
+function parsePromptReplyMessageId(rawMessageId: string): string | undefined {
+    const match = CHAT_PROMPT_MESSAGE_ID_PATTERN.exec(rawMessageId.trim());
+    if (match === null) return undefined;
+    try {
+        const decoded = decodeURIComponent(match[1]);
+        return decoded.length > 0 ? decoded : undefined;
+    } catch {
+        return undefined;
+    }
 }
 
 function isSafeHttpsUrl(rawUrl: string): boolean {
@@ -384,7 +399,7 @@ function parseServiceStorageStatus(raw: unknown): ServiceStorageStatus | null {
 }
 
 class ServiceConnection {
-    readonly #ownerTgid: string;
+    readonly #ownerId: string;
     readonly #origin: string;
     readonly #getAuthToken: (() => Promise<string | null>) | undefined;
     readonly #fetchImpl: typeof globalThis.fetch;
@@ -413,12 +428,12 @@ class ServiceConnection {
     #stopped = false;
 
     constructor(
-        ownerTgid: string,
+        ownerId: string,
         origin: string,
         getAuthToken: (() => Promise<string | null>) | undefined,
         options: PlurnkAcpBridgeOptions,
     ) {
-        this.#ownerTgid = ownerTgid;
+        this.#ownerId = ownerId;
         this.#origin = origin.replace(/\/+$/u, "");
         this.#getAuthToken = getAuthToken;
         this.#fetchImpl = options.fetchImpl ?? globalThis.fetch;
@@ -443,14 +458,14 @@ class ServiceConnection {
             },
             onResync: async () => {
                 await this.refreshCatalog().catch((err: unknown) => {
-                    this.#onError?.(this.#ownerTgid, "catalog-resync", err);
+                    this.#onError?.(this.#ownerId, "catalog-resync", err);
                 });
             },
             onEvent: async (envelope) => {
                 await this.#handleNotification(envelope);
             },
             onError: (error) => {
-                this.#onError?.(this.#ownerTgid, "notifications", error);
+                this.#onError?.(this.#ownerId, "notifications", error);
             },
         });
         this.#notifications.start();
@@ -487,7 +502,7 @@ class ServiceConnection {
                 });
             } else if (attachment.kind === "audio" && attachment.uri === undefined) {
                 // ACP AudioContent omits `uri`, causing plurnk-acp to stage extensionless `name: "audio"`.
-                // URI-bearing Telegram audio intentionally falls through to `resource` below so `voice.ogg`
+                // URI-bearing chat audio intentionally falls through to `resource` below so `voice.ogg`
                 // filename/extension and target provenance are preserved identically on MessageResource.
                 promptBlocks.push({
                     type: "audio",
@@ -497,7 +512,7 @@ class ServiceConnection {
             } else {
                 const uri =
                     attachment.uri ??
-                    `telegram://attachment/${encodeURIComponent(attachment.name)}`;
+                    `chat://attachment/${encodeURIComponent(attachment.name)}`;
                 promptBlocks.push({
                     type: "resource",
                     resource: isTextMediaMimeType(attachment.mimeType)
@@ -946,7 +961,7 @@ class ServiceConnection {
 
     async #getConnection(): Promise<ClientConnection> {
         if (this.#stopped) {
-            throw new Error(`PlurnkAcpBridge for ${this.#ownerTgid} has been stopped.`);
+            throw new Error(`PlurnkAcpBridge for ${this.#ownerId} has been stopped.`);
         }
         if (this.#connection !== null && !this.#connection.signal.aborted) {
             return this.#connection;
@@ -1083,7 +1098,7 @@ class ServiceConnection {
 
                         const proposal: AgentProposalRequest = {
                             requestId,
-                            ownerTgid: this.#ownerTgid,
+                            ownerId: this.#ownerId,
                             workspaceId: resolvedSession.workspaceName,
                             sessionName: resolvedSession.sessionName,
                             title:
@@ -1117,7 +1132,7 @@ class ServiceConnection {
                         };
 
                         void Promise.resolve(onProposal(proposal)).catch((error: unknown) => {
-                            this.#onError?.(this.#ownerTgid, "proposal-delivery", error);
+                            this.#onError?.(this.#ownerId, "proposal-delivery", error);
                             if (settled) return;
                             settled = true;
                             cleanup();
@@ -1229,7 +1244,7 @@ class ServiceConnection {
                                 const elicitation: AgentElicitationRequest = {
                                     kind: "url",
                                     requestId,
-                                    ownerTgid: this.#ownerTgid,
+                                    ownerId: this.#ownerId,
                                     workspaceId: resolvedSession.workspaceName,
                                     sessionName: resolvedSession.sessionName,
                                     elicitationId,
@@ -1262,7 +1277,7 @@ class ServiceConnection {
                                 void Promise.resolve(onElicitation(elicitation)).catch(
                                     (error: unknown) => {
                                         this.#onError?.(
-                                            this.#ownerTgid,
+                                            this.#ownerId,
                                             "elicitation-delivery",
                                             error,
                                         );
@@ -1331,7 +1346,7 @@ class ServiceConnection {
                             const elicitation: AgentElicitationRequest = {
                                 kind: "form",
                                 requestId,
-                                ownerTgid: this.#ownerTgid,
+                                ownerId: this.#ownerId,
                                 workspaceId: resolvedSession.workspaceName,
                                 sessionName: resolvedSession.sessionName,
                                 message,
@@ -1369,7 +1384,7 @@ class ServiceConnection {
 
                             void Promise.resolve(onElicitation(elicitation)).catch(
                                 (error: unknown) => {
-                                    this.#onError?.(this.#ownerTgid, "elicitation-delivery", error);
+                                    this.#onError?.(this.#ownerId, "elicitation-delivery", error);
                                     if (settled) return;
                                     settled = true;
                                     cleanup();
@@ -1395,7 +1410,7 @@ class ServiceConnection {
         }
         if (this.#stopped) {
             conn.close();
-            throw new Error(`PlurnkAcpBridge for ${this.#ownerTgid} stopped during initialization.`);
+            throw new Error(`PlurnkAcpBridge for ${this.#ownerId} stopped during initialization.`);
         }
         this.#connection = conn;
         void conn.closed.finally(() => {
@@ -1550,7 +1565,7 @@ class ServiceConnection {
             const replyToMessageId = this.#loopReplyTargets.get(replyKey);
             try {
                 await this.#onReply({
-                    ownerTgid: this.#ownerTgid,
+                    ownerId: this.#ownerId,
                     workspaceId: workspaceName,
                     sessionName,
                     text,
@@ -1558,7 +1573,7 @@ class ServiceConnection {
                     ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
                 });
             } catch (error) {
-                this.#onError?.(this.#ownerTgid, "reply-delivery", error);
+                this.#onError?.(this.#ownerId, "reply-delivery", error);
             }
             return;
         }
@@ -1587,7 +1602,7 @@ class ServiceConnection {
             }
             if (workspaceName !== undefined && rawSessionName !== undefined) {
                 this.#onLoopState?.({
-                    ownerTgid: this.#ownerTgid,
+                    ownerId: this.#ownerId,
                     workspaceId: workspaceName,
                     sessionName: rawSessionName,
                     state: envelope.event === "loop/started" ? "started" : "terminated",
@@ -1648,7 +1663,7 @@ class ServiceConnection {
             const chosen = exact ?? (coord !== null ? res.entries[0] : undefined);
             return extractLogEntryReply(chosen);
         } catch (error) {
-            this.#onError?.(this.#ownerTgid, "reply-read", error);
+            this.#onError?.(this.#ownerId, "reply-read", error);
             return null;
         }
     }
@@ -1728,7 +1743,7 @@ class ServiceConnection {
         );
         try {
             await this.#onReply({
-                ownerTgid: this.#ownerTgid,
+                ownerId: this.#ownerId,
                 workspaceId: workspaceName,
                 sessionName,
                 text,
@@ -1736,7 +1751,7 @@ class ServiceConnection {
                 ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
             });
         } catch (error) {
-            this.#onError?.(this.#ownerTgid, "reply-delivery", error);
+            this.#onError?.(this.#ownerId, "reply-delivery", error);
         }
     }
 
@@ -1764,7 +1779,7 @@ class ServiceConnection {
             if (mapped !== undefined) {
                 return mapped;
             }
-            const parsed = parseTelegramReplyMessageId(msgId);
+            const parsed = parsePromptReplyMessageId(msgId);
             if (parsed !== undefined) {
                 return parsed;
             }
@@ -1931,33 +1946,33 @@ export default class PlurnkAcpBridge implements AcpBridgePort {
 
     async #getOrCreateConnection(target: PlurnkTargetCoords): Promise<ServiceConnection> {
         const normalizedOrigin = target.origin.replace(/\/+$/u, "");
-        let conn = this.#connections.get(target.ownerTgid);
+        let conn = this.#connections.get(target.ownerId);
         if (conn !== undefined && conn.origin !== normalizedOrigin) {
             await conn.stop();
-            this.#connections.delete(target.ownerTgid);
+            this.#connections.delete(target.ownerId);
             conn = undefined;
         }
         if (conn === undefined) {
             const authFn =
                 target.getAuthToken ??
                 (this.#options.getAuthToken !== undefined
-                    ? () => this.#options.getAuthToken!(target.ownerTgid)
+                    ? () => this.#options.getAuthToken!(target.ownerId)
                     : undefined);
             conn = new ServiceConnection(
-                target.ownerTgid,
+                target.ownerId,
                 normalizedOrigin,
                 authFn,
                 this.#options,
             );
-            this.#connections.set(target.ownerTgid, conn);
+            this.#connections.set(target.ownerId, conn);
         }
         return conn;
     }
 
-    async stopOwner(ownerTgid: string): Promise<void> {
-        const conn = this.#connections.get(ownerTgid);
+    async stopOwner(ownerId: string): Promise<void> {
+        const conn = this.#connections.get(ownerId);
         if (conn === undefined) return;
-        this.#connections.delete(ownerTgid);
+        this.#connections.delete(ownerId);
         await conn.stop();
     }
 

@@ -1,15 +1,15 @@
-// {§plurnkbot-telegram-bridge}
+// {§plurnkbot-chat-bridge}
 // Telegram Bot HTTP API client with HKDF-verified webhooks, getUpdates long-polling,
 // full-chat message parsing (Privacy Mode OFF), mention/reply/command wake detection,
 // reactions, inline keyboards, HTML formatting, and 4,096-char chunking.
 import { hkdfSync, timingSafeEqual } from "node:crypto";
-import HttpError from "../HttpError.ts";
+import { DEFAULT_MAX_MEDIA_BYTES } from "../../chat/ChatAdapter.ts";
+import HttpError from "../../HttpError.ts";
 import { markdownToTelegramHtml } from "./TelegramFormatting.ts";
 
 export const TELEGRAM_WEBHOOK_PATH = "/webhooks/telegram";
 export const TELEGRAM_MAX_MESSAGE_LENGTH = 4096;
 export const TELEGRAM_MAX_FILE_DOWNLOAD_BYTES = 20 * 1024 * 1024;
-export const DEFAULT_MAX_MEDIA_BYTES = 10 * 1024 * 1024;
 const TELEGRAM_MARKDOWN_CHUNK_LENGTH = 3400;
 
 const TELEGRAM_ALLOWED_UPDATES = Object.freeze([
@@ -496,27 +496,6 @@ const MIME_EXTENSION_MAP: Readonly<Record<string, string>> = Object.freeze({
     "text/csv": ".csv",
     "application/xml": ".xml",
 });
-
-export function isTextMediaMimeType(mimeType: string): boolean {
-    const essence = (mimeType.split(";", 1)[0] ?? "").trim().toLowerCase();
-    return (
-        essence.startsWith("text/") ||
-        essence === "application/json" ||
-        essence === "application/jsonl" ||
-        essence === "application/x-ndjson" ||
-        essence === "application/xml"
-    );
-}
-
-export function isSupportedMediaMimeType(mimeType: string): boolean {
-    const essence = (mimeType.split(";", 1)[0] ?? "").trim().toLowerCase();
-    return (
-        essence.startsWith("image/") ||
-        essence.startsWith("audio/") ||
-        essence === "application/pdf" ||
-        isTextMediaMimeType(essence)
-    );
-}
 
 function normalizeMimeType(raw: unknown): string | null {
     if (typeof raw !== "string") return null;

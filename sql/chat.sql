@@ -1,114 +1,127 @@
 -- PREP: upsertWorkspace
 INSERT INTO workspaces (
-    owner_tgid,
+    owner_id,
     workspace_id,
     label,
     kind,
-    chat_id,
+    engine,
+    room_id,
     active
 )
 VALUES (
-    $ownerTgid,
+    $ownerId,
     $workspaceId,
     $label,
     $kind,
-    $chatId,
+    $engine,
+    $roomId,
     $active
 )
-ON CONFLICT(owner_tgid, workspace_id) DO UPDATE SET
+ON CONFLICT(owner_id, workspace_id) DO UPDATE SET
     label = excluded.label,
     kind = excluded.kind,
-    chat_id = COALESCE(excluded.chat_id, workspaces.chat_id),
+    engine = excluded.engine,
+    room_id = COALESCE(excluded.room_id, workspaces.room_id),
     active = excluded.active,
     updated_at = datetime('now')
 RETURNING
     id,
-    owner_tgid,
+    owner_id,
     workspace_id,
     label,
     kind,
-    chat_id,
+    engine,
+    room_id,
     active,
     last_hoovered_at;
 
--- PREP: getWorkspaceByChatId
+-- PREP: getWorkspaceByRoom
 SELECT
     id,
-    owner_tgid,
+    owner_id,
     workspace_id,
     label,
     kind,
-    chat_id,
+    engine,
+    room_id,
     active,
     last_hoovered_at
 FROM workspaces
-WHERE chat_id = $chatId;
+WHERE engine = $engine
+  AND room_id = $roomId;
 
 -- PREP: getWorkspaceByOwnerAndId
 SELECT
     id,
-    owner_tgid,
+    owner_id,
     workspace_id,
     label,
     kind,
-    chat_id,
+    engine,
+    room_id,
     active,
     last_hoovered_at
 FROM workspaces
-WHERE owner_tgid = $ownerTgid
+WHERE owner_id = $ownerId
   AND workspace_id = $workspaceId;
 
 -- PREP: listWorkspacesByOwner
 SELECT
     id,
-    owner_tgid,
+    owner_id,
     workspace_id,
     label,
     kind,
-    chat_id,
+    engine,
+    room_id,
     active,
     last_hoovered_at
 FROM workspaces
-WHERE owner_tgid = $ownerTgid
+WHERE owner_id = $ownerId
 ORDER BY active DESC, kind ASC, id ASC;
 
--- PREP: deactivateWorkspaceByChatId
+-- PREP: deactivateWorkspaceByRoom
 UPDATE workspaces
 SET
     active = 0,
     updated_at = datetime('now')
-WHERE chat_id = $chatId
+WHERE engine = $engine
+  AND room_id = $roomId
 RETURNING
     id,
-    owner_tgid,
+    owner_id,
     workspace_id,
     label,
     kind,
-    chat_id,
+    engine,
+    room_id,
     active,
     last_hoovered_at;
 
--- PREP: detachChatIdFromWorkspace
+-- PREP: detachRoomFromWorkspace
 UPDATE workspaces
 SET
-    chat_id = NULL,
+    room_id = NULL,
     active = 0,
     updated_at = datetime('now')
-WHERE chat_id = $chatId;
+WHERE engine = $engine
+  AND room_id = $roomId;
 
--- PREP: migrateWorkspaceChatId
+-- PREP: migrateWorkspaceRoom
 UPDATE workspaces
 SET
-    chat_id = $newChatId,
+    room_id = $newRoomId,
     updated_at = datetime('now')
-WHERE chat_id = $oldChatId
+WHERE engine = $engine
+  AND room_id = $oldRoomId
 RETURNING
     id,
-    owner_tgid,
+    owner_id,
     workspace_id,
     label,
     kind,
-    chat_id,
+    engine,
+    room_id,
     active,
     last_hoovered_at;
 
@@ -121,20 +134,25 @@ WHERE id = $id;
 
 -- PREP: setDmActiveWorkspace
 INSERT INTO dm_preferences (
-    owner_tgid,
+    owner_id,
     active_workspace_id,
     active_session_name
 )
 VALUES (
-    $ownerTgid,
+    $ownerId,
     $activeWorkspaceId,
     'dm'
 )
-ON CONFLICT(owner_tgid) DO UPDATE SET
+ON CONFLICT(owner_id) DO UPDATE SET
     active_workspace_id = excluded.active_workspace_id,
+    active_session_name = CASE
+        WHEN dm_preferences.active_workspace_id = excluded.active_workspace_id
+            THEN dm_preferences.active_session_name
+        ELSE 'dm'
+    END,
     updated_at = datetime('now')
 RETURNING
-    owner_tgid,
+    owner_id,
     active_workspace_id,
     active_session_name;
 
@@ -143,19 +161,19 @@ UPDATE dm_preferences
 SET
     active_session_name = $activeSessionName,
     updated_at = datetime('now')
-WHERE owner_tgid = $ownerTgid
+WHERE owner_id = $ownerId
 RETURNING
-    owner_tgid,
+    owner_id,
     active_workspace_id,
     active_session_name;
 
 -- PREP: getDmPreferenceByOwner
 SELECT
-    owner_tgid,
+    owner_id,
     active_workspace_id,
     active_session_name
 FROM dm_preferences
-WHERE owner_tgid = $ownerTgid;
+WHERE owner_id = $ownerId;
 
 -- PREP: insertTranscriptSpool
 INSERT INTO transcript_spool (
@@ -217,8 +235,8 @@ WHERE workspace_id = $workspaceId
       LIMIT $maxRows
   );
 
--- PREP: upsertTelegramTopic
-INSERT INTO telegram_topics (
+-- PREP: upsertChatTopic
+INSERT INTO chat_topics (
     workspace_id,
     thread_id,
     title,
@@ -240,8 +258,8 @@ RETURNING
     title,
     closed;
 
--- PREP: updateTelegramTopicClosed
-UPDATE telegram_topics
+-- PREP: updateChatTopicClosed
+UPDATE chat_topics
 SET
     closed = $closed,
     updated_at = datetime('now')
@@ -253,42 +271,46 @@ RETURNING
     title,
     closed;
 
--- PREP: getTelegramTopic
+-- PREP: getChatTopic
 SELECT
     workspace_id,
     thread_id,
     title,
     closed
-FROM telegram_topics
+FROM chat_topics
 WHERE workspace_id = $workspaceId
   AND thread_id = $threadId;
 
--- PREP: recordTelegramUpdate
-INSERT OR IGNORE INTO telegram_updates (
-    update_id,
+-- PREP: recordChatEvent
+INSERT OR IGNORE INTO chat_events (
+    engine,
+    event_id,
     received_at
 )
 VALUES (
-    $updateId,
+    $engine,
+    $eventId,
     $receivedAt
 )
-RETURNING update_id;
+RETURNING event_id;
 
--- PREP: trimTelegramUpdates
-DELETE FROM telegram_updates
-WHERE update_id NOT IN (
-    SELECT update_id
-    FROM telegram_updates
-    ORDER BY update_id DESC
-    LIMIT $maxRows
-);
+-- PREP: trimChatEvents
+DELETE FROM chat_events
+WHERE engine = $engine
+  AND event_id NOT IN (
+      SELECT event_id
+      FROM chat_events
+      WHERE engine = $engine
+      ORDER BY received_at DESC, event_id DESC
+      LIMIT $maxRows
+  );
 
--- PREP: upsertTelegramMedia
-INSERT INTO telegram_media (
+-- PREP: upsertChatMedia
+INSERT INTO chat_media (
     workspace_id,
     message_id,
     session_name,
-    file_id,
+    media_ref,
     kind,
     mime_type,
     file_name,
@@ -299,7 +321,7 @@ VALUES (
     $workspaceId,
     $messageId,
     $sessionName,
-    $fileId,
+    $mediaRef,
     $kind,
     $mimeType,
     $fileName,
@@ -308,7 +330,7 @@ VALUES (
 )
 ON CONFLICT(workspace_id, message_id) DO UPDATE SET
     session_name = excluded.session_name,
-    file_id = excluded.file_id,
+    media_ref = excluded.media_ref,
     kind = excluded.kind,
     mime_type = excluded.mime_type,
     file_name = excluded.file_name,
@@ -319,7 +341,7 @@ RETURNING
     workspace_id,
     message_id,
     session_name,
-    file_id,
+    media_ref,
     kind,
     mime_type,
     file_name,
@@ -327,46 +349,46 @@ RETURNING
     duration_sec,
     created_at;
 
--- PREP: getTelegramMedia
+-- PREP: getChatMedia
 SELECT
     workspace_id,
     message_id,
     session_name,
-    file_id,
+    media_ref,
     kind,
     mime_type,
     file_name,
     size_bytes,
     duration_sec,
     created_at
-FROM telegram_media
+FROM chat_media
 WHERE workspace_id = $workspaceId
   AND message_id = $messageId;
 
--- PREP: listTelegramMedia
+-- PREP: listChatMedia
 SELECT
     workspace_id,
     message_id,
     session_name,
-    file_id,
+    media_ref,
     kind,
     mime_type,
     file_name,
     size_bytes,
     duration_sec,
     created_at
-FROM telegram_media
+FROM chat_media
 WHERE workspace_id = $workspaceId
-ORDER BY created_at DESC, CAST(message_id AS INTEGER) DESC
+ORDER BY created_at DESC, rowid DESC
 LIMIT $limit;
 
--- PREP: trimTelegramMedia
-DELETE FROM telegram_media
+-- PREP: trimChatMedia
+DELETE FROM chat_media
 WHERE workspace_id = $workspaceId
   AND message_id NOT IN (
       SELECT message_id
-      FROM telegram_media
+      FROM chat_media
       WHERE workspace_id = $workspaceId
-      ORDER BY created_at DESC, CAST(message_id AS INTEGER) DESC
+      ORDER BY created_at DESC, rowid DESC
       LIMIT $maxRows
   );

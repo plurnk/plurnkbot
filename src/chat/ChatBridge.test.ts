@@ -1,8 +1,36 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import TelegramAdapter, { TELEGRAM_ENGINE } from "../adapters/telegram/TelegramAdapter.ts";
+import TelegramClient, {
+    chunkTelegramMessage,
+    deriveTelegramWebhookSecret,
+    TELEGRAM_WEBHOOK_PATH,
+    type TelegramCallbackAnswerOptions,
+    type TelegramChatActionOptions,
+    type TelegramChatRole,
+    type TelegramDownloadedFile,
+    type TelegramDownloadOptions,
+    type TelegramEditOptions,
+    type TelegramInboundEvent,
+    type TelegramParticipant,
+    type TelegramSendOptions,
+    type TelegramTransport,
+} from "../adapters/telegram/TelegramClient.ts";
 import { readConfig } from "../Config.ts";
 import HttpError from "../HttpError.ts";
 import Plurnkbot from "../Plurnkbot.ts";
+import type { ChatParticipant } from "./ChatAdapter.ts";
+import ChatBridge, {
+    defaultDmWorkspaceId,
+    deriveGroupWorkspaceId,
+    DM_SESSION_NAME,
+    GROUP_SESSION_NAME,
+    sessionNameForThread,
+    slugifyWorkspaceSegment,
+    threadIdFromSessionName,
+    workspaceIdForRoom,
+} from "./ChatBridge.ts";
+import { SqliteChatStateStore } from "./ChatStateStore.ts";
 import {
     buildNotificationsUrl,
     extractLogEntryReply,
@@ -25,32 +53,6 @@ import type {
     RemoteWorkspaceSummary,
 } from "./PlurnkAcpBridge.ts";
 import { buildWebSessionUrl, SingleServiceBackend } from "./PlurnkBackend.ts";
-import TelegramBridge, {
-    defaultDmWorkspaceId,
-    deriveGroupWorkspaceId,
-    DM_SESSION_NAME,
-    GROUP_SESSION_NAME,
-    sessionNameForThread,
-    slugifyWorkspaceSegment,
-    threadIdFromSessionName,
-    workspaceIdForGroup,
-} from "./TelegramBridge.ts";
-import TelegramClient, {
-    chunkTelegramMessage,
-    deriveTelegramWebhookSecret,
-    TELEGRAM_WEBHOOK_PATH,
-    type TelegramCallbackAnswerOptions,
-    type TelegramChatActionOptions,
-    type TelegramChatRole,
-    type TelegramDownloadedFile,
-    type TelegramDownloadOptions,
-    type TelegramEditOptions,
-    type TelegramInboundEvent,
-    type TelegramParticipant,
-    type TelegramSendOptions,
-    type TelegramTransport,
-} from "./TelegramClient.ts";
-import { SqliteTelegramStateStore } from "./TelegramStateStore.ts";
 import { formatTranscriptRecord, transcriptEntryUri } from "./TranscriptStore.ts";
 
 class MockTelegramTransport implements TelegramTransport {
@@ -218,8 +220,8 @@ class RecordingAcpBridge implements AcpBridgePort {
     async stopAll(): Promise<void> {}
 }
 
-describe("{§plurnkbot-telegram-bridge} Telegram client, SSE parser, and transcript helpers", () => {
-    it("{§plurnkbot-telegram-bridge} verifies HKDF webhook secrets, registers allowed_updates, chunks messages, and builds web URLs", async () => {
+describe("{§plurnkbot-chat-bridge} Telegram client, SSE parser, opaque thread mapping, and transcript helpers", () => {
+    it("{§plurnkbot-chat-bridge} verifies HKDF webhook secrets, registers allowed_updates, chunks messages, and maps threads & web URLs", async () => {
         const secret = deriveTelegramWebhookSecret("123456:SECRET_TOKEN", "https://bot.example.com");
         assert.equal(secret.length, 43);
 
@@ -259,10 +261,15 @@ describe("{§plurnkbot-telegram-bridge} Telegram client, SSE parser, and transcr
             assert.ok(chunk.length <= 4096);
         }
 
+        // Lossless threadId <-> sessionName mapping for both numeric and opaque string thread IDs
         assert.equal(sessionNameForThread(null), GROUP_SESSION_NAME);
-        assert.equal(sessionNameForThread(42), "topic-42");
-        assert.equal(threadIdFromSessionName("topic-42"), 42);
+        assert.equal(sessionNameForThread("42"), "topic-42");
+        assert.equal(threadIdFromSessionName("topic-42"), "42");
         assert.equal(threadIdFromSessionName("chat"), null);
+        const opaqueSession = sessionNameForThread("$thread_root:example.org");
+        assert.match(opaqueSession, /^topic-u_[A-Za-z0-9_-]+$/u);
+        assert.equal(threadIdFromSessionName(opaqueSession), "$thread_root:example.org");
+
         assert.equal(
             buildWebSessionUrl("https://bot.example.com/", "plurnkbot", "topic-42"),
             "https://bot.example.com/~/plurnkbot#topic-42",
@@ -298,23 +305,16 @@ describe("{§plurnkbot-telegram-bridge} Telegram client, SSE parser, and transcr
             deriveGroupWorkspaceId("plurnkdevbot", "🚀🔥", "-5152762948"),
             "plurnkdevbot_5152762948",
         );
-        const veryLongBase = deriveGroupWorkspaceId(
-            "plurnkdevbot",
-            "a".repeat(90),
-            "-100",
-        );
+        const veryLongBase = deriveGroupWorkspaceId("plurnkdevbot", "a".repeat(90), "-100");
         assert.equal(veryLongBase.length, 63);
-        const veryLongDisambiguated = deriveGroupWorkspaceId(
-            "plurnkdevbot",
-            "a".repeat(90),
-            "-101",
-            [veryLongBase],
-        );
+        const veryLongDisambiguated = deriveGroupWorkspaceId("plurnkdevbot", "a".repeat(90), "-101", [
+            veryLongBase,
+        ]);
         assert.ok(veryLongDisambiguated.length <= 63);
         assert.ok(veryLongDisambiguated.endsWith("_2"));
     });
 
-    it("{§plurnkbot-telegram-bridge} builds Watch-plane notifications URL, parses snapshot/replied frames, and extracts full log replies", () => {
+    it("{§plurnkbot-chat-bridge} builds Watch-plane notifications URL, parses snapshot/replied frames, and extracts full log replies", () => {
         const url = new URL(buildNotificationsUrl("http://127.0.0.1:1066"));
         assert.equal(url.pathname, "/notifications");
         assert.deepEqual(url.searchParams.getAll("event"), [...SUBSCRIBED_NOTIFICATION_EVENTS]);
@@ -338,7 +338,9 @@ describe("{§plurnkbot-telegram-bridge} Telegram client, SSE parser, and transcr
                 reason: "initial",
                 epoch: "ep-1",
                 latestId: 12,
-                workspaces: [{ id: 7, name: "plurnkbot", projectRoot: "/srv/bot", projectLabel: "bot" }],
+                workspaces: [
+                    { id: 7, name: "plurnkbot", projectRoot: "/srv/bot", projectLabel: "bot" },
+                ],
                 sessions: [{ workspaceId: 7, id: 3, name: "chat" }],
                 omitted: 0,
             },
@@ -418,20 +420,35 @@ describe("{§plurnkbot-telegram-bridge} Telegram client, SSE parser, and transcr
             formatTranscriptRecord({
                 messageId: "55",
                 dateSec: 1_700_000_000,
-                sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+                sender: {
+                    engine: TELEGRAM_ENGINE,
+                    userId: "1001",
+                    username: "alice",
+                    displayName: "Alice",
+                    isBot: false,
+                },
                 text: "hello group",
             }),
         ) as { id: string; actor: string; handle: string; text: string };
         assert.equal(rec.id, "55");
         assert.equal(rec.actor, "1001");
         assert.equal(rec.handle, "alice");
-        assert.equal(transcriptEntryUri("2026-11-27", "topic-42"), "session://topic-42/transcript/2026-11-27.jsonl");
+        assert.equal(
+            transcriptEntryUri("2026-11-27", "topic-42"),
+            "session://topic-42/transcript/2026-11-27.jsonl",
+        );
         const replyRec = JSON.parse(
             formatTranscriptRecord({
                 messageId: "56",
                 replyToMessageId: "55",
                 dateSec: 1_700_000_005,
-                sender: { tgid: "2002", username: "bob", displayName: "Bob", isBot: false },
+                sender: {
+                    engine: TELEGRAM_ENGINE,
+                    userId: "2002",
+                    username: "bob",
+                    displayName: "Bob",
+                    isBot: false,
+                },
                 text: "line1\nline2",
             }),
         ) as { id: string; replyTo: string; text: string };
@@ -441,31 +458,54 @@ describe("{§plurnkbot-telegram-bridge} Telegram client, SSE parser, and transcr
     });
 });
 
-describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user owner auth, live /workspaces, /bind, /sessions, and webhook lifecycle", () => {
-    it("{§plurnkbot-telegram-bridge} refuses strangers, discovers live workspaces, binds groups via /bind, and switches DM sessions via /sessions", async (t) => {
-        const store = await SqliteTelegramStateStore.open(":memory:");
+describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner auth, live /workspaces, /bind, /sessions, and webhook lifecycle", () => {
+    it("{§plurnkbot-chat-bridge} refuses strangers, discovers live workspaces, binds rooms via /bind, and switches DM sessions via /sessions", async (t) => {
+        const store = await SqliteChatStateStore.open(":memory:");
         t.after(() => store.close());
 
         const telegram = new MockTelegramTransport();
+        const adapter = new TelegramAdapter({ telegram, botHandle: "plurnkbot" });
         const acpBridge = new RecordingAcpBridge();
         const backend = new SingleServiceBackend({
             plurnkUrl: "http://127.0.0.1:1066",
-            ownerTgids: ["1001"],
+            ownerIds: ["1001"],
             publicUrl: "https://plurnk.example.com",
         });
-        const bridge = new TelegramBridge({
+        const bridge = new ChatBridge({
             botHandle: "plurnkbot",
             store,
             backend,
-            telegram,
+            adapter,
             acpBridge,
         });
+
+        const alice: ChatParticipant = {
+            engine: TELEGRAM_ENGINE,
+            userId: "1001",
+            username: "alice",
+            displayName: "Alice",
+            isBot: false,
+        };
+        const bob: ChatParticipant = {
+            engine: TELEGRAM_ENGINE,
+            userId: "2002",
+            username: "bob",
+            displayName: "Bob",
+            isBot: false,
+        };
 
         // 1. Unauthorized stranger DM is refused and never prompts Plurnk
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "9999",
-            sender: { tgid: "9999", username: "stranger", displayName: "Stranger", isBot: false },
+            engine: TELEGRAM_ENGINE,
+            roomId: "9999",
+            sender: {
+                engine: TELEGRAM_ENGINE,
+                userId: "9999",
+                username: "stranger",
+                displayName: "Stranger",
+                isBot: false,
+            },
             messageId: "1",
             dateSec: 1_700_000_000,
             text: "hello",
@@ -476,8 +516,9 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         // 2. Owner runs /workspaces -> discovers live remote workspaces from Plurnk!
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
-            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
+            sender: alice,
             messageId: "2",
             dateSec: 1_700_000_005,
             text: "/workspaces",
@@ -486,27 +527,34 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         assert.match(wsMsg.text, /plurnkbot/u);
         assert.match(wsMsg.text, /notes/u);
         assert.ok(
-            wsMsg.options?.inlineKeyboard?.flat().some((b) => "callbackData" in b && b.callbackData === "ws:notes"),
+            wsMsg.options?.inlineKeyboard
+                ?.flat()
+                .some((b) => "callbackData" in b && b.callbackData === "ws:notes"),
         );
 
         // 3. Owner runs /sessions and taps #main inline button
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
-            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
+            sender: alice,
             messageId: "3",
             dateSec: 1_700_000_010,
             text: "/sessions",
         });
         const sessMsg = telegram.sent.at(-1)!;
         assert.ok(
-            sessMsg.options?.inlineKeyboard?.flat().some((b) => "callbackData" in b && b.callbackData === "sess:main"),
+            sessMsg.options?.inlineKeyboard
+                ?.flat()
+                .some((b) => "callbackData" in b && b.callbackData === "sess:main"),
         );
         await bridge.processEvent({
-            kind: "callback_query",
-            callbackQueryId: "cb-sess-1",
-            from: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
-            chatId: "1001",
+            kind: "interaction",
+            engine: TELEGRAM_ENGINE,
+            interactionId: "cb-sess-1",
+            actor: alice,
+            roomId: "1001",
+            isDirectMessage: true,
             messageId: sessMsg.messageId,
             threadId: null,
             data: "sess:main",
@@ -516,8 +564,9 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         // 4. DM prompt now routes directly to plurnkbot#main with origin http://127.0.0.1:1066
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
-            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
+            sender: alice,
             messageId: "4",
             dateSec: 1_700_000_015,
             text: "Check status",
@@ -530,7 +579,7 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
 
         // Reply on plurnkbot#main routes straight back to owner DM!
         await bridge.deliverAcpReply({
-            ownerTgid: "1001",
+            ownerId: "1001",
             workspaceId: "plurnkbot",
             sessionName: "main",
             text: "Everything is green.",
@@ -540,12 +589,13 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         assert.equal(telegram.sent.at(-1)?.chatId, "1001");
         assert.equal(telegram.sent.at(-1)?.text, "Everything is green.");
 
-        // 5. /bind in an unlinked group (bot added while offline!) opens inline picker & binds directly to "notes"
+        // 5. /bind in an unlinked room (bot added while offline!) opens inline picker & binds directly to "notes"
         telegram.roles.set("-100555:1001", "admin");
+        const notesRoom = { engine: TELEGRAM_ENGINE, roomId: "-100555", title: "My Notes Group" };
         await bridge.processEvent({
-            kind: "group_message",
-            group: { chatId: "-100555", title: "My Notes Group" },
-            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            kind: "room_message",
+            room: notesRoom,
+            sender: alice,
             messageId: "10",
             threadId: null,
             topicTitle: null,
@@ -559,28 +609,32 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         });
         const bindPicker = telegram.sent.at(-1)!;
         assert.ok(
-            bindPicker.options?.inlineKeyboard?.flat().some((b) => "callbackData" in b && b.callbackData === "bind:notes"),
+            bindPicker.options?.inlineKeyboard
+                ?.flat()
+                .some((b) => "callbackData" in b && b.callbackData === "bind:notes"),
         );
 
         await bridge.processEvent({
-            kind: "callback_query",
-            callbackQueryId: "cb-bind-1",
-            from: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
-            chatId: "-100555",
+            kind: "interaction",
+            engine: TELEGRAM_ENGINE,
+            interactionId: "cb-bind-1",
+            actor: alice,
+            roomId: "-100555",
+            isDirectMessage: false,
             messageId: bindPicker.messageId,
             threadId: null,
             data: "bind:notes",
         });
-        const bound = await store.getWorkspaceByChatId("-100555");
+        const bound = await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100555");
         assert.equal(bound?.workspaceId, "notes");
         assert.equal(bound?.kind, "group");
         assert.equal(bound?.active, true);
 
         // 6. Untagged chatter hoovers without wake; tagged message flushes transcript & wakes "notes"
         await bridge.processEvent({
-            kind: "group_message",
-            group: { chatId: "-100555", title: "My Notes Group" },
-            sender: { tgid: "2002", username: "bob", displayName: "Bob", isBot: false },
+            kind: "room_message",
+            room: notesRoom,
+            sender: bob,
             messageId: "11",
             threadId: null,
             topicTitle: null,
@@ -595,9 +649,9 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         assert.equal(acpBridge.prompts.length, 1);
 
         await bridge.processEvent({
-            kind: "group_message",
-            group: { chatId: "-100555", title: "My Notes Group" },
-            sender: { tgid: "2002", username: "bob", displayName: "Bob", isBot: false },
+            kind: "room_message",
+            room: notesRoom,
+            sender: bob,
             messageId: "12",
             threadId: null,
             topicTitle: null,
@@ -627,8 +681,9 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         // 7. /new creates workspace remotely via workspace.create and resets DM session to #dm
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
-            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
+            sender: alice,
             messageId: "20",
             dateSec: 1_700_000_040,
             text: "/new scratchpad Scratch Pad",
@@ -639,24 +694,25 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         assert.equal(dmPref?.activeWorkspaceId, "scratchpad");
         assert.equal(dmPref?.activeSessionName, DM_SESSION_NAME);
 
-        // 8. Owner demotion pauses group delivery and supergroup migration preserves binding
+        // 8. Owner demotion pauses room delivery and room migration preserves binding
         await bridge.processEvent({
-            kind: "group_migrated",
-            oldChatId: "-100555",
-            newChatId: "-100999",
+            kind: "room_migrated",
+            engine: TELEGRAM_ENGINE,
+            oldRoomId: "-100555",
+            newRoomId: "-100999",
         });
-        assert.equal((await store.getWorkspaceByChatId("-100999"))?.workspaceId, "notes");
+        assert.equal((await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100999"))?.workspaceId, "notes");
 
         await bridge.processEvent({
             kind: "member_updated",
-            group: { chatId: "-100999", title: "My Notes Group" },
-            member: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            room: { engine: TELEGRAM_ENGINE, roomId: "-100999", title: "My Notes Group" },
+            member: alice,
             role: "member",
         });
-        assert.equal((await store.getWorkspaceByChatId("-100999"))?.active, false);
+        assert.equal((await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100999"))?.active, false);
     });
 
-    it("{§plurnkbot-telegram-bridge} deduplicates webhook updates and enforces webhook secret in webhook mode", async (t) => {
+    it("{§plurnkbot-chat-bridge} deduplicates webhook updates and enforces webhook secret in webhook mode", async (t) => {
         const telegram = new MockTelegramTransport("test-bot-token", "https://bot.example.com");
         telegram.roles.set("-100123:1001", "admin");
         const acpBridge = new RecordingAcpBridge();
@@ -722,18 +778,19 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         });
         assert.equal(dup.status, 200);
         assert.equal(((await dup.json()) as { duplicate: boolean }).duplicate, true);
-        assert.equal(workspaceIdForGroup("-100123"), "tg-100123");
-        await app.telegramBridge.drain();
+        assert.equal(workspaceIdForRoom("-100123", TELEGRAM_ENGINE), "telegram-100123");
+        await app.chatBridge.drain();
         assert.match(telegram.sent.at(-1)?.text ?? "", /"plurnkbot_ops_room"/u);
     });
 
-    it("{§plurnkbot-telegram-bridge} defaults fresh DM to <botHandle>, disambiguates duplicate group titles, preserves workspace on re-join, compacts >64-byte callback_data, and replies on ensureService failure", async (t) => {
-        const store = await SqliteTelegramStateStore.open(":memory:");
+    it("{§plurnkbot-chat-bridge} defaults fresh DM to <botHandle>, disambiguates duplicate titles, preserves workspace on re-join, compacts >64-byte Telegram callbacks, and replies on ensureService failure", async (t) => {
+        const store = await SqliteChatStateStore.open(":memory:");
         t.after(() => store.close());
 
         const telegram = new MockTelegramTransport();
         telegram.roles.set("-1001:1001", "admin");
         telegram.roles.set("-1002:1001", "admin");
+        const adapter = new TelegramAdapter({ telegram, botHandle: "PlurnkDevBot" });
         const acpBridge = new RecordingAcpBridge();
         const longRemoteName = "plurnkbot_" + "x".repeat(52);
         acpBridge.remoteWorkspaces = [];
@@ -742,7 +799,7 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         const errors: Array<{ stage: string; message: string }> = [];
         const baseBackend = new SingleServiceBackend({
             plurnkUrl: "http://127.0.0.1:1066",
-            ownerTgids: ["1001"],
+            ownerIds: ["1001"],
             publicUrl: "https://plurnk.example.com",
         });
         const backend = {
@@ -751,19 +808,19 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
             authorizeOwner: (p: Parameters<typeof baseBackend.authorizeOwner>[0]) =>
                 baseBackend.authorizeOwner(p),
             buildWebSessionUrl: (w: string, s: string) => baseBackend.buildWebSessionUrl(w, s),
-            ensureService: async (ownerTgid: string) => {
+            ensureService: async (ownerId: string) => {
                 if (failEnsureService !== null) {
                     throw failEnsureService;
                 }
-                return await baseBackend.ensureService(ownerTgid);
+                return await baseBackend.ensureService(ownerId);
             },
         };
 
-        const bridge = new TelegramBridge({
+        const bridge = new ChatBridge({
             botHandle: "PlurnkDevBot",
             store,
             backend,
-            telegram,
+            adapter,
             acpBridge,
             onError: (stage, error) => {
                 errors.push({
@@ -774,12 +831,19 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         });
         t.after(() => bridge.drain());
 
-        const alice = { tgid: "1001", username: "alice", displayName: "Alice", isBot: false };
+        const alice: ChatParticipant = {
+            engine: TELEGRAM_ENGINE,
+            userId: "1001",
+            username: "alice",
+            displayName: "Alice",
+            isBot: false,
+        };
 
         // 1. Fresh DM defaults to lowercase botHandle ("plurnkdevbot")
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
             sender: alice,
             messageId: "1",
             dateSec: 1_700_000_000,
@@ -787,40 +851,47 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         });
         assert.match(telegram.sent.at(-1)?.text ?? "", /Workspace: plurnkdevbot \(Direct Messages\)/u);
 
-        // 2. Two distinct groups with the same title disambiguate cleanly; re-joining first preserves its original ID
+        // 2. Two distinct rooms with the same title disambiguate cleanly; re-joining first preserves its original ID
         await bridge.processEvent({
-            kind: "bot_group_joined",
-            group: { chatId: "-1001", title: "Superintelligence" },
+            kind: "bot_room_joined",
+            room: { engine: TELEGRAM_ENGINE, roomId: "-1001", title: "Superintelligence" },
             actor: alice,
         });
-        assert.equal((await store.getWorkspaceByChatId("-1001"))?.workspaceId, "plurnkdevbot_superintelligence");
+        assert.equal(
+            (await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-1001"))?.workspaceId,
+            "plurnkdevbot_superintelligence",
+        );
 
         await bridge.processEvent({
-            kind: "bot_group_joined",
-            group: { chatId: "-1002", title: "Superintelligence" },
+            kind: "bot_room_joined",
+            room: { engine: TELEGRAM_ENGINE, roomId: "-1002", title: "Superintelligence" },
             actor: alice,
         });
-        assert.equal((await store.getWorkspaceByChatId("-1002"))?.workspaceId, "plurnkdevbot_superintelligence_2");
+        assert.equal(
+            (await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-1002"))?.workspaceId,
+            "plurnkdevbot_superintelligence_2",
+        );
 
-        await bridge.processEvent({ kind: "bot_group_left", chatId: "-1001" });
-        assert.equal((await store.getWorkspaceByChatId("-1001"))?.active, false);
+        await bridge.processEvent({ kind: "bot_room_left", engine: TELEGRAM_ENGINE, roomId: "-1001" });
+        assert.equal((await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-1001"))?.active, false);
 
         await bridge.processEvent({
-            kind: "bot_group_joined",
-            group: { chatId: "-1001", title: "Superintelligence" },
+            kind: "bot_room_joined",
+            room: { engine: TELEGRAM_ENGINE, roomId: "-1001", title: "Superintelligence" },
             actor: alice,
         });
-        const rejoined = await store.getWorkspaceByChatId("-1001");
+        const rejoined = await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-1001");
         assert.equal(rejoined?.workspaceId, "plurnkdevbot_superintelligence");
         assert.equal(rejoined?.active, true);
 
-        // 3. Long remote workspace (> 64 bytes with prefix) compacts callback_data and still resolves on tap
+        // 3. Long remote workspace (> 64 bytes with prefix): TelegramAdapter compacts callback_data and expands on inbound update
         acpBridge.remoteWorkspaces = [
             { id: 9, name: longRemoteName, projectRoot: null, projectLabel: "Very Long Workspace" },
         ];
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
             sender: alice,
             messageId: "2",
             dateSec: 1_700_000_010,
@@ -836,18 +907,25 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         );
         assert.ok(longBtn.callbackData.startsWith("ws~"));
 
-        await bridge.processEvent({
-            kind: "callback_query",
-            callbackQueryId: "cb-long-ws",
-            from: alice,
-            chatId: "1001",
-            messageId: wsMenu.messageId,
-            threadId: null,
-            data: longBtn.callbackData,
-        });
+        await adapter.ingestUpdate(
+            {
+                update_id: 901,
+                callback_query: {
+                    id: "cb-long-ws",
+                    from: { id: 1001, is_bot: false, first_name: "Alice", username: "alice" },
+                    message: {
+                        message_id: Number(wsMenu.messageId),
+                        chat: { id: 1001, type: "private" },
+                    },
+                    data: longBtn.callbackData,
+                },
+            },
+            bridge,
+        );
+        await bridge.drain();
         assert.equal((await store.getDmPreference("1001"))?.activeWorkspaceId, longRemoteName);
 
-        // 4. ensureService failure on group wake and DM surfaces user-facing error instead of silent 👀 hang
+        // 4. ensureService failure on room wake and DM surfaces user-facing error instead of silent 👀 hang
         failEnsureService = new HttpError(
             502,
             "daemon-exited",
@@ -856,8 +934,8 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
             { retryable: true },
         );
         await bridge.processEvent({
-            kind: "group_message",
-            group: { chatId: "-1001", title: "Superintelligence" },
+            kind: "room_message",
+            room: { engine: TELEGRAM_ENGINE, roomId: "-1001", title: "Superintelligence" },
             sender: alice,
             messageId: "30",
             threadId: null,
@@ -876,11 +954,12 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
             "Your Plurnk workspace daemon exited during startup.",
         );
         assert.equal(telegram.sent.at(-1)?.options?.replyToMessageId, "30");
-        assert.equal(errors.at(-1)?.stage, "group-service");
+        assert.equal(errors.at(-1)?.stage, "room-service");
 
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
             sender: alice,
             messageId: "31",
             dateSec: 1_700_000_025,
@@ -894,7 +973,7 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         assert.equal(errors.at(-1)?.stage, "dm-service");
     });
 
-    it("{§plurnkbot-telegram-bridge} reflects Telegram Privacy Mode truthfully on join/role transitions and enforces cached lazy owner-admin verification on non-admin wakes", async (t) => {
+    it("{§plurnkbot-chat-bridge} reflects Telegram Privacy Mode truthfully on join/role transitions and enforces cached lazy owner-admin verification on non-admin wakes", async (t) => {
         // 1. Verify getMe() parses can_read_all_group_messages and parseUpdate() captures botRole/previousBotRole
         const client = new TelegramClient({
             apiOrigin: "https://api.telegram.test",
@@ -941,7 +1020,7 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         }
 
         // 2. Privacy Mode ON: truthful join disclosure + in-place bot promotion/demotion handling
-        const store = await SqliteTelegramStateStore.open(":memory:");
+        const store = await SqliteChatStateStore.open(":memory:");
         t.after(() => store.close());
 
         let getChatMemberCalls = 0;
@@ -958,36 +1037,55 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         telegram.roles.set("-100500:1001", "admin");
         telegram.roles.set("-100501:1001", "admin");
 
+        const adapter = new TelegramAdapter({
+            telegram,
+            botHandle: "plurnkbot",
+            canReadAllGroupMessages: false,
+        });
         const acpBridge = new RecordingAcpBridge();
         const backend = new SingleServiceBackend({
             plurnkUrl: "http://127.0.0.1:1066",
-            ownerTgids: ["1001"],
+            ownerIds: ["1001"],
             discoverRemoteWorkspaces: false,
         });
         const errors: Array<{ stage: string; message: string }> = [];
         let fakeNow = 1_000_000;
-        const bridge = new TelegramBridge({
+        const bridge = new ChatBridge({
             botHandle: "plurnkbot",
             store,
             backend,
-            telegram,
+            adapter,
             acpBridge,
-            canReadAllGroupMessages: false,
             ownerAdminCheckTtlMs: 60_000,
             now: () => fakeNow,
             onError: (stage, error) => {
-                errors.push({ stage, message: error instanceof Error ? error.message : String(error) });
+                errors.push({
+                    stage,
+                    message: error instanceof Error ? error.message : String(error),
+                });
             },
         });
         t.after(() => bridge.drain());
 
-        const alice = { tgid: "1001", username: "alice", displayName: "Alice", isBot: false };
-        const otherAdmin = { tgid: "2002", username: "other", displayName: "Other", isBot: false };
+        const alice: ChatParticipant = {
+            engine: TELEGRAM_ENGINE,
+            userId: "1001",
+            username: "alice",
+            displayName: "Alice",
+            isBot: false,
+        };
+        const otherAdmin: ChatParticipant = {
+            engine: TELEGRAM_ENGINE,
+            userId: "2002",
+            username: "other",
+            displayName: "Other",
+            isBot: false,
+        };
 
         // Fresh join as regular member with Privacy Mode ON -> honest restriction disclosure
         await bridge.processEvent({
-            kind: "bot_group_joined",
-            group: { chatId: "-100500", title: "Privacy Lab" },
+            kind: "bot_room_joined",
+            room: { engine: TELEGRAM_ENGINE, roomId: "-100500", title: "Privacy Lab" },
             actor: alice,
             botRole: "member",
             previousBotRole: null,
@@ -999,8 +1097,8 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
 
         // In-place promotion to admin (even by another admin) announces upgraded visibility without re-linking or refusing
         await bridge.processEvent({
-            kind: "bot_group_joined",
-            group: { chatId: "-100500", title: "Privacy Lab" },
+            kind: "bot_room_joined",
+            room: { engine: TELEGRAM_ENGINE, roomId: "-100500", title: "Privacy Lab" },
             actor: otherAdmin,
             botRole: "admin",
             previousBotRole: "member",
@@ -1009,8 +1107,8 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
 
         // In-place demotion back to regular member announces privacy restriction cleanly
         await bridge.processEvent({
-            kind: "bot_group_joined",
-            group: { chatId: "-100500", title: "Privacy Lab" },
+            kind: "bot_room_joined",
+            room: { engine: TELEGRAM_ENGINE, roomId: "-100500", title: "Privacy Lab" },
             actor: otherAdmin,
             botRole: "member",
             previousBotRole: "admin",
@@ -1021,11 +1119,11 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         );
 
         // When Privacy Mode is OFF, in-place bot promotion stays silent (no noisy spam)
-        bridge.setCanReadAllGroupMessages(true);
+        adapter.setCanReadAllGroupMessages(true);
         const sentBefore = telegram.sent.length;
         await bridge.processEvent({
-            kind: "bot_group_joined",
-            group: { chatId: "-100500", title: "Privacy Lab" },
+            kind: "bot_room_joined",
+            room: { engine: TELEGRAM_ENGINE, roomId: "-100500", title: "Privacy Lab" },
             actor: otherAdmin,
             botRole: "admin",
             previousBotRole: "member",
@@ -1033,10 +1131,10 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         assert.equal(telegram.sent.length, sentBefore);
 
         // Fresh join directly as admin even with Privacy Mode ON announces full visibility
-        bridge.setCanReadAllGroupMessages(false);
+        adapter.setCanReadAllGroupMessages(false);
         await bridge.processEvent({
-            kind: "bot_group_joined",
-            group: { chatId: "-100501", title: "Admin Room" },
+            kind: "bot_room_joined",
+            room: { engine: TELEGRAM_ENGINE, roomId: "-100501", title: "Admin Room" },
             actor: alice,
             botRole: "admin",
             previousBotRole: null,
@@ -1046,11 +1144,11 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
             /remember group messages in the room's session transcript/u,
         );
 
-        // 3. Cached lazy owner-admin check on group wakes
+        // 3. Cached lazy owner-admin check on room wakes
         const callsAfterJoin = getChatMemberCalls;
         const wakeMsg = (messageId: string, text: string) => ({
-            kind: "group_message" as const,
-            group: { chatId: "-100500", title: "Privacy Lab" },
+            kind: "room_message" as const,
+            room: { engine: TELEGRAM_ENGINE, roomId: "-100500", title: "Privacy Lab" },
             sender: otherAdmin,
             messageId,
             threadId: null,
@@ -1076,7 +1174,7 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         assert.equal(getChatMemberCalls, callsAfterJoin + 1);
         assert.equal(acpBridge.prompts.length, 2);
         assert.equal(errors.at(-1)?.stage, "owner-admin-check");
-        assert.equal((await store.getWorkspaceByChatId("-100500"))?.active, true);
+        assert.equal((await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100500"))?.active, true);
 
         // Owner silently demoted (no chat_member push) -> next wake detects demotion, pauses room, no 👀 or prompt!
         failRoleCheck = false;
@@ -1084,12 +1182,16 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         const reactionsBefore = telegram.reactions.length;
         await bridge.processEvent(wakeMsg("3", "after owner demotion"));
         assert.equal(acpBridge.prompts.length, 2, "must not prompt Plurnk after owner demotion");
-        assert.equal(telegram.reactions.length, reactionsBefore, "must not react 👀 after owner demotion");
-        assert.equal((await store.getWorkspaceByChatId("-100500"))?.active, false);
+        assert.equal(
+            telegram.reactions.length,
+            reactionsBefore,
+            "must not react 👀 after owner demotion",
+        );
+        assert.equal((await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100500"))?.active, false);
         assert.match(telegram.sent.at(-1)?.text ?? "", /paused live delivery/u);
     });
 
-    it("{§plurnkbot-telegram-bridge} parses photos, voice notes, audio, PDFs, static stickers, and reply media; enforces streaming download limits and redacts tokens", async () => {
+    it("{§plurnkbot-chat-bridge} parses photos, voice notes, audio, PDFs, static stickers, and reply media; enforces streaming download limits and redacts tokens", async () => {
         const secretToken = "999888:SUPER_SECRET_BOT_TOKEN";
         const filePayloads = new Map<string, Uint8Array>([
             ["voice/clip.ogg", new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0x01, 0x02])],
@@ -1252,7 +1354,13 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
                 date: 1_700_000_025,
                 from: { id: 1001, is_bot: false, first_name: "Alice" },
                 chat: { id: 1001, type: "private" },
-                sticker: { file_id: "st-webp", is_animated: false, is_video: false, width: 512, height: 512 },
+                sticker: {
+                    file_id: "st-webp",
+                    is_animated: false,
+                    is_video: false,
+                    width: 512,
+                    height: 512,
+                },
             },
         });
         assert.equal(staticStickerEvents.length, 1);
@@ -1283,46 +1391,50 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         );
     });
 
-    it("{§plurnkbot-telegram-bridge} hoovers untagged group media lazily via MCP resource URIs with zero downloads, and forwards wake-time, DM, and replied-to media over ACP", async (t) => {
-        const store = await SqliteTelegramStateStore.open(":memory:");
+    it("{§plurnkbot-chat-bridge} hoovers untagged room media lazily via chat://media MCP URIs with zero downloads, and forwards wake-time, DM, and replied-to media over ACP", async (t) => {
+        const store = await SqliteChatStateStore.open(":memory:");
         t.after(() => store.close());
 
         const telegram = new MockTelegramTransport();
+        const adapter = new TelegramAdapter({ telegram, botHandle: "plurnkbot" });
         const acpBridge = new RecordingAcpBridge();
         const errors: Array<{ stage: string; error: unknown }> = [];
         const backend = new SingleServiceBackend({
             plurnkUrl: "http://127.0.0.1:1066",
-            ownerTgids: ["1001"],
+            ownerIds: ["1001"],
             discoverRemoteWorkspaces: true,
         });
-        const bridge = new TelegramBridge({
+        const bridge = new ChatBridge({
             botHandle: "plurnkbot",
             store,
             backend,
-            telegram,
+            adapter,
             acpBridge,
             mcpAlias: "plurnkbot",
             maxMediaBytes: 1024,
             onError: (stage, error) => errors.push({ stage, error }),
         });
 
-        const alice: TelegramParticipant = {
-            tgid: "1001",
+        const alice: ChatParticipant = {
+            engine: TELEGRAM_ENGINE,
+            userId: "1001",
             username: "alice",
             displayName: "Alice",
             isBot: false,
         };
-        const bob: TelegramParticipant = {
-            tgid: "2002",
+        const bob: ChatParticipant = {
+            engine: TELEGRAM_ENGINE,
+            userId: "2002",
             username: "bob",
             displayName: "Bob",
             isBot: false,
         };
 
         telegram.roles.set("-100888:1001", "admin");
+        const mediaRoom = { engine: TELEGRAM_ENGINE, roomId: "-100888", title: "Media Lab" };
         await bridge.processEvent({
-            kind: "bot_group_joined",
-            group: { chatId: "-100888", title: "Media Lab" },
+            kind: "bot_room_joined",
+            room: mediaRoom,
             actor: alice,
             botRole: "member",
             previousBotRole: null,
@@ -1337,8 +1449,8 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
 
         // 1. Untagged group voice note: ZERO downloads, ZERO prompts, indexed in SQLite + lazy MCP URI in transcript!
         await bridge.processEvent({
-            kind: "group_message",
-            group: { chatId: "-100888", title: "Media Lab" },
+            kind: "room_message",
+            room: mediaRoom,
             sender: bob,
             messageId: "50",
             threadId: null,
@@ -1353,7 +1465,7 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
             media: [
                 {
                     kind: "voice",
-                    fileId: "fid-group-voice",
+                    mediaRef: "fid-group-voice",
                     mimeType: "audio/ogg",
                     fileName: "voice.ogg",
                     sizeBytes: voiceBytes.byteLength,
@@ -1361,20 +1473,20 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
                 },
             ],
         });
-        assert.equal(telegram.downloads.length, 0, "untagged group media must never download eagerly");
-        assert.equal(acpBridge.prompts.length, 0, "untagged group media must never wake Plurnk");
+        assert.equal(telegram.downloads.length, 0, "untagged room media must never download eagerly");
+        assert.equal(acpBridge.prompts.length, 0, "untagged room media must never wake Plurnk");
 
-        const ws = await store.getWorkspaceByChatId("-100888");
+        const ws = await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100888");
         assert.ok(ws !== null);
-        const indexed = await store.getTelegramMedia(ws.id, "50");
-        assert.equal(indexed?.fileId, "fid-group-voice");
+        const indexed = await store.getChatMedia(ws.id, "50");
+        assert.equal(indexed?.mediaRef, "fid-group-voice");
         assert.equal(indexed?.mimeType, "audio/ogg");
 
         // 2. Wake mentioning bot while replying to Bob's voice note -> attaches voice.ogg over ACP,
-        //    emits pure structural reply + transcript provenance, and keeps lazy MCP URI in JSONL flush!
+        //    emits pure structural reply + transcript provenance, and keeps lazy chat://media MCP URI in JSONL flush!
         await bridge.processEvent({
-            kind: "group_message",
-            group: { chatId: "-100888", title: "Media Lab" },
+            kind: "room_message",
+            room: mediaRoom,
             sender: alice,
             messageId: "51",
             threadId: null,
@@ -1390,7 +1502,7 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
             replyToMedia: [
                 {
                     kind: "voice",
-                    fileId: "fid-group-voice",
+                    mediaRef: "fid-group-voice",
                     mimeType: "audio/ogg",
                     fileName: "voice.ogg",
                     sizeBytes: voiceBytes.byteLength,
@@ -1403,7 +1515,7 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         assert.equal(acpBridge.prompts[0].attachments?.length, 1);
         assert.equal(acpBridge.prompts[0].attachments?.[0].kind, "audio");
         assert.equal(acpBridge.prompts[0].attachments?.[0].name, "voice.ogg");
-        assert.equal(acpBridge.prompts[0].attachments?.[0].uri, "telegram://media/50/voice.ogg");
+        assert.equal(acpBridge.prompts[0].attachments?.[0].uri, "chat://media/50/voice.ogg");
         assert.deepEqual(acpBridge.prompts[0].attachments?.[0].bytes, voiceBytes);
         assert.match(acpBridge.prompts[0].text, /Replying to message 50 by Bob \(@bob\)/u);
         assert.match(
@@ -1417,13 +1529,14 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         const flushedJsonl = acpBridge.appends.map((a) => a.text).join("\n");
         assert.match(
             flushedJsonl,
-            /"uri":"plurnkbot:\/\/\/resources\/telegram%3A%2F%2Fmedia%2F50%2Fvoice\.ogg"/u,
+            /"uri":"plurnkbot:\/\/\/resources\/chat%3A%2F%2Fmedia%2F50%2Fvoice\.ogg"/u,
         );
 
         // 3. Captionless DM photo + DM PDF + oversized/unsupported/failing media notes
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
             sender: alice,
             messageId: "60",
             dateSec: 1_700_000_020,
@@ -1431,7 +1544,7 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
             media: [
                 {
                     kind: "photo",
-                    fileId: "fid-dm-photo",
+                    mediaRef: "fid-dm-photo",
                     mimeType: "image/jpeg",
                     fileName: "photo.jpg",
                     sizeBytes: photoBytes.byteLength,
@@ -1445,7 +1558,8 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
 
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
             sender: alice,
             messageId: "61",
             dateSec: 1_700_000_030,
@@ -1453,28 +1567,28 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
             media: [
                 {
                     kind: "pdf",
-                    fileId: "fid-dm-pdf",
+                    mediaRef: "fid-dm-pdf",
                     mimeType: "application/pdf",
                     fileName: "spec.pdf",
                     sizeBytes: pdfBytes.byteLength,
                 },
                 {
                     kind: "document",
-                    fileId: "fid-zip",
+                    mediaRef: "fid-zip",
                     mimeType: "application/zip",
                     fileName: "archive.zip",
                     sizeBytes: 256,
                 },
                 {
                     kind: "audio",
-                    fileId: "fid-too-big",
+                    mediaRef: "fid-too-big",
                     mimeType: "audio/mpeg",
                     fileName: "podcast.mp3",
                     sizeBytes: 4096,
                 },
                 {
                     kind: "photo",
-                    fileId: "fid-missing",
+                    mediaRef: "fid-missing",
                     mimeType: "image/jpeg",
                     fileName: "broken.jpg",
                     sizeBytes: 120,
@@ -1487,60 +1601,70 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         assert.equal(acpBridge.prompts[2].attachments?.[0].name, "spec.pdf");
         assert.match(acpBridge.prompts[2].text, /unsupported binary format/u);
         assert.match(acpBridge.prompts[2].text, /exceeds .* attachment limit/u);
-        assert.match(acpBridge.prompts[2].text, /could not be downloaded from Telegram/u);
+        assert.match(acpBridge.prompts[2].text, /could not be downloaded/u);
         assert.equal(errors.at(-1)?.stage, "media-download");
     });
 
-    it("{§plurnkbot-telegram-bridge} blocks public @username groups by default (on join, /bind, and private->public transition), enforces groupWake=owners, and applies groupProposals to all group-bound workspaces including DM /use", async (t) => {
-        const store = await SqliteTelegramStateStore.open(":memory:");
+    it("{§plurnkbot-chat-bridge} blocks public rooms by default (on join, /bind, and private->public transition), enforces groupWake=owners, and applies groupProposals to all room-bound workspaces including DM /use", async (t) => {
+        const store = await SqliteChatStateStore.open(":memory:");
         t.after(() => store.close());
 
         const telegram = new MockTelegramTransport();
+        const adapter = new TelegramAdapter({ telegram, botHandle: "plurnkbot" });
         const acpBridge = new RecordingAcpBridge();
         const backend = new SingleServiceBackend({
             plurnkUrl: "http://127.0.0.1:1066",
-            ownerTgids: ["1001"],
+            ownerIds: ["1001"],
             discoverRemoteWorkspaces: true,
         });
-        const bridge = new TelegramBridge({
+        const bridge = new ChatBridge({
             botHandle: "plurnkbot",
             store,
             backend,
-            telegram,
+            adapter,
             acpBridge,
             allowPublicGroups: false,
             groupWake: "owners",
             groupProposals: "review",
         });
 
-        const alice: TelegramParticipant = {
-            tgid: "1001",
+        const alice: ChatParticipant = {
+            engine: TELEGRAM_ENGINE,
+            userId: "1001",
             username: "alice",
             displayName: "Alice",
             isBot: false,
         };
-        const bob: TelegramParticipant = {
-            tgid: "2002",
+        const bob: ChatParticipant = {
+            engine: TELEGRAM_ENGINE,
+            userId: "2002",
             username: "bob",
             displayName: "Bob",
             isBot: false,
         };
 
-        // 1. Public @username group is refused on join and /bind when allowPublicGroups=false
+        // 1. Public @username room is refused on join and /bind when allowPublicGroups=false
         telegram.roles.set("-100555:1001", "admin");
+        const publicRoom = {
+            engine: TELEGRAM_ENGINE,
+            roomId: "-100555",
+            title: "Public Town Hall",
+            handle: "public_town_hall",
+            isPublic: true,
+        };
         await bridge.processEvent({
-            kind: "bot_group_joined",
-            group: { chatId: "-100555", title: "Public Town Hall", username: "public_town_hall" },
+            kind: "bot_room_joined",
+            room: publicRoom,
             actor: alice,
             botRole: "member",
             previousBotRole: null,
         });
-        assert.equal(await store.getWorkspaceByChatId("-100555"), null);
-        assert.match(telegram.sent.at(-1)!.text, /Public Telegram groups \(@public_town_hall\) are disabled/u);
+        assert.equal(await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100555"), null);
+        assert.match(telegram.sent.at(-1)!.text, /Public rooms \(@public_town_hall\) are disabled/u);
 
         await bridge.processEvent({
-            kind: "group_message",
-            group: { chatId: "-100555", title: "Public Town Hall", username: "public_town_hall" },
+            kind: "room_message",
+            room: publicRoom,
             sender: alice,
             messageId: "1",
             threadId: null,
@@ -1553,27 +1677,31 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
             isCommand: true,
             promptText: "",
         });
-        assert.equal(await store.getWorkspaceByChatId("-100555"), null);
+        assert.equal(await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100555"), null);
         assert.match(telegram.sent.at(-1)!.text, /PLURNKBOT_ALLOW_PUBLIC_GROUPS=0/u);
 
         await bridge.processEvent({
-            kind: "callback_query",
-            callbackQueryId: "cb-public-bind",
-            from: alice,
-            chatId: "-100555",
-            chatUsername: "public_town_hall",
+            kind: "interaction",
+            engine: TELEGRAM_ENGINE,
+            interactionId: "cb-public-bind",
+            actor: alice,
+            roomId: "-100555",
+            isDirectMessage: false,
+            roomHandle: "public_town_hall",
+            isPublicRoom: true,
             messageId: "2",
             threadId: null,
             data: "bind:my_repo",
         });
-        assert.equal(await store.getWorkspaceByChatId("-100555"), null);
+        assert.equal(await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100555"), null);
         assert.equal(telegram.answers.at(-1)?.options?.showAlert, true);
 
-        // 2. Private group links cleanly, discloses owners-only wake, spools non-owner mentions silently without waking
+        // 2. Private room links cleanly, discloses owners-only wake, spools non-owner mentions silently without waking
         telegram.roles.set("-100666:1001", "admin");
+        const privateRoom = { engine: TELEGRAM_ENGINE, roomId: "-100666", title: "Private Ops" };
         await bridge.processEvent({
-            kind: "bot_group_joined",
-            group: { chatId: "-100666", title: "Private Ops" },
+            kind: "bot_room_joined",
+            room: privateRoom,
             actor: alice,
             botRole: "member",
             previousBotRole: null,
@@ -1582,8 +1710,8 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
 
         // Non-owner @mention is hoovered silently with zero wakes or reactions
         await bridge.processEvent({
-            kind: "group_message",
-            group: { chatId: "-100666", title: "Private Ops" },
+            kind: "room_message",
+            room: privateRoom,
             sender: bob,
             messageId: "10",
             threadId: null,
@@ -1601,8 +1729,8 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
 
         // Owner @mention wakes with proposalPolicy="review"; Bob's spooled message stays in the JSONL transcript (never stuffed into Alice's prompt)
         await bridge.processEvent({
-            kind: "group_message",
-            group: { chatId: "-100666", title: "Private Ops" },
+            kind: "room_message",
+            room: privateRoom,
             sender: alice,
             messageId: "11",
             threadId: null,
@@ -1630,7 +1758,8 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         // 3. Personal DM workspace inherits daemon policy (proposalPolicy=undefined); DM targeting the group workspace forces "review"
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
             sender: alice,
             messageId: "20",
             dateSec: 1_700_000_020,
@@ -1638,7 +1767,8 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         });
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
             sender: alice,
             messageId: "21",
             dateSec: 1_700_000_021,
@@ -1650,7 +1780,8 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
 
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
             sender: alice,
             messageId: "22",
             dateSec: 1_700_000_022,
@@ -1658,7 +1789,8 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         });
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
             sender: alice,
             messageId: "23",
             dateSec: 1_700_000_023,
@@ -1668,10 +1800,16 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
         assert.equal(acpBridge.prompts[2].workspaceId, "plurnkbot_private_ops");
         assert.equal(acpBridge.prompts[2].proposalPolicy, "review");
 
-        // 4. Private group later converted to a public @username supergroup pauses immediately on live traffic
+        // 4. Private room later converted to a public @username room pauses immediately on live traffic
         await bridge.processEvent({
-            kind: "group_message",
-            group: { chatId: "-100666", title: "Private Ops", username: "leaked_public_ops" },
+            kind: "room_message",
+            room: {
+                engine: TELEGRAM_ENGINE,
+                roomId: "-100666",
+                title: "Private Ops",
+                handle: "leaked_public_ops",
+                isPublic: true,
+            },
             sender: alice,
             messageId: "12",
             threadId: null,
@@ -1684,8 +1822,8 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
             isCommand: false,
             promptText: "still here?",
         });
-        assert.equal(acpBridge.prompts.length, 3, "now-public group must not wake");
-        const pausedRow = await store.getWorkspaceByChatId("-100666");
+        assert.equal(acpBridge.prompts.length, 3, "now-public room must not wake");
+        const pausedRow = await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100666");
         assert.equal(pausedRow?.active, false);
         assert.match(telegram.sent.at(-1)!.text, /public handle \(@leaked_public_ops\).*paused/u);
 
@@ -1718,7 +1856,12 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam} Single-user o
                 data: "bind:repo",
                 message: {
                     message_id: 2,
-                    chat: { id: -100999, type: "supergroup", title: "Open Room", username: "open_room" },
+                    chat: {
+                        id: -100999,
+                        type: "supergroup",
+                        title: "Open Room",
+                        username: "open_room",
+                    },
                 },
             },
         });

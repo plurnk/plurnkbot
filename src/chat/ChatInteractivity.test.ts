@@ -10,21 +10,7 @@ import {
     PROTOCOL_VERSION,
     type AgentConnection,
 } from "@agentclientprotocol/sdk/experimental/v2/unstable";
-import { readConfig } from "../Config.ts";
-import Plurnkbot from "../Plurnkbot.ts";
-import PlurnkAcpBridge, {
-    type AcpBridgePort,
-    type EntryAppendRequest,
-    type PromptSessionReceipt,
-    type PromptSessionRequest,
-} from "./PlurnkAcpBridge.ts";
-import { SingleServiceBackend } from "./PlurnkBackend.ts";
-import TelegramBridge, {
-    DEFAULT_GROUP_BOT_COMMANDS,
-    DEFAULT_PRIVATE_BOT_COMMANDS,
-    GROUP_SESSION_NAME,
-    sessionNameForThread,
-} from "./TelegramBridge.ts";
+import TelegramAdapter, { TELEGRAM_ENGINE } from "../adapters/telegram/TelegramAdapter.ts";
 import TelegramClient, {
     TELEGRAM_WEBHOOK_PATH,
     type TelegramBotCommand,
@@ -37,9 +23,25 @@ import TelegramClient, {
     type TelegramParticipant,
     type TelegramSendOptions,
     type TelegramTransport,
-} from "./TelegramClient.ts";
-import { markdownToTelegramHtml } from "./TelegramFormatting.ts";
-import { SqliteTelegramStateStore } from "./TelegramStateStore.ts";
+} from "../adapters/telegram/TelegramClient.ts";
+import { markdownToTelegramHtml } from "../adapters/telegram/TelegramFormatting.ts";
+import { readConfig } from "../Config.ts";
+import Plurnkbot from "../Plurnkbot.ts";
+import ChatBridge, {
+    DEFAULT_GROUP_BOT_COMMANDS,
+    DEFAULT_PRIVATE_BOT_COMMANDS,
+    GROUP_SESSION_NAME,
+    sessionNameForThread,
+} from "./ChatBridge.ts";
+import { SqliteChatStateStore } from "./ChatStateStore.ts";
+import PlurnkAcpBridge, {
+    buildPromptMessageId,
+    type AcpBridgePort,
+    type EntryAppendRequest,
+    type PromptSessionReceipt,
+    type PromptSessionRequest,
+} from "./PlurnkAcpBridge.ts";
+import { SingleServiceBackend } from "./PlurnkBackend.ts";
 
 class InteractiveMockTelegram implements TelegramTransport {
     readonly #parser: TelegramClient;
@@ -177,8 +179,8 @@ class RecordingBridge implements AcpBridgePort {
     async stopAll(): Promise<void> {}
 }
 
-describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting, Forum Topics, inline proposals, typing, and HTTPS deep-link gating", () => {
-    it("{§plurnkbot-telegram-bridge} renders Markdown safely to Telegram HTML and falls back to plain text on HTTP 400 entity parse errors", async () => {
+describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum Topics, inline proposals, typing, Watch plane, elicitations, and storage", () => {
+    it("{§plurnkbot-chat-bridge} renders Markdown safely to Telegram HTML and falls back to plain text on HTTP 400 entity parse errors", async () => {
         const md = [
             "## Deploy **Status**",
             "Hello @alice_dev — see `foo_bar` & <script>alert(1)</script>!",
@@ -237,7 +239,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         assert.equal(calls[1].body.parse_mode, undefined);
     });
 
-    it("{§plurnkbot-telegram-bridge} maps Forum Topics to #topic-<T> sessions, ignores implicit topic-root replies, registers commands, and respects local-only Review-in-Web omission", async (t) => {
+    it("{§plurnkbot-chat-bridge} maps Forum Topics to #topic-<T> sessions, ignores implicit topic-root replies, registers commands, and respects local-only Review-in-Web omission", async (t) => {
         const telegram = new InteractiveMockTelegram();
         telegram.roles.set("-100555:1001", "admin");
         const acpBridge = new RecordingBridge();
@@ -285,7 +287,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
                 },
             },
         });
-        await app.telegramBridge.drain();
+        await app.chatBridge.drain();
 
         // Untagged message inside topic 42 with implicit topic-root reply authored by bot must NOT wake
         await postUpdate({
@@ -305,7 +307,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
                 },
             },
         });
-        await app.telegramBridge.drain();
+        await app.chatBridge.drain();
         assert.equal(acpBridge.prompts.length, 0);
 
         // Tagged message in topic 42 wakes #topic-42 with topic title + typing + 👀
@@ -322,17 +324,17 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
                 entities: [{ type: "mention", offset: 0, length: 10 }],
             },
         });
-        await app.telegramBridge.drain();
+        await app.chatBridge.drain();
 
         assert.equal(acpBridge.prompts.length, 1);
-        assert.equal(acpBridge.prompts[0].sessionName, sessionNameForThread(42));
+        assert.equal(acpBridge.prompts[0].sessionName, sessionNameForThread("42"));
         assert.match(acpBridge.prompts[0].text, /Topic: Release 2\.0/u);
         assert.equal(telegram.actions[0].options?.threadId, 42);
         assert.equal(telegram.reactions[0].emoji, "👀");
 
         // Reply routes back to topic 42 in markdown format
-        await app.telegramBridge.deliverAcpReply({
-            ownerTgid: "1001",
+        await app.chatBridge.deliverAcpReply({
+            ownerId: "1001",
             workspaceId: "plurnkbot_dev_forum",
             sessionName: "topic-42",
             text: "Release 2.0 is **green**.",
@@ -345,9 +347,9 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
 
         // Local-only setup (PLURNK_PUBLIC_URL empty) omits "Review in Web" button on proposal cards!
         const ac = new AbortController();
-        await app.telegramBridge.deliverProposal({
+        await app.chatBridge.deliverProposal({
             requestId: "local-prop-1",
-            ownerTgid: "1001",
+            ownerId: "1001",
             workspaceId: "plurnkbot_dev_forum",
             sessionName: "topic-42",
             title: "Run tests",
@@ -362,13 +364,17 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
             (m) => m.chatId === "1001" && m.text.includes("Approval requested"),
         )!;
         const groupPlaceholder = telegram.sent.at(-1)!;
-        assert.equal(dmCard.options?.inlineKeyboard?.length, 1, "local-only DM card omits Review in Web row");
+        assert.equal(
+            dmCard.options?.inlineKeyboard?.length,
+            1,
+            "local-only DM card omits Review in Web row",
+        );
         assert.equal(groupPlaceholder.chatId, "-100555");
         assert.equal(groupPlaceholder.options?.inlineKeyboard, undefined);
         assert.equal(GROUP_SESSION_NAME, "chat");
     });
 
-    it("{§plurnkbot-telegram-bridge} races session/requestPermission inline via PlurnkAcpBridge, gates callbacks to ownerTgid, and collapses on web abort", async (t) => {
+    it("{§plurnkbot-chat-bridge} races session/requestPermission inline via PlurnkAcpBridge, gates callbacks to owner DM, and collapses on web abort", async (t) => {
         let agentConn: AgentConnection | null = null;
         const activeSseResponses = new Set<ServerResponse>();
         const recordedPromptMeta: Array<Record<string, unknown>> = [];
@@ -385,7 +391,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
                     }))
                     .onRequest(methods.agent.session.list, () => ({
                         sessions: [],
-                        _meta: { plurnk: { workspaces: [{ id: 1, name: "tg-100777" }] } },
+                        _meta: { plurnk: { workspaces: [{ id: 1, name: "telegram-100777" }] } },
                     }))
                     .onRequest(methods.agent.session.new, ({ params }) => {
                         const p = (
@@ -393,7 +399,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
                                 plurnk?: { workspaceName?: string; sessionName?: string };
                             }
                         )?.plurnk;
-                        const wsName = p?.workspaceName ?? "tg-100777";
+                        const wsName = p?.workspaceName ?? "telegram-100777";
                         const sessName = p?.sessionName ?? "chat";
                         return {
                             sessionId: `1#${sessName}`,
@@ -452,26 +458,28 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
             });
         });
 
-        const store = await SqliteTelegramStateStore.open(":memory:");
+        const store = await SqliteChatStateStore.open(":memory:");
         t.after(() => store.close());
         await store.upsertWorkspace({
-            ownerTgid: "1001",
-            workspaceId: "tg-100777",
+            ownerId: "1001",
+            workspaceId: "telegram-100777",
             label: "Approval Group",
             kind: "group",
-            chatId: "-100777",
+            engine: TELEGRAM_ENGINE,
+            roomId: "-100777",
             active: true,
         });
 
         const telegram = new InteractiveMockTelegram();
         telegram.roles.set("-100777:1001", "admin");
+        const adapter = new TelegramAdapter({ telegram, botHandle: "plurnkbot" });
         const backend = new SingleServiceBackend({
             plurnkUrl: `http://127.0.0.1:${daemonPort}`,
-            ownerTgids: ["1001"],
+            ownerIds: ["1001"],
             publicUrl: "https://plurnk.example.com",
         });
 
-        let bridgeRef: TelegramBridge | null = null;
+        let bridgeRef: ChatBridge | null = null;
         const acpBridge = new PlurnkAcpBridge({
             onReply: async (reply) => {
                 await bridgeRef?.deliverAcpReply(reply);
@@ -486,11 +494,11 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         t.after(() => acpBridge.stopAll());
 
         const bridgeErrors: Array<{ stage: string; error: unknown }> = [];
-        const bridge = new TelegramBridge({
+        const bridge = new ChatBridge({
             botHandle: "plurnkbot",
             store,
             backend,
-            telegram,
+            adapter,
             acpBridge,
             onError: (stage, error) => bridgeErrors.push({ stage, error }),
         });
@@ -509,11 +517,17 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         };
 
         await bridge.processEvent({
-            kind: "group_message",
-            group: { chatId: "-100777", title: "Approval Group" },
-            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            kind: "room_message",
+            room: { engine: TELEGRAM_ENGINE, roomId: "-100777", title: "Approval Group" },
+            sender: {
+                engine: TELEGRAM_ENGINE,
+                userId: "1001",
+                username: "alice",
+                displayName: "Alice",
+                isBot: false,
+            },
             messageId: "50",
-            threadId: 42,
+            threadId: "42",
             topicTitle: "Production",
             replyToMessageId: null,
             dateSec: 1_700_000_000,
@@ -528,7 +542,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         const conn = agentConn as AgentConnection | null;
         assert.ok(conn !== null);
 
-        // 1. Daemon requests permission -> Telegram sends Approve / Reject / Review in Web card ONLY to owner DM,
+        // 1. Daemon requests permission -> sends Approve / Reject / Review in Web card ONLY to owner DM,
         //    and posts a neutral button-free placeholder in the group topic.
         const permPromise = conn.client.request(methods.client.session.requestPermission, {
             sessionId: "1#topic-42",
@@ -548,10 +562,14 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         await waitFor(
             () =>
                 telegram.sent.some((m) => m.chatId === "1001" && m.text.includes("Approval requested")) &&
-                telegram.sent.some((m) => m.chatId === "-100777" && m.text.includes("Waiting for owner approval")),
+                telegram.sent.some(
+                    (m) => m.chatId === "-100777" && m.text.includes("Waiting for owner approval"),
+                ),
             "DM proposal card and neutral group placeholder",
         );
-        const card = telegram.sent.find((m) => m.chatId === "1001" && m.text.includes("Approval requested"))!;
+        const card = telegram.sent.find(
+            (m) => m.chatId === "1001" && m.text.includes("Approval requested"),
+        )!;
         const groupPlaceholder = telegram.sent.find(
             (m) => m.chatId === "-100777" && m.text.includes("Waiting for owner approval"),
         )!;
@@ -559,42 +577,69 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         assert.equal(card.options?.threadId, undefined);
         assert.equal(groupPlaceholder.options?.threadId, 42);
         assert.equal(groupPlaceholder.options?.inlineKeyboard, undefined);
-        assert.ok(!groupPlaceholder.text.includes("git push"), "group placeholder must not leak proposal details");
+        assert.ok(
+            !groupPlaceholder.text.includes("git push"),
+            "group placeholder must not leak proposal details",
+        );
         const approveBtn = card.options!.inlineKeyboard![0][0];
         const webBtn = card.options!.inlineKeyboard![1][0];
         assert.ok("callbackData" in approveBtn && approveBtn.callbackData.startsWith("prop:a:"));
-        assert.ok("url" in webBtn && webBtn.url === "https://plurnk.example.com/~/tg-100777#topic-42");
+        assert.ok("url" in webBtn && webBtn.url === "https://plurnk.example.com/~/telegram-100777#topic-42");
 
         // Non-owner tap is refused with showAlert: true
         await bridge.processEvent({
-            kind: "callback_query",
-            callbackQueryId: "cb-stranger",
-            from: { tgid: "2002", username: "bob", displayName: "Bob", isBot: false },
-            chatId: "-100777",
+            kind: "interaction",
+            engine: TELEGRAM_ENGINE,
+            interactionId: "cb-stranger",
+            actor: {
+                engine: TELEGRAM_ENGINE,
+                userId: "2002",
+                username: "bob",
+                displayName: "Bob",
+                isBot: false,
+            },
+            roomId: "-100777",
+            isDirectMessage: false,
             messageId: card.messageId,
-            threadId: 42,
+            threadId: "42",
             data: approveBtn.callbackData,
         });
         assert.equal(telegram.answers.at(-1)?.options?.showAlert, true);
 
-        // Even owner callback claiming a non-DM chatId is refused
+        // Even owner callback claiming a non-DM roomId is refused
         await bridge.processEvent({
-            kind: "callback_query",
-            callbackQueryId: "cb-wrong-chat",
-            from: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
-            chatId: "-100777",
+            kind: "interaction",
+            engine: TELEGRAM_ENGINE,
+            interactionId: "cb-wrong-chat",
+            actor: {
+                engine: TELEGRAM_ENGINE,
+                userId: "1001",
+                username: "alice",
+                displayName: "Alice",
+                isBot: false,
+            },
+            roomId: "-100777",
+            isDirectMessage: false,
             messageId: card.messageId,
-            threadId: 42,
+            threadId: "42",
             data: approveBtn.callbackData,
         });
         assert.equal(telegram.answers.at(-1)?.options?.showAlert, true);
 
         // Owner tap from private DM approves and collapses BOTH DM card and group placeholder
         await bridge.processEvent({
-            kind: "callback_query",
-            callbackQueryId: "cb-owner",
-            from: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
-            chatId: "1001",
+            kind: "interaction",
+            engine: TELEGRAM_ENGINE,
+            interactionId: "cb-owner",
+            actor: {
+                engine: TELEGRAM_ENGINE,
+                userId: "1001",
+                username: "alice",
+                displayName: "Alice",
+                isBot: false,
+            },
+            roomId: "1001",
+            isDirectMessage: true,
             messageId: card.messageId,
             threadId: null,
             data: approveBtn.callbackData,
@@ -651,7 +696,9 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
                     (e) => e.chatId === "1001" && e.text.includes("Resolved elsewhere or expired"),
                 ) &&
                 telegram.edits.some(
-                    (e) => e.chatId === "-100777" && e.text.includes("Approval resolved elsewhere or expired"),
+                    (e) =>
+                        e.chatId === "-100777" &&
+                        e.text.includes("Approval resolved elsewhere or expired"),
                 ),
             "aborted DM card and group notice collapse",
         );
@@ -704,7 +751,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         await thirdPerm;
     });
 
-    it("{§plurnkbot-telegram-bridge} hydrates Watch snapshot, delivers session/replied directly or via log.read when continued, handles workspace/renamed, and deduplicates replays", async (t) => {
+    it("{§plurnkbot-chat-bridge} hydrates Watch snapshot, delivers session/replied directly or via log.read when continued, handles workspace/renamed, and deduplicates replays", async (t) => {
         const logReadRequests: Array<Record<string, unknown>> = [];
         const promptPayloads: Array<readonly Record<string, unknown>[]> = [];
         const activeSseResponses = new Set<ServerResponse>();
@@ -853,7 +900,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         };
 
         await acpBridge.promptSession({
-            ownerTgid: "1001",
+            ownerId: "1001",
             origin: `http://127.0.0.1:${daemonPort}`,
             workspaceId: "alpha",
             sessionName: "chat",
@@ -1029,7 +1076,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
         const mdBytes = new TextEncoder().encode("# Notes\n");
         await acpBridge.promptSession({
-            ownerTgid: "1001",
+            ownerId: "1001",
             origin: `http://127.0.0.1:${daemonPort}`,
             workspaceId: "alpha-renamed",
             sessionName: "chat",
@@ -1041,14 +1088,14 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
                     name: "photo.png",
                     mimeType: "image/png",
                     bytes: pngBytes,
-                    uri: "telegram://media/10/photo.png",
+                    uri: "chat://media/10/photo.png",
                 },
                 {
                     kind: "audio",
                     name: "voice.ogg",
                     mimeType: "audio/ogg",
                     bytes: oggBytes,
-                    uri: "telegram://media/11/voice.ogg",
+                    uri: "chat://media/11/voice.ogg",
                 },
                 {
                     kind: "audio",
@@ -1061,14 +1108,14 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
                     name: "brief.pdf",
                     mimeType: "application/pdf",
                     bytes: pdfBytes,
-                    uri: "telegram://media/12/brief.pdf",
+                    uri: "chat://media/12/brief.pdf",
                 },
                 {
                     kind: "resource",
                     name: "notes.md",
                     mimeType: "text/markdown",
                     bytes: mdBytes,
-                    uri: "telegram://media/13/notes.md",
+                    uri: "chat://media/13/notes.md",
                 },
             ],
             messageId: "msg-media-1",
@@ -1081,12 +1128,12 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
             type: "image",
             data: Buffer.from(pngBytes).toString("base64"),
             mimeType: "image/png",
-            uri: "telegram://media/10/photo.png",
+            uri: "chat://media/10/photo.png",
         });
         assert.deepEqual(mediaPrompt[2], {
             type: "resource",
             resource: {
-                uri: "telegram://media/11/voice.ogg",
+                uri: "chat://media/11/voice.ogg",
                 mimeType: "audio/ogg",
                 blob: Buffer.from(oggBytes).toString("base64"),
             },
@@ -1099,7 +1146,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         assert.deepEqual(mediaPrompt[4], {
             type: "resource",
             resource: {
-                uri: "telegram://media/12/brief.pdf",
+                uri: "chat://media/12/brief.pdf",
                 mimeType: "application/pdf",
                 blob: Buffer.from(pdfBytes).toString("base64"),
             },
@@ -1107,14 +1154,14 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         assert.deepEqual(mediaPrompt[5], {
             type: "resource",
             resource: {
-                uri: "telegram://media/13/notes.md",
+                uri: "chat://media/13/notes.md",
                 mimeType: "text/markdown",
                 text: "# Notes\n",
             },
         });
     });
 
-    it("{§plurnkbot-telegram-bridge} delivers ACP session/update speech with 1:1 reply threading, skips bodied waits, deduplicates Watch session/replied, and handles owner-DM elicitation/create (form + url)", async (t) => {
+    it("{§plurnkbot-chat-bridge} delivers ACP session/update speech with 1:1 reply threading, skips bodied waits, deduplicates Watch session/replied, and handles owner-DM elicitation/create (form + url) and /storage", async (t) => {
         let agentConn: AgentConnection | null = null;
         const activeSseResponses = new Set<ServerResponse>();
         const recordedPromptMeta: Array<Record<string, unknown>> = [];
@@ -1136,7 +1183,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
                         _meta: {
                             plurnk: {
                                 workspaces: [
-                                    { id: 1, name: "tg-100888" },
+                                    { id: 1, name: "telegram-100888" },
                                     { id: 2, name: "plurnkbot" },
                                 ],
                             },
@@ -1150,7 +1197,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
                         )?.plurnk;
                         const wsName = p?.workspaceName ?? "plurnkbot";
                         const sessName = p?.sessionName ?? "dm";
-                        const wsId = wsName === "tg-100888" ? 1 : 2;
+                        const wsId = wsName === "telegram-100888" ? 1 : 2;
                         return {
                             sessionId: `${wsId}#${sessName}`,
                             _meta: {
@@ -1183,7 +1230,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
                             if (params.kind === "workspace.list") {
                                 return {
                                     workspaces: [
-                                        { id: 1, name: "tg-100888" },
+                                        { id: 1, name: "telegram-100888" },
                                         { id: 2, name: "plurnkbot" },
                                     ],
                                 };
@@ -1261,35 +1308,38 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
             });
         });
 
-        const store = await SqliteTelegramStateStore.open(":memory:");
+        const store = await SqliteChatStateStore.open(":memory:");
         t.after(() => store.close());
         await store.upsertWorkspace({
-            ownerTgid: "1001",
-            workspaceId: "tg-100888",
+            ownerId: "1001",
+            workspaceId: "telegram-100888",
             label: "Voice Group",
             kind: "group",
-            chatId: "-100888",
+            engine: TELEGRAM_ENGINE,
+            roomId: "-100888",
             active: true,
         });
         await store.upsertWorkspace({
-            ownerTgid: "1001",
+            ownerId: "1001",
             workspaceId: "plurnkbot",
             label: "Personal",
             kind: "personal",
-            chatId: null,
+            engine: TELEGRAM_ENGINE,
+            roomId: null,
             active: true,
         });
         await store.setDmActiveWorkspace("1001", "plurnkbot");
 
         const telegram = new InteractiveMockTelegram();
         telegram.roles.set("-100888:1001", "admin");
+        const adapter = new TelegramAdapter({ telegram, botHandle: "plurnkbot" });
         const backend = new SingleServiceBackend({
             plurnkUrl: `http://127.0.0.1:${daemonPort}`,
-            ownerTgids: ["1001"],
+            ownerIds: ["1001"],
             publicUrl: "https://plurnk.example.com",
         });
 
-        let bridgeRef: TelegramBridge | null = null;
+        let bridgeRef: ChatBridge | null = null;
         const bridgeErrors: Array<{ stage: string; error: unknown }> = [];
         const acpBridge = new PlurnkAcpBridge({
             onReply: async (reply) => {
@@ -1304,17 +1354,17 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
             onLoopState: (event) => {
                 bridgeRef?.handleLoopState(event);
             },
-            onError: (_tgid, stage, error) => {
+            onError: (_ownerId, stage, error) => {
                 bridgeErrors.push({ stage, error });
             },
         });
         t.after(() => acpBridge.stopAll());
 
-        const bridge = new TelegramBridge({
+        const bridge = new ChatBridge({
             botHandle: "plurnkbot",
             store,
             backend,
-            telegram,
+            adapter,
             acpBridge,
         });
         bridgeRef = bridge;
@@ -1331,11 +1381,27 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
             }
         };
 
+        const alice = {
+            engine: TELEGRAM_ENGINE,
+            userId: "1001",
+            username: "alice",
+            displayName: "Alice",
+            isBot: false,
+        };
+        const bob = {
+            engine: TELEGRAM_ENGINE,
+            userId: "2002",
+            username: "bob",
+            displayName: "Bob",
+            isBot: false,
+        };
+        const voiceRoom = { engine: TELEGRAM_ENGINE, roomId: "-100888", title: "Voice Group" };
+
         // 1. Two group messages folded into same loop -> group interactive=false; ACP session/update threads 1:1 via repliedToMessageIds!
         await bridge.processEvent({
-            kind: "group_message",
-            group: { chatId: "-100888", title: "Voice Group" },
-            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            kind: "room_message",
+            room: voiceRoom,
+            sender: alice,
             messageId: "50",
             threadId: null,
             topicTitle: null,
@@ -1350,9 +1416,9 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         assert.equal(recordedPromptMeta.at(-1)?.interactive, false);
 
         await bridge.processEvent({
-            kind: "group_message",
-            group: { chatId: "-100888", title: "Voice Group" },
-            sender: { tgid: "2002", username: "bob", displayName: "Bob", isBot: false },
+            kind: "room_message",
+            room: voiceRoom,
+            sender: bob,
             messageId: "51",
             threadId: null,
             topicTitle: null,
@@ -1390,6 +1456,8 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
             },
         });
 
+        const alicePromptMsgId = buildPromptMessageId("chat", TELEGRAM_ENGINE, "-100888", "50");
+
         // Intermediate progress `send` targeting Alice's message #50 even though Bob's #51 came later!
         conn.client.notify(methods.client.session.update, {
             sessionId: "1#chat",
@@ -1404,8 +1472,8 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
                         state: "resolved",
                         coordinate: "1/2/1",
                         loopId: 77,
-                        inReplyTo: "tg--100888-50",
-                        repliedToMessageIds: ["tg--100888-50"],
+                        inReplyTo: alicePromptMsgId,
+                        repliedToMessageIds: [alicePromptMsgId],
                     },
                 },
             },
@@ -1434,7 +1502,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
                         state: "resolved",
                         coordinate: "1/2/2",
                         loopId: 77,
-                        repliedToMessageIds: ["tg--100888-50"],
+                        repliedToMessageIds: [alicePromptMsgId],
                     },
                 },
             },
@@ -1473,8 +1541,9 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         // 2. Owner DM sets interactive=true and handles form choice, free-text (+ /status passthrough & /cancel), and url elicitations!
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
-            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
+            sender: alice,
             messageId: "70",
             dateSec: 1_700_000_010,
             text: "Deploy now",
@@ -1525,10 +1594,12 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
 
         // Stranger callback rejected
         await bridge.processEvent({
-            kind: "callback_query",
-            callbackQueryId: "cb-elic-stranger",
-            from: { tgid: "2002", username: "bob", displayName: "Bob", isBot: false },
-            chatId: "1001",
+            kind: "interaction",
+            engine: TELEGRAM_ENGINE,
+            interactionId: "cb-elic-stranger",
+            actor: bob,
+            roomId: "1001",
+            isDirectMessage: true,
             messageId: choiceCard.messageId,
             threadId: null,
             data: prodBtn.callbackData,
@@ -1537,17 +1608,21 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
 
         // Owner selects Production
         await bridge.processEvent({
-            kind: "callback_query",
-            callbackQueryId: "cb-elic-owner",
-            from: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
-            chatId: "1001",
+            kind: "interaction",
+            engine: TELEGRAM_ENGINE,
+            interactionId: "cb-elic-owner",
+            actor: alice,
+            roomId: "1001",
+            isDirectMessage: true,
             messageId: choiceCard.messageId,
             threadId: null,
             data: prodBtn.callbackData,
         });
         const choiceOutcome = await choicePromise;
         assert.deepEqual(choiceOutcome, { action: "accept", content: { answer: "prod" } });
-        assert.ok(telegram.edits.some((e) => e.messageId === choiceCard.messageId && /Production/u.test(e.text)));
+        assert.ok(
+            telegram.edits.some((e) => e.messageId === choiceCard.messageId && /Production/u.test(e.text)),
+        );
 
         // 2b. Free-text form -> /status passes through, plain text answers without spawning a new prompt
         const textPromise = conn.client.request(methods.client.elicitation.create, {
@@ -1568,8 +1643,9 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         const promptCountBeforeStatus = recordedPromptMeta.length;
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
-            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
+            sender: alice,
             messageId: "71",
             dateSec: 1_700_000_012,
             text: "/status",
@@ -1578,8 +1654,9 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
 
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
-            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
+            sender: alice,
             messageId: "72",
             dateSec: 1_700_000_015,
             text: "v2.4.0",
@@ -1609,8 +1686,9 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         );
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
-            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
+            sender: alice,
             messageId: "73",
             dateSec: 1_700_000_018,
             text: "/cancel",
@@ -1643,7 +1721,10 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         });
         await urlPromise;
         await waitFor(
-            () => telegram.edits.some((e) => e.messageId === urlCard.messageId && /Completed or dismissed/u.test(e.text)),
+            () =>
+                telegram.edits.some(
+                    (e) => e.messageId === urlCard.messageId && /Completed or dismissed/u.test(e.text),
+                ),
             "url elicitation card collapse on elicitation/complete",
         );
 
@@ -1698,10 +1779,12 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         const yesBtn = boolCard.options!.inlineKeyboard![0][0];
         assert.ok("callbackData" in yesBtn && yesBtn.callbackData.startsWith("elic:c:"));
         await bridge.processEvent({
-            kind: "callback_query",
-            callbackQueryId: "cb-elic-bool",
-            from: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
-            chatId: "1001",
+            kind: "interaction",
+            engine: TELEGRAM_ENGINE,
+            interactionId: "cb-elic-bool",
+            actor: alice,
+            roomId: "1001",
+            isDirectMessage: true,
             messageId: boolCard.messageId,
             threadId: null,
             data: yesBtn.callbackData,
@@ -1711,13 +1794,13 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
 
         // 3. Directed non-obligating prompt forwards reply / wake flags cleanly on _meta.plurnk
         await acpBridge.promptSession({
-            ownerTgid: "1001",
+            ownerId: "1001",
             origin: `http://127.0.0.1:${daemonPort}`,
             workspaceId: "plurnkbot",
             sessionName: "dm",
             actor: { id: "1001", handle: "alice", name: "Alice" },
             text: "FYI: deployment window opens at 18:00 UTC",
-            messageId: "dm-1001-99",
+            messageId: buildPromptMessageId("dm", TELEGRAM_ENGINE, "1001", "99"),
             reply: false,
             wake: false,
         });
@@ -1725,7 +1808,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         assert.equal(recordedPromptMeta.at(-1)?.wake, false);
 
         // 4. Native service.storage.status / reclaim telemetry + DM /storage commands + connectOwner
-        const target = { ownerTgid: "1001", origin: `http://127.0.0.1:${daemonPort}` };
+        const target = { ownerId: "1001", origin: `http://127.0.0.1:${daemonPort}` };
         const storage = await acpBridge.getStorageStatus(target, { refresh: true });
         assert.ok(storage !== null);
         assert.equal(storage.state, "pressure");
@@ -1736,26 +1819,35 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
 
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
-            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
+            sender: alice,
             messageId: "71",
             dateSec: 1_700_000_020,
             text: "/storage",
         });
         assert.ok(
-            telegram.sent.some((m) => m.chatId === "1001" && m.text.includes("Storage:") && m.text.includes("[pressure]")),
+            telegram.sent.some(
+                (m) => m.chatId === "1001" && m.text.includes("Storage:") && m.text.includes("[pressure]"),
+            ),
         );
 
         await bridge.processEvent({
             kind: "direct_message",
-            chatId: "1001",
-            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
+            sender: alice,
             messageId: "72",
             dateSec: 1_700_000_021,
             text: "/storage reclaim",
         });
         assert.ok(
-            telegram.sent.some((m) => m.chatId === "1001" && m.text.includes("Reclaimed 1.0 MiB") && m.text.includes("state: normal")),
+            telegram.sent.some(
+                (m) =>
+                    m.chatId === "1001" &&
+                    m.text.includes("Reclaimed 1.0 MiB") &&
+                    m.text.includes("state: normal"),
+            ),
         );
         assert.equal(bridgeErrors.length, 0);
     });

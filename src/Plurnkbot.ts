@@ -1,29 +1,29 @@
-// {§plurnkbot-runner} {§plurnkbot-telegram-bridge} {§plurnkbot-mcp}
-// Standalone single-user Plurnkbot runner: long-polling (default) or webhook ingress,
-// auto-discovered bot handle via Telegram getMe, and optional loopback Streamable HTTP /mcp server.
+// {§plurnkbot-runner} {§plurnkbot-chat-bridge} {§plurnkbot-mcp}
+// Standalone single-user Plurnkbot runner: wires ChatBridge, PlurnkAcpBridge,
+// PlurnkbotMcpServer, and either an injected ChatAdapter or the built-in TelegramAdapter
+// (long-polling default or HKDF-verified webhook ingress).
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { ConfigurationError } from "@plurnk/plurnk-meta";
-import type { PlurnkbotConfig } from "./Config.ts";
-import HttpError from "./HttpError.ts";
-import PlurnkbotMcpServer, { MCP_ENDPOINT_PATH } from "./mcp/PlurnkbotMcpServer.ts";
-import PlurnkAcpBridge, { type AcpBridgePort } from "./telegram/PlurnkAcpBridge.ts";
-import { SingleServiceBackend, type PlurnkBackend } from "./telegram/PlurnkBackend.ts";
-import TelegramBridge, {
-    DEFAULT_GROUP_BOT_COMMANDS,
-    DEFAULT_PRIVATE_BOT_COMMANDS,
-} from "./telegram/TelegramBridge.ts";
+import TelegramAdapter from "./adapters/telegram/TelegramAdapter.ts";
 import TelegramClient, {
     fetchTelegramBotProfile,
     TELEGRAM_WEBHOOK_PATH,
     type TelegramTransport,
-} from "./telegram/TelegramClient.ts";
-import TelegramPoller from "./telegram/TelegramPoller.ts";
-import {
-    SqliteTelegramStateStore,
-    type TelegramStateStore,
-} from "./telegram/TelegramStateStore.ts";
-import TranscriptStore from "./telegram/TranscriptStore.ts";
+} from "./adapters/telegram/TelegramClient.ts";
+import TelegramPoller from "./adapters/telegram/TelegramPoller.ts";
+import type { ChatAdapter } from "./chat/ChatAdapter.ts";
+import ChatBridge, {
+    DEFAULT_GROUP_BOT_COMMANDS,
+    DEFAULT_PRIVATE_BOT_COMMANDS,
+} from "./chat/ChatBridge.ts";
+import { SqliteChatStateStore, type ChatStateStore } from "./chat/ChatStateStore.ts";
+import PlurnkAcpBridge, { type AcpBridgePort } from "./chat/PlurnkAcpBridge.ts";
+import { SingleServiceBackend, type PlurnkBackend } from "./chat/PlurnkBackend.ts";
+import TranscriptStore from "./chat/TranscriptStore.ts";
+import type { PlurnkbotConfig } from "./Config.ts";
+import HttpError from "./HttpError.ts";
+import PlurnkbotMcpServer, { MCP_ENDPOINT_PATH } from "./mcp/PlurnkbotMcpServer.ts";
 
 export interface DiagnosticEvent {
     readonly level: "info" | "warn" | "error";
@@ -33,6 +33,7 @@ export interface DiagnosticEvent {
 
 export interface PlurnkbotStartSummary {
     readonly botHandle: string;
+    readonly engine: string;
     readonly transport: "polling" | "webhook";
     readonly httpUrl: string | null;
     readonly mcpUrl: string | null;
@@ -40,8 +41,9 @@ export interface PlurnkbotStartSummary {
 
 export interface PlurnkbotOptions {
     readonly config: PlurnkbotConfig;
-    readonly store?: TelegramStateStore;
+    readonly store?: ChatStateStore;
     readonly backend?: PlurnkBackend;
+    readonly adapter?: ChatAdapter;
     readonly telegram?: TelegramTransport;
     readonly acpBridge?: AcpBridgePort;
     readonly transcripts?: TranscriptStore;
@@ -75,18 +77,21 @@ function writeHealth(res: ServerResponse, ok: boolean): void {
 
 export default class Plurnkbot {
     readonly #config: PlurnkbotConfig;
-    readonly #providedStore: TelegramStateStore | undefined;
+    readonly #providedStore: ChatStateStore | undefined;
     readonly #providedBackend: PlurnkBackend | undefined;
+    readonly #providedAdapter: ChatAdapter | undefined;
     readonly #providedTelegram: TelegramTransport | undefined;
     readonly #providedAcpBridge: AcpBridgePort | undefined;
     readonly #providedTranscripts: TranscriptStore | undefined;
     readonly #fetchImpl: typeof globalThis.fetch | undefined;
     readonly #onDiagnostic: ((event: DiagnosticEvent) => void) | undefined;
 
-    #store: TelegramStateStore | null = null;
+    #store: ChatStateStore | null = null;
     #ownsStore = false;
     #acpBridge: AcpBridgePort | null = null;
-    #telegramBridge: TelegramBridge | null = null;
+    #adapter: ChatAdapter | null = null;
+    #telegramAdapter: TelegramAdapter | null = null;
+    #chatBridge: ChatBridge | null = null;
     #mcpServer: PlurnkbotMcpServer | null = null;
     #poller: TelegramPoller | null = null;
     #server: Server | null = null;
@@ -99,6 +104,7 @@ export default class Plurnkbot {
         this.#config = options.config;
         this.#providedStore = options.store;
         this.#providedBackend = options.backend;
+        this.#providedAdapter = options.adapter;
         this.#providedTelegram = options.telegram;
         this.#providedAcpBridge = options.acpBridge;
         this.#providedTranscripts = options.transcripts;
@@ -117,11 +123,22 @@ export default class Plurnkbot {
         return this.#botHandle;
     }
 
-    get telegramBridge(): TelegramBridge {
-        if (this.#telegramBridge === null) {
+    get chatBridge(): ChatBridge {
+        if (this.#chatBridge === null) {
             throw new Error("Plurnkbot has not been started.");
         }
-        return this.#telegramBridge;
+        return this.#chatBridge;
+    }
+
+    get adapter(): ChatAdapter {
+        if (this.#adapter === null) {
+            throw new Error("Plurnkbot has not been started.");
+        }
+        return this.#adapter;
+    }
+
+    get telegramAdapter(): TelegramAdapter | null {
+        return this.#telegramAdapter;
     }
 
     get mcpServer(): PlurnkbotMcpServer | null {
@@ -129,9 +146,10 @@ export default class Plurnkbot {
     }
 
     async start(): Promise<PlurnkbotStartSummary> {
-        if (this.#telegramBridge !== null && this.#botHandle !== null) {
+        if (this.#chatBridge !== null && this.#botHandle !== null && this.#adapter !== null) {
             return {
                 botHandle: this.#botHandle,
+                engine: this.#adapter.engine,
                 transport: this.#config.transport,
                 httpUrl: this.#httpUrl,
                 mcpUrl:
@@ -144,26 +162,34 @@ export default class Plurnkbot {
         if (this.#providedBackend === undefined && this.#config.ownerTgids.length === 0) {
             throw new ConfigurationError(
                 "PLURNKBOT_OWNER_TGIDS",
-                "PLURNKBOT_OWNER_TGIDS must contain at least one authorized Telegram numeric user ID.",
+                "PLURNKBOT_OWNER_TGIDS must contain at least one authorized owner ID.",
             );
         }
-        if (this.#config.mcpEnabled && this.#providedBackend === undefined && this.#config.secrets.mcpToken === null) {
+        if (
+            this.#config.mcpEnabled &&
+            this.#providedBackend === undefined &&
+            this.#config.secrets.mcpToken === null
+        ) {
             throw new ConfigurationError(
                 "PLURNKBOT_MCP_TOKEN",
                 "PLURNKBOT_MCP_TOKEN is required when PLURNKBOT_MCP_ENABLED=1.",
             );
         }
 
-        const { telegram, botHandle, canReadAllGroupMessages } = await this.#resolveTelegram();
+        const resolved = await this.#resolveAdapter();
+        const adapter = resolved.adapter;
+        const botHandle = adapter.botHandle;
+        this.#adapter = adapter;
+        this.#telegramAdapter = resolved.telegramAdapter;
         this.#botHandle = botHandle;
 
-        let openedStore: TelegramStateStore | null = null;
+        let openedStore: ChatStateStore | null = null;
         try {
             if (this.#providedStore !== undefined) {
                 this.#store = this.#providedStore;
                 this.#ownsStore = false;
             } else {
-                openedStore = await SqliteTelegramStateStore.open(this.#config.dbPath);
+                openedStore = await SqliteChatStateStore.open(this.#config.dbPath);
                 this.#store = openedStore;
                 this.#ownsStore = true;
             }
@@ -172,7 +198,7 @@ export default class Plurnkbot {
                 this.#providedBackend ??
                 new SingleServiceBackend({
                     plurnkUrl: this.#config.plurnkUrl,
-                    ownerTgids: this.#config.ownerTgids,
+                    ownerIds: this.#config.ownerTgids,
                     authToken: this.#config.secrets.plurnkAuthToken,
                     publicUrl: this.#config.plurnkPublicUrl,
                     mcpToken: this.#config.secrets.mcpToken,
@@ -184,22 +210,22 @@ export default class Plurnkbot {
                 new PlurnkAcpBridge({
                     ...(this.#fetchImpl !== undefined ? { fetchImpl: this.#fetchImpl } : {}),
                     onReply: async (reply) => {
-                        await this.#telegramBridge?.deliverAcpReply(reply);
+                        await this.#chatBridge?.deliverAcpReply(reply);
                     },
                     onProposal: async (proposal) => {
-                        await this.#telegramBridge?.deliverProposal(proposal);
+                        await this.#chatBridge?.deliverProposal(proposal);
                     },
                     onElicitation: async (elicitation) => {
-                        await this.#telegramBridge?.deliverElicitation(elicitation);
+                        await this.#chatBridge?.deliverElicitation(elicitation);
                     },
                     onLoopState: (event) => {
-                        this.#telegramBridge?.handleLoopState(event);
+                        this.#chatBridge?.handleLoopState(event);
                     },
-                    onError: (ownerTgid, stage, error) => {
+                    onError: (ownerId, stage, error) => {
                         this.#onDiagnostic?.({
                             level: "warn",
                             event: `acp.${stage}`,
-                            detail: `owner=${ownerTgid} ${error instanceof Error ? error.message : String(error)}`,
+                            detail: `owner=${ownerId} ${error instanceof Error ? error.message : String(error)}`,
                         });
                     },
                 });
@@ -207,11 +233,11 @@ export default class Plurnkbot {
 
             const transcripts =
                 this.#providedTranscripts ?? new TranscriptStore({ store: this.#store });
-            const telegramBridge = new TelegramBridge({
+            const chatBridge = new ChatBridge({
                 botHandle,
                 store: this.#store,
                 backend,
-                telegram,
+                adapter,
                 acpBridge,
                 transcripts,
                 mcpAlias: this.#config.mcpEnabled ? this.#config.mcpAlias : null,
@@ -219,23 +245,28 @@ export default class Plurnkbot {
                 allowPublicGroups: this.#config.allowPublicGroups,
                 groupWake: this.#config.groupWake,
                 groupProposals: this.#config.groupProposals,
-                ...(canReadAllGroupMessages !== undefined ? { canReadAllGroupMessages } : {}),
                 onError: (stage, error) => {
                     this.#onDiagnostic?.({
                         level: "warn",
-                        event: `telegram.${stage}`,
+                        event: `${adapter.engine}.${stage}`,
                         detail: error instanceof Error ? error.message : String(error),
                     });
                 },
             });
-            this.#telegramBridge = telegramBridge;
+            this.#chatBridge = chatBridge;
 
             if (this.#config.mcpEnabled) {
                 this.#mcpServer = new PlurnkbotMcpServer({
                     store: this.#store,
                     authenticateToken: async (token) =>
                         (await backend.authenticateMcpToken?.(token)) ?? null,
-                    telegram,
+                    adapter,
+                    ...(backend.resolveOwnerChatUserId !== undefined
+                        ? {
+                              resolveOwnerChatUserId: (ownerId, engine) =>
+                                  backend.resolveOwnerChatUserId!(ownerId, engine),
+                          }
+                        : {}),
                     maxMediaBytes: this.#config.maxMediaBytes,
                     onGroupMessageSent: async (
                         workspace,
@@ -245,7 +276,7 @@ export default class Plurnkbot {
                         replyToMessageId,
                         sessionName,
                     ) => {
-                        await telegramBridge.recordOutboundGroupMessage(
+                        await chatBridge.recordOutboundGroupMessage(
                             workspace,
                             text,
                             messageId,
@@ -257,50 +288,56 @@ export default class Plurnkbot {
                 });
             }
 
-            if (this.#config.transport === "webhook" || this.#config.mcpEnabled) {
+            const needsHttp =
+                (this.#telegramAdapter !== null && this.#config.transport === "webhook") ||
+                this.#config.mcpEnabled;
+            if (needsHttp) {
                 this.#httpUrl = await this.#startHttpServer();
             }
 
-            if (this.#config.transport === "polling") {
-                const poller = new TelegramPoller({
-                    telegram,
-                    timeoutSec: this.#config.pollTimeoutSec,
-                    dropPendingUpdates: this.#config.pollDropPending,
-                    onUpdate: async (rawUpdate) => {
-                        await telegramBridge.ingestUpdate(rawUpdate);
-                    },
-                    onError: (error) => {
-                        this.#onDiagnostic?.({
-                            level: "warn",
-                            event: "telegram.polling",
-                            detail: error instanceof Error ? error.message : String(error),
-                        });
-                    },
-                });
-                await poller.start();
-                this.#poller = poller;
-            } else if (this.#config.telegramSetWebhook && this.#config.publicOrigin !== null) {
-                await telegram.registerWebhook(
-                    `${this.#config.publicOrigin}${TELEGRAM_WEBHOOK_PATH}`,
-                );
+            if (this.#telegramAdapter !== null) {
+                const tgAdapter = this.#telegramAdapter;
+                if (this.#config.transport === "polling") {
+                    const poller = new TelegramPoller({
+                        telegram: tgAdapter.transport,
+                        timeoutSec: this.#config.pollTimeoutSec,
+                        dropPendingUpdates: this.#config.pollDropPending,
+                        onUpdate: async (rawUpdate) => {
+                            await tgAdapter.ingestUpdate(rawUpdate, chatBridge);
+                        },
+                        onError: (error) => {
+                            this.#onDiagnostic?.({
+                                level: "warn",
+                                event: "telegram.polling",
+                                detail: error instanceof Error ? error.message : String(error),
+                            });
+                        },
+                    });
+                    await poller.start();
+                    this.#poller = poller;
+                } else if (this.#config.telegramSetWebhook && this.#config.publicOrigin !== null) {
+                    await tgAdapter.transport.registerWebhook(
+                        `${this.#config.publicOrigin}${TELEGRAM_WEBHOOK_PATH}`,
+                    );
+                }
             }
 
-            if (telegram.registerCommands !== undefined) {
-                await telegram
-                    .registerCommands(DEFAULT_PRIVATE_BOT_COMMANDS, { type: "all_private_chats" })
+            if (adapter.registerCommands !== undefined) {
+                await adapter
+                    .registerCommands(DEFAULT_PRIVATE_BOT_COMMANDS, "private")
                     .catch((error: unknown) => {
                         this.#onDiagnostic?.({
                             level: "warn",
-                            event: "telegram.commands.private",
+                            event: `${adapter.engine}.commands.private`,
                             detail: error instanceof Error ? error.message : String(error),
                         });
                     });
-                await telegram
-                    .registerCommands(DEFAULT_GROUP_BOT_COMMANDS, { type: "all_group_chats" })
+                await adapter
+                    .registerCommands(DEFAULT_GROUP_BOT_COMMANDS, "group")
                     .catch((error: unknown) => {
                         this.#onDiagnostic?.({
                             level: "warn",
-                            event: "telegram.commands.group",
+                            event: `${adapter.engine}.commands.group`,
                             detail: error instanceof Error ? error.message : String(error),
                         });
                     });
@@ -308,6 +345,7 @@ export default class Plurnkbot {
 
             return {
                 botHandle,
+                engine: adapter.engine,
                 transport: this.#config.transport,
                 httpUrl: this.#httpUrl,
                 mcpUrl:
@@ -332,7 +370,9 @@ export default class Plurnkbot {
                 this.#store = null;
                 this.#ownsStore = false;
             }
-            this.#telegramBridge = null;
+            this.#chatBridge = null;
+            this.#adapter = null;
+            this.#telegramAdapter = null;
             this.#mcpServer = null;
             this.#botHandle = null;
             throw error;
@@ -348,9 +388,9 @@ export default class Plurnkbot {
         if (this.#server !== null) {
             await this.#closeHttpServer();
         }
-        if (this.#telegramBridge !== null) {
-            await this.#telegramBridge.drain(this.#config.stopTimeoutMs);
-            this.#telegramBridge = null;
+        if (this.#chatBridge !== null) {
+            await this.#chatBridge.drain(this.#config.stopTimeoutMs);
+            this.#chatBridge = null;
         }
         if (this.#acpBridge !== null) {
             await this.#acpBridge.stopAll();
@@ -361,13 +401,38 @@ export default class Plurnkbot {
             this.#store = null;
             this.#ownsStore = false;
         }
+        this.#adapter = null;
+        this.#telegramAdapter = null;
         this.#mcpServer = null;
         this.#httpUrl = null;
         this.#botHandle = null;
         this.#stopping = false;
     }
 
-    async #resolveTelegram(): Promise<{
+    async #resolveAdapter(): Promise<{
+        readonly adapter: ChatAdapter;
+        readonly telegramAdapter: TelegramAdapter | null;
+    }> {
+        if (this.#providedAdapter !== undefined) {
+            return {
+                adapter: this.#providedAdapter,
+                telegramAdapter:
+                    this.#providedAdapter instanceof TelegramAdapter ? this.#providedAdapter : null,
+            };
+        }
+
+        const resolved = await this.#resolveTelegramTransport();
+        const telegramAdapter = new TelegramAdapter({
+            telegram: resolved.telegram,
+            botHandle: resolved.botHandle,
+            ...(resolved.canReadAllGroupMessages !== undefined
+                ? { canReadAllGroupMessages: resolved.canReadAllGroupMessages }
+                : {}),
+        });
+        return { adapter: telegramAdapter, telegramAdapter };
+    }
+
+    async #resolveTelegramTransport(): Promise<{
         readonly telegram: TelegramTransport;
         readonly botHandle: string;
         readonly canReadAllGroupMessages?: boolean;
@@ -520,7 +585,8 @@ export default class Plurnkbot {
             if (
                 this.#config.transport === "webhook" &&
                 pathname === TELEGRAM_WEBHOOK_PATH &&
-                this.#telegramBridge !== null
+                this.#telegramAdapter !== null &&
+                this.#chatBridge !== null
             ) {
                 if (req.method !== "POST") {
                     throw new HttpError(
@@ -531,7 +597,7 @@ export default class Plurnkbot {
                         { headers: { Allow: "POST" } },
                     );
                 }
-                await this.#telegramBridge.handleWebhook(req, res);
+                await this.#telegramAdapter.handleWebhook(req, res, this.#chatBridge);
                 return;
             }
 

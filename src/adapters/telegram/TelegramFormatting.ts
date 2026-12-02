@@ -1,4 +1,4 @@
-// {§plurnkbot-telegram-bridge}
+// {§plurnkbot-chat-bridge}
 // Safe Markdown -> Telegram HTML subset renderer (<b>, <i>, <s>, <code>, <pre>, <a>, <blockquote>)
 // preserving code blocks, inline code, and identifier underscores (e.g. matt_parrott) verbatim.
 

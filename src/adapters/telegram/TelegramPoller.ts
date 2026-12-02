@@ -1,4 +1,4 @@
-// {§plurnkbot-telegram-bridge} {§plurnkbot-runner}
+// {§plurnkbot-chat-bridge} {§plurnkbot-runner}
 // Resilient Telegram getUpdates long-polling loop for self-hosted deployments behind NAT.
 import { extractTelegramUpdateId, type TelegramTransport } from "./TelegramClient.ts";
 

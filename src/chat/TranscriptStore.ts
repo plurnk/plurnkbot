@@ -1,9 +1,9 @@
-// {§plurnkbot-telegram-bridge}
+// {§plurnkbot-chat-bridge}
 // Full-chat transcript spooling and flush to in-database session://<session>/transcript/YYYY-MM-DD.jsonl
 // entries (application/jsonl, queryable via JSONPath and XPath) with zero daemon wakes on untagged
 // chatter and zero in-memory preview ring buffers.
-import type { TelegramMediaKind, TelegramParticipant } from "./TelegramClient.ts";
-import type { TelegramStateStore, TranscriptSpoolRow } from "./TelegramStateStore.ts";
+import type { ChatMediaKind, ChatParticipant } from "./ChatAdapter.ts";
+import type { ChatStateStore, TranscriptSpoolRow } from "./ChatStateStore.ts";
 
 export const TRANSCRIPT_DIR_PREFIX = "transcript";
 export const TRANSCRIPT_EXTENSION = ".jsonl";
@@ -11,7 +11,7 @@ const MAX_SPOOLED_LINES_PER_WORKSPACE = 5000;
 const MAX_FLUSH_BATCH_BYTES = 48 * 1024;
 
 export interface TranscriptMediaEntry {
-    readonly kind: TelegramMediaKind;
+    readonly kind: ChatMediaKind;
     readonly mimeType: string;
     readonly fileName: string;
     readonly sizeBytes?: number;
@@ -23,7 +23,7 @@ export interface HooveredMessage {
     readonly messageId: string | null;
     readonly replyToMessageId?: string | null;
     readonly dateSec: number;
-    readonly sender: TelegramParticipant;
+    readonly sender: ChatParticipant;
     readonly text: string;
     readonly media?: readonly TranscriptMediaEntry[];
 }
@@ -67,7 +67,7 @@ export interface TranscriptFlushSummary {
 export type TranscriptFlushWriter = (batch: TranscriptFlushBatch) => Promise<void>;
 
 export interface TranscriptStoreOptions {
-    readonly store: TelegramStateStore;
+    readonly store: ChatStateStore;
     readonly sessionName?: string;
 }
 
@@ -96,7 +96,7 @@ export function buildTranscriptRecord(entry: HooveredMessage): TranscriptRecord 
     return {
         ...(entry.messageId !== null ? { id: entry.messageId } : {}),
         ts: iso,
-        actor: entry.sender.isBot ? "bot" : entry.sender.tgid,
+        actor: entry.sender.isBot ? "bot" : entry.sender.userId,
         ...(entry.sender.username !== null ? { handle: entry.sender.username } : {}),
         name: entry.sender.displayName,
         ...(entry.sender.isBot ? { bot: true as const } : {}),
@@ -111,7 +111,7 @@ export function formatTranscriptRecord(entry: HooveredMessage): string {
 }
 
 export default class TranscriptStore {
-    readonly #store: TelegramStateStore;
+    readonly #store: ChatStateStore;
     readonly #sessionName: string;
     readonly #flushChains = new Map<string, Promise<void>>();
 

@@ -1,8 +1,5 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { readConfig } from "../Config.ts";
-import Plurnkbot from "../Plurnkbot.ts";
-import type { AcpBridgePort } from "../telegram/PlurnkAcpBridge.ts";
 import type {
     TelegramChatRole,
     TelegramDownloadedFile,
@@ -11,13 +8,16 @@ import type {
     TelegramParticipant,
     TelegramSendOptions,
     TelegramTransport,
-} from "../telegram/TelegramClient.ts";
-import { SqliteTelegramStateStore } from "../telegram/TelegramStateStore.ts";
+} from "../adapters/telegram/TelegramClient.ts";
+import { SqliteChatStateStore } from "../chat/ChatStateStore.ts";
+import type { AcpBridgePort } from "../chat/PlurnkAcpBridge.ts";
+import { readConfig } from "../Config.ts";
+import Plurnkbot from "../Plurnkbot.ts";
 import {
+    buildChatMediaResourceUri,
     buildPlurnkMcpResourceUri,
-    buildTelegramMediaResourceUri,
     MCP_ENDPOINT_PATH,
-    parseTelegramMediaResourceUri,
+    parseChatMediaResourceUri,
 } from "./PlurnkbotMcpServer.ts";
 
 class MockTelegramForMcp implements TelegramTransport {
@@ -91,8 +91,8 @@ class MockTelegramForMcp implements TelegramTransport {
 }
 
 describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
-    it("{§plurnkbot-mcp} enforces loopback-only access, bearer auth, X-Plurnk-Workspace/X-Plurnk-Session scoping, and tool execution", async (t) => {
-        const store = await SqliteTelegramStateStore.open(":memory:");
+    it("{§plurnkbot-mcp} enforces loopback-only access, bearer auth, X-Plurnk-Workspace/X-Plurnk-Session scoping, and tool/resource execution", async (t) => {
+        const store = await SqliteChatStateStore.open(":memory:");
         t.after(() => store.close());
 
         const telegram = new MockTelegramForMcp();
@@ -124,38 +124,42 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
         assert.ok(summary.mcpUrl !== null);
 
         const groupWs = await store.upsertWorkspace({
-            ownerTgid: "1001",
+            ownerId: "1001",
             workspaceId: "tg-111",
             label: "Alpha Group",
             kind: "group",
-            chatId: "-100111",
+            engine: "telegram",
+            roomId: "-100111",
             active: true,
         });
         await store.upsertWorkspace({
-            ownerTgid: "1001",
+            ownerId: "1001",
             workspaceId: "tg-222",
             label: "Paused Group",
             kind: "group",
-            chatId: "-100222",
+            engine: "telegram",
+            roomId: "-100222",
             active: false,
         });
         await store.upsertWorkspace({
-            ownerTgid: "1001",
+            ownerId: "1001",
             workspaceId: "personal",
             label: "Personal",
             kind: "personal",
-            chatId: null,
+            engine: "telegram",
+            roomId: null,
             active: true,
         });
         await store.upsertWorkspace({
-            ownerTgid: "2002",
+            ownerId: "2002",
             workspaceId: "tg-999",
             label: "Other Owner Group",
             kind: "group",
-            chatId: "-100999",
+            engine: "telegram",
+            roomId: "-100999",
             active: true,
         });
-        await store.upsertTopic(groupWs.id, 42, "Deploy Pipeline", false);
+        await store.upsertTopic(groupWs.id, "42", "Deploy Pipeline", false);
 
         const callMcp = (
             token: string | null,
@@ -280,35 +284,33 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
         };
         const sendPayload = JSON.parse(sendJson.result.content[0].text) as {
             ok: boolean;
-            chatId: string;
+            roomId: string;
+            engine: string;
         };
         assert.equal(sendPayload.ok, true);
-        assert.equal(sendPayload.chatId, "-100111");
+        assert.equal(sendPayload.roomId, "-100111");
+        assert.equal(sendPayload.engine, "telegram");
 
-        const topicRes = await callMcp(
-            mcpToken,
-            "tg-111",
-            {
-                jsonrpc: "2.0",
-                id: 6,
-                method: "tools/call",
-                params: {
-                    name: "send_message",
-                    arguments: { text: "Topic update" },
-                    _meta: { plurnkWorkspace: "tg-111", plurnkSession: "topic-42" },
-                },
+        const topicRes = await callMcp(mcpToken, "tg-111", {
+            jsonrpc: "2.0",
+            id: 6,
+            method: "tools/call",
+            params: {
+                name: "send_message",
+                arguments: { text: "Topic update" },
+                _meta: { plurnkWorkspace: "tg-111", plurnkSession: "topic-42" },
             },
-        );
+        });
         const topicJson = (await topicRes.json()) as {
             result: { content: Array<{ text: string }> };
         };
         const topicPayload = JSON.parse(topicJson.result.content[0].text) as {
             ok: boolean;
-            threadId: number;
+            threadId: string;
             sessionName: string;
         };
         assert.equal(topicPayload.ok, true);
-        assert.equal(topicPayload.threadId, 42);
+        assert.equal(topicPayload.threadId, "42");
         assert.equal(topicPayload.sessionName, "topic-42");
 
         // 8. room_info returns topic metadata and chat admins
@@ -328,10 +330,12 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
         };
         const infoPayload = JSON.parse(infoJson.result.content[0].text) as {
             topicTitle: string;
-            admins: Array<{ tgid: string }>;
+            engine: string;
+            admins: Array<{ userId: string }>;
         };
         assert.equal(infoPayload.topicTitle, "Deploy Pipeline");
-        assert.equal(infoPayload.admins[0].tgid, "1001");
+        assert.equal(infoPayload.engine, "telegram");
+        assert.equal(infoPayload.admins[0].userId, "1001");
 
         // 9. react and personal DM send_message
         await callMcp(mcpToken, "tg-111", {
@@ -353,20 +357,25 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
         assert.equal(telegram.sent[1].options?.threadId, 42);
         assert.equal(telegram.sent[2].chatId, "1001");
 
-        // 10. Lazy MCP media resources: templates, workspace-scoped listing, binary blob & UTF-8 text reads, and isolation
+        // 10. Lazy MCP media resources: canonical chat://media/{messageId} only (no legacy telegram://)
         assert.equal(
             buildPlurnkMcpResourceUri(
                 "plurnkbot",
-                buildTelegramMediaResourceUri("42", "voice.ogg"),
+                buildChatMediaResourceUri("42", "voice.ogg"),
             ),
-            "plurnkbot:///resources/telegram%3A%2F%2Fmedia%2F42%2Fvoice.ogg",
+            "plurnkbot:///resources/chat%3A%2F%2Fmedia%2F42%2Fvoice.ogg",
         );
-        assert.deepEqual(parseTelegramMediaResourceUri("telegram://media/42/voice.ogg"), {
+        assert.deepEqual(parseChatMediaResourceUri("chat://media/42/voice.ogg"), {
             messageId: "42",
             fileName: "voice.ogg",
         });
-        assert.equal(parseTelegramMediaResourceUri("telegram://media/42/.."), null);
-        assert.equal(parseTelegramMediaResourceUri("file:///etc/passwd"), null);
+        assert.deepEqual(parseChatMediaResourceUri("chat://media/%24ev12345/pic.png"), {
+            messageId: "$ev12345",
+            fileName: "pic.png",
+        });
+        assert.equal(parseChatMediaResourceUri("chat://media/42/.."), null);
+        assert.equal(parseChatMediaResourceUri("telegram://media/42/voice.ogg"), null);
+        assert.equal(parseChatMediaResourceUri("file:///etc/passwd"), null);
 
         const initCapsRes = await callMcp(mcpToken, "tg-111", {
             jsonrpc: "2.0",
@@ -386,39 +395,39 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
         const templatesJson = (await templatesRes.json()) as {
             result: { resourceTemplates: Array<{ uriTemplate: string }> };
         };
-        assert.equal(templatesJson.result.resourceTemplates[0]?.uriTemplate, "telegram://media/{messageId}");
+        assert.equal(templatesJson.result.resourceTemplates[0]?.uriTemplate, "chat://media/{messageId}");
 
         const oggBytes = new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02]);
         const noteBytes = new TextEncoder().encode("hello from notes\n");
         telegram.files.set("voice-file-42", oggBytes);
         telegram.files.set("note-file-43", noteBytes);
-        await store.upsertTelegramMedia({
+        await store.upsertChatMedia({
             workspaceBindingId: groupWs.id,
             messageId: "42",
             sessionName: "chat",
-            fileId: "voice-file-42",
+            mediaRef: "voice-file-42",
             kind: "voice",
             mimeType: "audio/ogg",
             fileName: "voice.ogg",
             sizeBytes: oggBytes.byteLength,
             durationSec: 14,
         });
-        await store.upsertTelegramMedia({
+        await store.upsertChatMedia({
             workspaceBindingId: groupWs.id,
             messageId: "43",
             sessionName: "chat",
-            fileId: "note-file-43",
+            mediaRef: "note-file-43",
             kind: "document",
             mimeType: "text/plain",
             fileName: "notes.txt",
             sizeBytes: noteBytes.byteLength,
             durationSec: null,
         });
-        await store.upsertTelegramMedia({
+        await store.upsertChatMedia({
             workspaceBindingId: groupWs.id,
             messageId: "44",
             sessionName: "chat",
-            fileId: "huge-file-44",
+            mediaRef: "huge-file-44",
             kind: "audio",
             mimeType: "audio/mpeg",
             fileName: "huge.mp3",
@@ -437,7 +446,7 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
         assert.equal(resListJson.result.resources.length, 3);
         assert.ok(
             resListJson.result.resources.some(
-                (r) => r.uri === "telegram://media/42/voice.ogg" && r.mimeType === "audio/ogg",
+                (r) => r.uri === "chat://media/42/voice.ogg" && r.mimeType === "audio/ogg",
             ),
         );
         assert.equal(telegram.downloads.length, 0, "resources/list must never eagerly download bytes");
@@ -447,7 +456,7 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
             jsonrpc: "2.0",
             id: 13,
             method: "resources/read",
-            params: { uri: "telegram://media/42/voice.ogg" },
+            params: { uri: "chat://media/42/voice.ogg" },
         });
         const readVoiceJson = (await readVoiceRes.json()) as {
             result: { contents: Array<{ uri: string; mimeType: string; blob?: string }> };
@@ -465,7 +474,7 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
             jsonrpc: "2.0",
             id: 14,
             method: "resources/read",
-            params: { uri: "telegram://media/43/notes.txt" },
+            params: { uri: "chat://media/43/notes.txt" },
         });
         const readNoteJson = (await readNoteRes.json()) as {
             result: { contents: Array<{ uri: string; mimeType: string; text?: string }> };
@@ -477,7 +486,7 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
             jsonrpc: "2.0",
             id: 15,
             method: "resources/read",
-            params: { uri: "telegram://media/44/huge.mp3" },
+            params: { uri: "chat://media/44/huge.mp3" },
         });
         const oversizedJson = (await oversizedRes.json()) as { error?: { code: number } };
         assert.equal(oversizedJson.error?.code, -32000);
@@ -488,7 +497,7 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
             jsonrpc: "2.0",
             id: 16,
             method: "resources/read",
-            params: { uri: "telegram://media/42/voice.ogg" },
+            params: { uri: "chat://media/42/voice.ogg" },
         });
         const crossMediaJson = (await crossMediaRes.json()) as { error?: { code: number } };
         assert.equal(crossMediaJson.error?.code, -32002);
@@ -498,16 +507,22 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
             jsonrpc: "2.0",
             id: 17,
             method: "resources/read",
-            params: { uri: "telegram://media/42/voice.ogg" },
+            params: { uri: "chat://media/42/voice.ogg" },
         });
-        assert.equal(((await pausedMediaRes.json()) as { error?: { code: number } }).error?.code, -32002);
+        assert.equal(
+            ((await pausedMediaRes.json()) as { error?: { code: number } }).error?.code,
+            -32002,
+        );
 
         const badUriRes = await callMcp(mcpToken, "tg-111", {
             jsonrpc: "2.0",
             id: 18,
             method: "resources/read",
-            params: { uri: "file:///etc/passwd" },
+            params: { uri: "telegram://media/42/voice.ogg" },
         });
-        assert.equal(((await badUriRes.json()) as { error?: { code: number } }).error?.code, -32602);
+        assert.equal(
+            ((await badUriRes.json()) as { error?: { code: number } }).error?.code,
+            -32602,
+        );
     });
 });

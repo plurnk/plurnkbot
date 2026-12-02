@@ -1,4 +1,4 @@
-// {§plurnkbot-telegram-bridge}
+// {§plurnkbot-chat-bridge}
 // SSE Watch client for plurnk-service GET /notifications (notifications/snapshot + Last-Event-ID
 // replay + session/replied) and reply body extraction helpers.
 export const SUBSCRIBED_NOTIFICATION_EVENTS = Object.freeze([

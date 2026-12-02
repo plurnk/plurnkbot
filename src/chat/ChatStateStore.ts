@@ -1,43 +1,45 @@
-// {§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam}
-// Storage seam for Telegram workspace bindings, DM preferences, forum topics,
-// transcript spools, and update deduplication, plus the built-in SqlRite store.
+// {§plurnkbot-chat-bridge} {§plurnkbot-backend-seam}
+// Engine-neutral storage seam for workspace bindings, DM preferences, thread topics,
+// transcript spools, lazy media index, and event deduplication, plus the built-in SqlRite store.
 import { mkdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import SqlRite from "@possumtech/sqlrite";
-import type { TelegramMediaKind } from "./TelegramClient.ts";
+import type { ChatEngine, ChatMediaKind } from "./ChatAdapter.ts";
 
 export type WorkspaceKind = "personal" | "group";
 
 export interface BoundWorkspace {
     readonly id: number;
-    readonly ownerTgid: string;
+    readonly ownerId: string;
     readonly workspaceId: string;
     readonly label: string;
     readonly kind: WorkspaceKind;
-    readonly chatId: string | null;
+    readonly engine: ChatEngine;
+    readonly roomId: string | null;
     readonly active: boolean;
     readonly lastHooveredAt: number | null;
 }
 
 export interface UpsertBoundWorkspaceInput {
-    readonly ownerTgid: string;
+    readonly ownerId: string;
     readonly workspaceId: string;
     readonly label: string;
     readonly kind: WorkspaceKind;
-    readonly chatId: string | null;
+    readonly engine: ChatEngine;
+    readonly roomId: string | null;
     readonly active: boolean;
 }
 
 export interface DmPreferenceRecord {
-    readonly ownerTgid: string;
+    readonly ownerId: string;
     readonly activeWorkspaceId: string;
     readonly activeSessionName: string;
 }
 
-export interface TelegramTopicRecord {
+export interface ChatTopicRecord {
     readonly workspaceBindingId: number;
-    readonly threadId: number;
+    readonly threadId: string;
     readonly title: string;
     readonly closed: boolean;
 }
@@ -49,12 +51,12 @@ export interface TranscriptSpoolRow {
     readonly line: string;
 }
 
-export interface TelegramMediaRecord {
+export interface ChatMediaRecord {
     readonly workspaceBindingId: number;
     readonly messageId: string;
     readonly sessionName: string;
-    readonly fileId: string;
-    readonly kind: TelegramMediaKind;
+    readonly mediaRef: string;
+    readonly kind: ChatMediaKind;
     readonly mimeType: string;
     readonly fileName: string;
     readonly sizeBytes: number | null;
@@ -62,37 +64,49 @@ export interface TelegramMediaRecord {
     readonly createdAt?: string;
 }
 
-export interface TelegramStateStore {
-    recordTelegramUpdate(updateId: number, receivedAt: number, maxRows: number): Promise<boolean>;
+export interface ChatStateStore {
+    recordChatEvent(
+        engine: ChatEngine,
+        eventId: string,
+        receivedAt: number,
+        maxRows: number,
+    ): Promise<boolean>;
 
-    getWorkspaceByChatId(chatId: string): Promise<BoundWorkspace | null>;
+    getWorkspaceByRoom(engine: ChatEngine, roomId: string): Promise<BoundWorkspace | null>;
     getWorkspaceByOwnerAndId(
-        ownerTgid: string,
+        ownerId: string,
         workspaceId: string,
     ): Promise<BoundWorkspace | null>;
-    listWorkspacesByOwner(ownerTgid: string): Promise<readonly BoundWorkspace[]>;
+    listWorkspacesByOwner(ownerId: string): Promise<readonly BoundWorkspace[]>;
     upsertWorkspace(input: UpsertBoundWorkspaceInput): Promise<BoundWorkspace>;
-    deactivateWorkspaceByChatId(chatId: string): Promise<BoundWorkspace | null>;
-    detachChatIdFromWorkspace(chatId: string): Promise<void>;
-    migrateWorkspaceChatId(oldChatId: string, newChatId: string): Promise<BoundWorkspace | null>;
+    deactivateWorkspaceByRoom(
+        engine: ChatEngine,
+        roomId: string,
+    ): Promise<BoundWorkspace | null>;
+    detachRoomFromWorkspace(engine: ChatEngine, roomId: string): Promise<void>;
+    migrateWorkspaceRoom(
+        engine: ChatEngine,
+        oldRoomId: string,
+        newRoomId: string,
+    ): Promise<BoundWorkspace | null>;
     touchWorkspaceHoovered(bindingId: number, hooveredAt: number): Promise<void>;
 
-    getDmPreference(ownerTgid: string): Promise<DmPreferenceRecord | null>;
-    setDmActiveWorkspace(ownerTgid: string, workspaceId: string): Promise<void>;
-    setDmActiveSession(ownerTgid: string, sessionName: string): Promise<void>;
+    getDmPreference(ownerId: string): Promise<DmPreferenceRecord | null>;
+    setDmActiveWorkspace(ownerId: string, workspaceId: string): Promise<void>;
+    setDmActiveSession(ownerId: string, sessionName: string): Promise<void>;
 
     upsertTopic(
         bindingId: number,
-        threadId: number,
+        threadId: string,
         title: string,
         closed?: boolean,
-    ): Promise<TelegramTopicRecord>;
+    ): Promise<ChatTopicRecord>;
     updateTopicClosed(
         bindingId: number,
-        threadId: number,
+        threadId: string,
         closed: boolean,
-    ): Promise<TelegramTopicRecord | null>;
-    getTopic(bindingId: number, threadId: number): Promise<TelegramTopicRecord | null>;
+    ): Promise<ChatTopicRecord | null>;
+    getTopic(bindingId: number, threadId: string): Promise<ChatTopicRecord | null>;
 
     appendTranscriptSpool(
         bindingId: number,
@@ -113,34 +127,35 @@ export interface TelegramStateStore {
     ): Promise<void>;
     trimTranscriptSpool(bindingId: number, sessionName: string, maxRows: number): Promise<void>;
 
-    upsertTelegramMedia?(record: TelegramMediaRecord): Promise<TelegramMediaRecord>;
-    getTelegramMedia?(bindingId: number, messageId: string): Promise<TelegramMediaRecord | null>;
-    listTelegramMedia?(bindingId: number, limit?: number): Promise<readonly TelegramMediaRecord[]>;
-    trimTelegramMedia?(bindingId: number, maxRows: number): Promise<void>;
+    upsertChatMedia?(record: ChatMediaRecord): Promise<ChatMediaRecord>;
+    getChatMedia?(bindingId: number, messageId: string): Promise<ChatMediaRecord | null>;
+    listChatMedia?(bindingId: number, limit?: number): Promise<readonly ChatMediaRecord[]>;
+    trimChatMedia?(bindingId: number, maxRows: number): Promise<void>;
 
     close?(): Promise<void>;
 }
 
 interface RawWorkspaceRow {
     readonly id: number;
-    readonly owner_tgid: string;
+    readonly owner_id: string;
     readonly workspace_id: string;
     readonly label: string;
     readonly kind: string;
-    readonly chat_id: string | null;
+    readonly engine: string;
+    readonly room_id: string | null;
     readonly active: number;
     readonly last_hoovered_at: number | null;
 }
 
 interface RawDmPreferenceRow {
-    readonly owner_tgid: string;
+    readonly owner_id: string;
     readonly active_workspace_id: string;
     readonly active_session_name: string;
 }
 
 interface RawTopicRow {
     readonly workspace_id: number;
-    readonly thread_id: number;
+    readonly thread_id: string;
     readonly title: string;
     readonly closed: number;
 }
@@ -156,7 +171,7 @@ interface RawMediaRow {
     readonly workspace_id: number;
     readonly message_id: string;
     readonly session_name: string;
-    readonly file_id: string;
+    readonly media_ref: string;
     readonly kind: string;
     readonly mime_type: string;
     readonly file_name: string;
@@ -168,17 +183,18 @@ interface RawMediaRow {
 function mapWorkspaceRow(row: RawWorkspaceRow): BoundWorkspace {
     return {
         id: row.id,
-        ownerTgid: row.owner_tgid,
+        ownerId: row.owner_id,
         workspaceId: row.workspace_id,
         label: row.label,
         kind: row.kind as WorkspaceKind,
-        chatId: row.chat_id,
+        engine: row.engine,
+        roomId: row.room_id,
         active: row.active === 1,
         lastHooveredAt: row.last_hoovered_at,
     };
 }
 
-function mapTopicRow(row: RawTopicRow): TelegramTopicRecord {
+function mapTopicRow(row: RawTopicRow): ChatTopicRecord {
     return {
         workspaceBindingId: row.workspace_id,
         threadId: row.thread_id,
@@ -187,13 +203,13 @@ function mapTopicRow(row: RawTopicRow): TelegramTopicRecord {
     };
 }
 
-function mapMediaRow(row: RawMediaRow): TelegramMediaRecord {
+function mapMediaRow(row: RawMediaRow): ChatMediaRecord {
     return {
         workspaceBindingId: row.workspace_id,
         messageId: row.message_id,
         sessionName: row.session_name,
-        fileId: row.file_id,
-        kind: row.kind as TelegramMediaKind,
+        mediaRef: row.media_ref,
+        kind: row.kind as ChatMediaKind,
         mimeType: row.mime_type,
         fileName: row.file_name,
         sizeBytes: row.size_bytes,
@@ -205,7 +221,7 @@ function mapMediaRow(row: RawMediaRow): TelegramMediaRecord {
 const MIGRATIONS_DIR = fileURLToPath(new URL("../../migrations", import.meta.url));
 const SQL_DIR = fileURLToPath(new URL("../../sql", import.meta.url));
 
-export async function openTelegramDatabase(dbPath: string): Promise<SqlRite> {
+export async function openChatDatabase(dbPath: string): Promise<SqlRite> {
     if (dbPath !== ":memory:") {
         await mkdir(dirname(resolve(dbPath)), { recursive: true });
     }
@@ -216,7 +232,7 @@ export async function openTelegramDatabase(dbPath: string): Promise<SqlRite> {
     });
 }
 
-export class SqliteTelegramStateStore implements TelegramStateStore {
+export class SqliteChatStateStore implements ChatStateStore {
     readonly #db: SqlRite;
     readonly #ownsDb: boolean;
 
@@ -225,9 +241,9 @@ export class SqliteTelegramStateStore implements TelegramStateStore {
         this.#ownsDb = options.ownsDb ?? false;
     }
 
-    static async open(dbPath: string): Promise<SqliteTelegramStateStore> {
-        const db = await openTelegramDatabase(dbPath);
-        return new SqliteTelegramStateStore(db, { ownsDb: true });
+    static async open(dbPath: string): Promise<SqliteChatStateStore> {
+        const db = await openChatDatabase(dbPath);
+        return new SqliteChatStateStore(db, { ownsDb: true });
     }
 
     get db(): SqlRite {
@@ -240,76 +256,87 @@ export class SqliteTelegramStateStore implements TelegramStateStore {
         }
     }
 
-    async recordTelegramUpdate(
-        updateId: number,
+    async recordChatEvent(
+        engine: ChatEngine,
+        eventId: string,
         receivedAt: number,
         maxRows: number,
     ): Promise<boolean> {
-        const inserted = await this.#db.recordTelegramUpdate.get<{ readonly update_id: number }>({
-            updateId,
+        const inserted = await this.#db.recordChatEvent.get<{ readonly event_id: string }>({
+            engine,
+            eventId,
             receivedAt,
         });
         if (!inserted) {
             return false;
         }
-        await this.#db.trimTelegramUpdates.run({ maxRows });
+        await this.#db.trimChatEvents.run({ engine, maxRows });
         return true;
     }
 
-    async getWorkspaceByChatId(chatId: string): Promise<BoundWorkspace | null> {
-        const row = await this.#db.getWorkspaceByChatId.get<RawWorkspaceRow>({ chatId });
+    async getWorkspaceByRoom(engine: ChatEngine, roomId: string): Promise<BoundWorkspace | null> {
+        const row = await this.#db.getWorkspaceByRoom.get<RawWorkspaceRow>({ engine, roomId });
         return row ? mapWorkspaceRow(row) : null;
     }
 
     async getWorkspaceByOwnerAndId(
-        ownerTgid: string,
+        ownerId: string,
         workspaceId: string,
     ): Promise<BoundWorkspace | null> {
         const row = await this.#db.getWorkspaceByOwnerAndId.get<RawWorkspaceRow>({
-            ownerTgid,
+            ownerId,
             workspaceId,
         });
         return row ? mapWorkspaceRow(row) : null;
     }
 
-    async listWorkspacesByOwner(ownerTgid: string): Promise<readonly BoundWorkspace[]> {
-        const rows = await this.#db.listWorkspacesByOwner.all<RawWorkspaceRow>({ ownerTgid });
+    async listWorkspacesByOwner(ownerId: string): Promise<readonly BoundWorkspace[]> {
+        const rows = await this.#db.listWorkspacesByOwner.all<RawWorkspaceRow>({ ownerId });
         return rows.map(mapWorkspaceRow);
     }
 
     async upsertWorkspace(input: UpsertBoundWorkspaceInput): Promise<BoundWorkspace> {
         const row = await this.#db.upsertWorkspace.get<RawWorkspaceRow>({
-            ownerTgid: input.ownerTgid,
+            ownerId: input.ownerId,
             workspaceId: input.workspaceId,
             label: input.label,
             kind: input.kind,
-            chatId: input.chatId,
+            engine: input.engine,
+            roomId: input.roomId,
             active: input.active ? 1 : 0,
         });
         if (!row) {
             throw new Error(
-                `Failed to persist workspace binding ${input.ownerTgid}/${input.workspaceId}.`,
+                `Failed to persist workspace binding ${input.ownerId}/${input.workspaceId}.`,
             );
         }
         return mapWorkspaceRow(row);
     }
 
-    async deactivateWorkspaceByChatId(chatId: string): Promise<BoundWorkspace | null> {
-        const row = await this.#db.deactivateWorkspaceByChatId.get<RawWorkspaceRow>({ chatId });
+    async deactivateWorkspaceByRoom(
+        engine: ChatEngine,
+        roomId: string,
+    ): Promise<BoundWorkspace | null> {
+        const row = await this.#db.deactivateWorkspaceByRoom.get<RawWorkspaceRow>({
+            engine,
+            roomId,
+        });
         return row ? mapWorkspaceRow(row) : null;
     }
 
-    async detachChatIdFromWorkspace(chatId: string): Promise<void> {
-        await this.#db.detachChatIdFromWorkspace.run({ chatId });
+    async detachRoomFromWorkspace(engine: ChatEngine, roomId: string): Promise<void> {
+        await this.#db.detachRoomFromWorkspace.run({ engine, roomId });
     }
 
-    async migrateWorkspaceChatId(
-        oldChatId: string,
-        newChatId: string,
+    async migrateWorkspaceRoom(
+        engine: ChatEngine,
+        oldRoomId: string,
+        newRoomId: string,
     ): Promise<BoundWorkspace | null> {
-        const row = await this.#db.migrateWorkspaceChatId.get<RawWorkspaceRow>({
-            oldChatId,
-            newChatId,
+        const row = await this.#db.migrateWorkspaceRoom.get<RawWorkspaceRow>({
+            engine,
+            oldRoomId,
+            newRoomId,
         });
         return row ? mapWorkspaceRow(row) : null;
     }
@@ -318,42 +345,42 @@ export class SqliteTelegramStateStore implements TelegramStateStore {
         await this.#db.touchWorkspaceHoovered.run({ id: bindingId, hooveredAt });
     }
 
-    async getDmPreference(ownerTgid: string): Promise<DmPreferenceRecord | null> {
-        const row = await this.#db.getDmPreferenceByOwner.get<RawDmPreferenceRow>({ ownerTgid });
+    async getDmPreference(ownerId: string): Promise<DmPreferenceRecord | null> {
+        const row = await this.#db.getDmPreferenceByOwner.get<RawDmPreferenceRow>({ ownerId });
         if (!row) return null;
         return {
-            ownerTgid: row.owner_tgid,
+            ownerId: row.owner_id,
             activeWorkspaceId: row.active_workspace_id,
             activeSessionName: row.active_session_name,
         };
     }
 
-    async setDmActiveWorkspace(ownerTgid: string, workspaceId: string): Promise<void> {
+    async setDmActiveWorkspace(ownerId: string, workspaceId: string): Promise<void> {
         await this.#db.setDmActiveWorkspace.get({
-            ownerTgid,
+            ownerId,
             activeWorkspaceId: workspaceId,
         });
     }
 
-    async setDmActiveSession(ownerTgid: string, sessionName: string): Promise<void> {
+    async setDmActiveSession(ownerId: string, sessionName: string): Promise<void> {
         await this.#db.setDmActiveSession.get({
-            ownerTgid,
+            ownerId,
             activeSessionName: sessionName,
         });
     }
 
     async upsertTopic(
         bindingId: number,
-        threadId: number,
+        threadId: string,
         title: string,
         closed?: boolean,
-    ): Promise<TelegramTopicRecord> {
+    ): Promise<ChatTopicRecord> {
         let resolvedClosed = closed;
         if (resolvedClosed === undefined) {
             const existing = await this.getTopic(bindingId, threadId);
             resolvedClosed = existing?.closed ?? false;
         }
-        const row = await this.#db.upsertTelegramTopic.get<RawTopicRow>({
+        const row = await this.#db.upsertChatTopic.get<RawTopicRow>({
             workspaceId: bindingId,
             threadId,
             title,
@@ -367,10 +394,10 @@ export class SqliteTelegramStateStore implements TelegramStateStore {
 
     async updateTopicClosed(
         bindingId: number,
-        threadId: number,
+        threadId: string,
         closed: boolean,
-    ): Promise<TelegramTopicRecord | null> {
-        const row = await this.#db.updateTelegramTopicClosed.get<RawTopicRow>({
+    ): Promise<ChatTopicRecord | null> {
+        const row = await this.#db.updateChatTopicClosed.get<RawTopicRow>({
             workspaceId: bindingId,
             threadId,
             closed: closed ? 1 : 0,
@@ -378,8 +405,8 @@ export class SqliteTelegramStateStore implements TelegramStateStore {
         return row ? mapTopicRow(row) : null;
     }
 
-    async getTopic(bindingId: number, threadId: number): Promise<TelegramTopicRecord | null> {
-        const row = await this.#db.getTelegramTopic.get<RawTopicRow>({
+    async getTopic(bindingId: number, threadId: string): Promise<ChatTopicRecord | null> {
+        const row = await this.#db.getChatTopic.get<RawTopicRow>({
             workspaceId: bindingId,
             threadId,
         });
@@ -463,12 +490,12 @@ export class SqliteTelegramStateStore implements TelegramStateStore {
         });
     }
 
-    async upsertTelegramMedia(record: TelegramMediaRecord): Promise<TelegramMediaRecord> {
-        const row = await this.#db.upsertTelegramMedia.get<RawMediaRow>({
+    async upsertChatMedia(record: ChatMediaRecord): Promise<ChatMediaRecord> {
+        const row = await this.#db.upsertChatMedia.get<RawMediaRow>({
             workspaceId: record.workspaceBindingId,
             messageId: record.messageId,
             sessionName: record.sessionName,
-            fileId: record.fileId,
+            mediaRef: record.mediaRef,
             kind: record.kind,
             mimeType: record.mimeType,
             fileName: record.fileName,
@@ -477,36 +504,33 @@ export class SqliteTelegramStateStore implements TelegramStateStore {
         });
         if (!row) {
             throw new Error(
-                `Failed to persist Telegram media ${record.workspaceBindingId}/${record.messageId}.`,
+                `Failed to persist chat media ${record.workspaceBindingId}/${record.messageId}.`,
             );
         }
         return mapMediaRow(row);
     }
 
-    async getTelegramMedia(
-        bindingId: number,
-        messageId: string,
-    ): Promise<TelegramMediaRecord | null> {
-        const row = await this.#db.getTelegramMedia.get<RawMediaRow>({
+    async getChatMedia(bindingId: number, messageId: string): Promise<ChatMediaRecord | null> {
+        const row = await this.#db.getChatMedia.get<RawMediaRow>({
             workspaceId: bindingId,
             messageId,
         });
         return row ? mapMediaRow(row) : null;
     }
 
-    async listTelegramMedia(
+    async listChatMedia(
         bindingId: number,
         limit: number = 50,
-    ): Promise<readonly TelegramMediaRecord[]> {
-        const rows = await this.#db.listTelegramMedia.all<RawMediaRow>({
+    ): Promise<readonly ChatMediaRecord[]> {
+        const rows = await this.#db.listChatMedia.all<RawMediaRow>({
             workspaceId: bindingId,
             limit,
         });
         return rows.map(mapMediaRow);
     }
 
-    async trimTelegramMedia(bindingId: number, maxRows: number): Promise<void> {
-        await this.#db.trimTelegramMedia.run({
+    async trimChatMedia(bindingId: number, maxRows: number): Promise<void> {
+        await this.#db.trimChatMedia.run({
             workspaceId: bindingId,
             maxRows,
         });

@@ -2,7 +2,7 @@
 // - Spawns a real isolated plurnk-service child process on loopback.
 // - Serves a deterministic loopback OpenAI-compatible SSE LLM endpoint (for contract E2E).
 // - Serves a loopback Fake Telegram Bot API HTTP server so TelegramClient, TelegramPoller,
-//   TelegramBridge, PlurnkAcpBridge, NotificationsClient, and PlurnkbotMcpServer run unmocked.
+//   ChatBridge, TelegramAdapter, PlurnkAcpBridge, NotificationsClient, and PlurnkbotMcpServer run unmocked.
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";

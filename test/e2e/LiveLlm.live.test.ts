@@ -1,4 +1,4 @@
-// {§plurnkbot-telegram-bridge} {§plurnkbot-mcp}
+// {§plurnkbot-chat-bridge} {§plurnkbot-mcp}
 // Tier B real-LLM live E2E: exercises the full unmocked Plurnkbot + real plurnk-service
 // stack against a live local OpenAI/llama-server endpoint (default http://127.0.0.1:11435)
 // to verify real model tool calling, transcript tail reads, readOnlyHint MCP execution,
@@ -20,8 +20,8 @@ const LIVE_BASE_URL = (process.env.PLURNKBOT_LIVE_LLM_BASE_URL ?? "http://127.0.
 const LIVE_ADAPTER = process.env.PLURNKBOT_LIVE_LLM_ADAPTER ?? "llama-server";
 const LIVE_TIMEOUT_MS = Number(process.env.PLURNKBOT_LIVE_TIMEOUT_MS ?? "90000");
 
-describe("{§plurnkbot-telegram-bridge} {§plurnkbot-mcp} Live real-LLM E2E suite", () => {
-    it("{§plurnkbot-telegram-bridge} {§plurnkbot-mcp} verifies real LLM transcript tail reading, zero-friction MCP room_info, 1:1 reply threading, and DM replies", async (t) => {
+describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Live real-LLM E2E suite", () => {
+    it("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} verifies real LLM transcript tail reading, zero-friction MCP room_info, 1:1 reply threading, and DM replies", async (t) => {
         const probeRes = await fetch(`${LIVE_BASE_URL}/v1/models`).catch((err: unknown) => {
             throw new Error(
                 `Live LLM endpoint ${LIVE_BASE_URL}/v1/models is unreachable (${err instanceof Error ? err.message : String(err)}). Start local llama-server or set PLURNKBOT_LIVE_LLM_BASE_URL.`,

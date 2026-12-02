@@ -1,6 +1,6 @@
-// {§plurnkbot-telegram-bridge} {§plurnkbot-mcp} {§plurnkbot-runner}
+// {§plurnkbot-chat-bridge} {§plurnkbot-mcp} {§plurnkbot-runner}
 // Tier A real-daemon contract E2E: real plurnk-service child process + real Plurnkbot
-// (TelegramPoller, TelegramClient, TelegramBridge, PlurnkAcpBridge, NotificationsClient,
+// (TelegramPoller, TelegramClient, TelegramAdapter, ChatBridge, PlurnkAcpBridge, NotificationsClient,
 // PlurnkbotMcpServer) + loopback Fake Telegram Bot API + deterministic OpenAI SSE server.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
@@ -21,8 +21,8 @@ const TINY_PNG = Buffer.from(
     "base64",
 );
 
-describe("{§plurnkbot-telegram-bridge} {§plurnkbot-mcp} Real-daemon E2E contract suite", () => {
-    it("{§plurnkbot-telegram-bridge} {§plurnkbot-mcp} {§plurnkbot-runner} verifies transcript tail reads, 1:1 reply threading, MCP readOnlyHint vs proposal gates, DM elicitations, and lazy/native media end-to-end", async (t) => {
+describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract suite", () => {
+    it("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} {§plurnkbot-runner} verifies transcript tail reads, 1:1 reply threading, MCP readOnlyHint vs proposal gates, DM elicitations, and lazy/native media end-to-end", async (t) => {
         const fakeTg = await startFakeTelegramServer({
             botToken: "987654:e2e-real-daemon-token",
             botHandle: "plurnkbot",
@@ -195,7 +195,7 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-mcp} Real-daemon E2E contra
                     text.includes("9f3c2a1"),
                     `expected Bob's deploy hash in plurnk.read transcript receipt, got:\n${text}`,
                 );
-                const mediaMatch = /(plurnkbot:\/\/\/resources\/telegram%3A%2F%2Fmedia%2F11[^\s"\\]*)/u.exec(text);
+                const mediaMatch = /(plurnkbot:\/\/\/resources\/chat%3A%2F%2Fmedia%2F11[^\s"\\]*)/u.exec(text);
                 assert.ok(mediaMatch !== null, `expected lazy MCP media URI in transcript receipt, got:\n${text}`);
                 discoveredLazyMediaUri = mediaMatch[1];
                 return {
@@ -320,7 +320,7 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-mcp} Real-daemon E2E contra
             fakeTg.downloadedFiles.includes("photos/bob-board.png"),
             "lazy MCP resource read must download Bob's photo on demand over HTTP",
         );
-        assert.equal(bot.telegramBridge.hasPendingInteraction("1001"), true);
+        assert.equal(bot.chatBridge.hasPendingInteraction("1001"), true);
 
         // Verify group received ONLY a neutral button-free placeholder (no Approve buttons in group!)
         await waitFor(
@@ -392,7 +392,7 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-mcp} Real-daemon E2E contra
             () => fakeTg.editedMessages.some((e) => e.messageId === dmProposalCard.messageId),
             "DM proposal card collapse edit",
         );
-        assert.equal(bot.telegramBridge.hasPendingInteraction("1001"), false);
+        assert.equal(bot.chatBridge.hasPendingInteraction("1001"), false);
 
         // ------------------------------------------------------------------
         // Scenario 3: Real owner-DM plurnk.question -> real ACP elicitation/create
@@ -448,7 +448,7 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-mcp} Real-daemon E2E contra
                     .some((m) => m.chatId === "1001" && m.text.includes("Which environment") && m.inlineKeyboard !== null),
             "real DM elicitation card from plurnk.question",
         );
-        assert.equal(bot.telegramBridge.hasPendingInteraction("1001"), true);
+        assert.equal(bot.chatBridge.hasPendingInteraction("1001"), true);
 
         const elicCard = fakeTg.sentMessages
             .slice(sentBeforeScenario3)
@@ -475,7 +475,7 @@ describe("{§plurnkbot-telegram-bridge} {§plurnkbot-mcp} Real-daemon E2E contra
                     .some((m) => m.chatId === "1001" && m.text.includes("Deployed cleanly to staging.")),
             "Scenario 3 terminal done reply after elicitation",
         );
-        assert.equal(bot.telegramBridge.hasPendingInteraction("1001"), false);
+        assert.equal(bot.chatBridge.hasPendingInteraction("1001"), false);
 
         // ------------------------------------------------------------------
         // Scenario 4: Real DM photo attachment -> native ACP v2 staging

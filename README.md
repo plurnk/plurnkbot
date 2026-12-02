@@ -15,8 +15,8 @@ Talk to your own Plurnk workspaces from Telegram DMs, private groups, and Forum 
 - **Private-DM proposal approvals:** Approve or reject gated Plurnk actions directly inside your private Telegram DM (`✅ Approve` / `❌ Reject`, plus optional `🌐 Review in Web`), raced natively with `plurnk-web` — group chats see only a neutral status line with zero leaked command details or approval buttons.
 - **Multimodal media & lazy voice/image recall:** Photos, voice notes (`audio/ogg`), audio files, PDFs, static stickers, and text documents sent in DMs, `@mentions`, or replied-to wakes flow natively over ACP `session/prompt` into `session://<session>/attachments/...`. Untagged group media is indexed with zero downloads or daemon wakes and linked in `session://<session>/transcript/YYYY-MM-DD.jsonl` as lazy MCP resource URIs (`<plurnkbot:///resources/...>`) fetched on demand only when the model reads them.
 - **Telegram-native polish:** Safe Markdown → HTML formatting, continuous topic-aware typing indicators, `👀` wake reactions, full-chat transcript hoovering into `session://<session>/transcript/YYYY-MM-DD.jsonl`, and structured durable actor attribution.
-- **Optional proactive MCP tools & media resources:** Expose loopback `/mcp` (`send_message`, `react`, `room_info`, plus chat-scoped `telegram://media/{messageId}` resources) so Plurnk agents can proactively message, react, or lazily inspect earlier group media.
-- **Embeddable library:** Exported with clean `PlurnkBackend` and `TelegramStateStore` seams for multi-tenant or custom deployments.
+- **Optional proactive MCP tools & media resources:** Expose loopback `/mcp` (`send_message`, `react`, `room_info`, plus chat-scoped `chat://media/{messageId}` resources) so Plurnk agents can proactively message, react, or lazily inspect earlier group media.
+- **Engine-neutral embeddable library:** Exported with clean `ChatAdapter`, `ChatBridge`, `PlurnkBackend`, and `ChatStateStore` seams (with `TelegramAdapter` built in) for multi-engine, multi-tenant, or custom deployments.
 
 ## Quickstart
 

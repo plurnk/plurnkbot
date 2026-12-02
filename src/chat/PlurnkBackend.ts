@@ -1,8 +1,8 @@
-// {§plurnkbot-backend-seam} {§plurnkbot-telegram-bridge}
-// Runtime backend seam separating Telegram/ACP bridge mechanics from single-user vs. multi-tenant hosting.
+// {§plurnkbot-backend-seam} {§plurnkbot-chat-bridge}
+// Runtime backend seam separating chat/ACP bridge mechanics from single-user vs. multi-tenant hosting.
 import { timingSafeEqual } from "node:crypto";
 import { isValidWorkspaceId } from "../Config.ts";
-import type { TelegramParticipant } from "./TelegramClient.ts";
+import type { ChatEngine, ChatParticipant } from "./ChatAdapter.ts";
 
 export interface ResolvedPlurnkService {
     readonly origin: string;
@@ -17,21 +17,28 @@ export interface QuotaCheckResult {
 
 export interface PlurnkBackend {
     /**
-     * Authorize a Telegram participant for bot ownership (DMs, group linking, workspace switching).
-     * Return the owning tgid when permitted, or null to refuse.
+     * Authorize a chat participant for bot ownership (DMs, room linking, workspace switching).
+     * Return the canonical owning ownerId when permitted, or null to refuse.
      */
-    authorizeOwner(participant: TelegramParticipant): Promise<string | null>;
+    authorizeOwner(participant: ChatParticipant): Promise<string | null>;
 
     /**
-     * Ensure the Plurnk service backing `ownerTgid` is reachable and return connection coordinates.
+     * Resolve the engine-native userId for an authorized ownerId on a given chat engine
+     * (used to deliver proactive DMs, proposals, and elicitations).
+     * Defaults to ownerId when omitted (single-engine 1:1 identity).
+     */
+    resolveOwnerChatUserId?(ownerId: string, engine: ChatEngine): Promise<string | null>;
+
+    /**
+     * Ensure the Plurnk service backing `ownerId` is reachable and return connection coordinates.
      * Optional `workspaceId` lets multi-tenant backends provision workspace-specific roots.
      */
-    ensureService(ownerTgid: string, workspaceId?: string): Promise<ResolvedPlurnkService>;
+    ensureService(ownerId: string, workspaceId?: string): Promise<ResolvedPlurnkService>;
 
     /**
      * Optional pre-prompt quota check. Single-user backends omit this or return `{ overQuota: false }`.
      */
-    checkQuota?(ownerTgid: string): Promise<QuotaCheckResult>;
+    checkQuota?(ownerId: string): Promise<QuotaCheckResult>;
 
     /**
      * Validate a workspace identifier before creating or selecting a new workspace.
@@ -41,28 +48,27 @@ export interface PlurnkBackend {
 
     /**
      * Optional web deep-link URL for a workspace/session (powers "Review in Web" on proposal cards).
-     * Telegram Bot API requires HTTPS URLs on inline keyboard buttons; return null when unavailable.
      */
     buildWebSessionUrl?(workspaceId: string, sessionName: string): string | null;
 
     /**
-     * Optional web UI home URL referenced in /help and group-link greetings.
+     * Optional web UI home URL referenced in /help and room-link greetings.
      */
     readonly webHomeUrl?: string | null;
 
     /**
-     * Authenticate an inbound loopback `/mcp` Bearer token, returning the owning tgid or null.
+     * Authenticate an inbound loopback `/mcp` Bearer token, returning the owning ownerId or null.
      */
     authenticateMcpToken?(token: string): Promise<string | null>;
 
     /**
-     * When true, Telegram commands (/workspaces, /bind, /new, /sessions) query live workspaces
+     * When true, chat commands (/workspaces, /bind, /new, /sessions) query live workspaces
      * and sessions directly from plurnk-service via ACP `_plurnk/action`.
      */
     readonly discoverRemoteWorkspaces?: boolean;
 
     /**
-     * Whether unauthorized DM/group-link callers receive a polite refusal message.
+     * Whether unauthorized DM/room-link callers receive a polite refusal message.
      * Defaults to true.
      */
     readonly announceRefusal?: boolean;
@@ -80,7 +86,7 @@ export function buildWebSessionUrl(
 
 export interface SingleServiceBackendOptions {
     readonly plurnkUrl: string;
-    readonly ownerTgids: readonly string[];
+    readonly ownerIds: readonly string[];
     readonly authToken?: string | null;
     readonly publicUrl?: string | null;
     readonly mcpToken?: string | null;
@@ -89,8 +95,8 @@ export interface SingleServiceBackendOptions {
 
 export class SingleServiceBackend implements PlurnkBackend {
     readonly #plurnkUrl: string;
-    readonly #ownerTgids: ReadonlySet<string>;
-    readonly #primaryOwnerTgid: string | null;
+    readonly #ownerIds: ReadonlySet<string>;
+    readonly #primaryOwnerId: string | null;
     readonly #authToken: string | null;
     readonly #publicUrl: string | null;
     readonly #mcpToken: string | null;
@@ -98,8 +104,8 @@ export class SingleServiceBackend implements PlurnkBackend {
 
     constructor(options: SingleServiceBackendOptions) {
         this.#plurnkUrl = options.plurnkUrl.replace(/\/+$/u, "");
-        this.#ownerTgids = new Set(options.ownerTgids);
-        this.#primaryOwnerTgid = options.ownerTgids[0] ?? null;
+        this.#ownerIds = new Set(options.ownerIds);
+        this.#primaryOwnerId = options.ownerIds[0] ?? null;
         this.#authToken = options.authToken ?? null;
         this.#publicUrl =
             options.publicUrl !== undefined && options.publicUrl !== null
@@ -113,11 +119,11 @@ export class SingleServiceBackend implements PlurnkBackend {
         return this.#publicUrl;
     }
 
-    async authorizeOwner(participant: TelegramParticipant): Promise<string | null> {
-        return this.#ownerTgids.has(participant.tgid) ? participant.tgid : null;
+    async authorizeOwner(participant: ChatParticipant): Promise<string | null> {
+        return this.#ownerIds.has(participant.userId) ? participant.userId : null;
     }
 
-    async ensureService(_ownerTgid: string): Promise<ResolvedPlurnkService> {
+    async ensureService(_ownerId: string): Promise<ResolvedPlurnkService> {
         const token = this.#authToken;
         return {
             origin: this.#plurnkUrl,
@@ -140,7 +146,7 @@ export class SingleServiceBackend implements PlurnkBackend {
     }
 
     async authenticateMcpToken(token: string): Promise<string | null> {
-        if (this.#mcpToken === null || this.#primaryOwnerTgid === null) {
+        if (this.#mcpToken === null || this.#primaryOwnerId === null) {
             return null;
         }
         const expected = Buffer.from(this.#mcpToken, "utf8");
@@ -148,6 +154,6 @@ export class SingleServiceBackend implements PlurnkBackend {
         if (expected.byteLength !== candidate.byteLength || !timingSafeEqual(expected, candidate)) {
             return null;
         }
-        return this.#primaryOwnerTgid;
+        return this.#primaryOwnerId;
     }
 }

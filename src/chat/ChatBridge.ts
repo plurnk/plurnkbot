@@ -1,9 +1,8 @@
-// {§plurnkbot-telegram-bridge} {§plurnkbot-backend-seam}
-// Telegram ingress coordinator: webhook and long-polling update ingestion, admin-verified group
-// workspace binding (/bind), owner-demotion detach, forum topic sessions (#topic-<T>), inline
-// proposal approvals, full-chat transcript hoovering, DM workspace/session switching, and replies.
-import { randomBytes } from "node:crypto";
-import type { IncomingMessage, ServerResponse } from "node:http";
+// {§plurnkbot-chat-bridge} {§plurnkbot-backend-seam}
+// Engine-neutral chat bridge coordinator: event deduplication and per-room/owner serialization,
+// admin-verified room workspace binding (/bind), owner-demotion detach, thread sessions
+// (#topic-<id>), inline owner-DM proposal approvals and elicitations, full-chat transcript
+// hoovering, DM workspace/session/storage commands, and ACP/Watch reply delivery.
 import {
     isValidWorkspaceId,
     type GroupProposalPolicy,
@@ -11,37 +10,37 @@ import {
 } from "../Config.ts";
 import HttpError from "../HttpError.ts";
 import {
+    buildChatMediaResourceUri,
     buildPlurnkMcpResourceUri,
-    buildTelegramMediaResourceUri,
 } from "../mcp/PlurnkbotMcpServer.ts";
-import type {
-    AcpBridgePort,
-    AcpProposalPolicy,
-    AgentElicitationRequest,
-    AgentLoopStateEvent,
-    AgentProposalRequest,
-    AgentReplyEvent,
-    ExteriorActorPayload,
-    PromptAttachment,
-    RemoteWorkspaceSummary,
-} from "./PlurnkAcpBridge.ts";
-import type { PlurnkBackend } from "./PlurnkBackend.ts";
 import {
     DEFAULT_MAX_MEDIA_BYTES,
-    extractTelegramUpdateId,
     isSupportedMediaMimeType,
-    type TelegramBotCommand,
-    type TelegramChatRole,
-    type TelegramGroupProfile,
-    type TelegramInboundEvent,
-    type TelegramInlineKeyboard,
-    type TelegramMediaItem,
-    type TelegramParticipant,
-    type TelegramSendOptions,
-    type TelegramTransport,
-} from "./TelegramClient.ts";
-import { escapeTelegramHtml } from "./TelegramFormatting.ts";
-import type { BoundWorkspace, TelegramStateStore } from "./TelegramStateStore.ts";
+    type ChatAdapter,
+    type ChatButtonGrid,
+    type ChatCommand,
+    type ChatEngine,
+    type ChatInboundEvent,
+    type ChatMediaItem,
+    type ChatMemberRole,
+    type ChatParticipant,
+    type ChatRoomProfile,
+    type ChatSendOptions,
+} from "./ChatAdapter.ts";
+import type { BoundWorkspace, ChatStateStore } from "./ChatStateStore.ts";
+import {
+    buildPromptMessageId,
+    type AcpBridgePort,
+    type AcpProposalPolicy,
+    type AgentElicitationRequest,
+    type AgentLoopStateEvent,
+    type AgentProposalRequest,
+    type AgentReplyEvent,
+    type ExteriorActorPayload,
+    type PromptAttachment,
+    type RemoteWorkspaceSummary,
+} from "./PlurnkAcpBridge.ts";
+import type { PlurnkBackend } from "./PlurnkBackend.ts";
 import TranscriptStore, {
     type HooverReceipt,
     type TranscriptFlushSummary,
@@ -51,7 +50,7 @@ import TranscriptStore, {
 export const GROUP_SESSION_NAME = "chat";
 export const DM_SESSION_NAME = "dm";
 export const DEFAULT_PERSONAL_WORKSPACE_ID = "personal";
-export const DEFAULT_PRIVATE_BOT_COMMANDS: readonly TelegramBotCommand[] = Object.freeze([
+export const DEFAULT_PRIVATE_BOT_COMMANDS: readonly ChatCommand[] = Object.freeze([
     { command: "workspaces", description: "List and switch active DM workspace" },
     { command: "sessions", description: "List and switch active DM session" },
     { command: "new", description: "Create a workspace (/new <id> [label])" },
@@ -59,36 +58,34 @@ export const DEFAULT_PRIVATE_BOT_COMMANDS: readonly TelegramBotCommand[] = Objec
     { command: "storage", description: "Inspect storage usage or reclaim space" },
     { command: "help", description: "Show Plurnkbot commands and status" },
 ]);
-export const DEFAULT_GROUP_BOT_COMMANDS: readonly TelegramBotCommand[] = Object.freeze([
-    { command: "bind", description: "Bind this group to a Plurnk workspace" },
-    { command: "status", description: "Show bound workspace and topic session" },
-    { command: "help", description: "Show Plurnkbot group commands" },
+export const DEFAULT_GROUP_BOT_COMMANDS: readonly ChatCommand[] = Object.freeze([
+    { command: "bind", description: "Bind this room to a Plurnk workspace" },
+    { command: "status", description: "Show bound workspace and thread session" },
+    { command: "help", description: "Show Plurnkbot room commands" },
 ]);
 
 const TOPIC_SESSION_PREFIX = "topic-";
-const TOPIC_SESSION_PATTERN = /^topic-([1-9][0-9]{0,15})$/u;
+const TOPIC_ENCODED_PREFIX = "topic-u_";
+const SAFE_DIRECT_THREAD_PATTERN = /^[A-Za-z0-9._-]{1,58}$/u;
 const SESSION_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
 const DEFAULT_TYPING_INTERVAL_MS = 4000;
 const MAX_TYPING_DURATION_MS = 5 * 60 * 1000;
-const MAX_WEBHOOK_BODY_BYTES = 256 * 1024;
-const MAX_DEDUP_UPDATE_IDS = 10000;
+const MAX_DEDUP_EVENT_IDS = 10000;
 const MAX_WORKSPACE_ID_LENGTH = 63;
-const MAX_CALLBACK_DATA_BYTES = 64;
-const MAX_CALLBACK_TOKENS = 512;
 const DEFAULT_OWNER_ADMIN_CHECK_TTL_MS = 60_000;
 const MAX_ADMIN_CACHE_ENTRIES = 1024;
 const MAX_MEDIA_RECORDS_PER_WORKSPACE = 2000;
 const RESERVED_ACTORS = new Set(["_plurnk", ".", "..", "operator", "anonymous", "client", "owner"]);
 
-export interface TelegramBridgeOptions {
+export interface ChatBridgeOptions {
     readonly botHandle: string;
-    readonly store: TelegramStateStore;
+    readonly store: ChatStateStore;
     readonly backend: PlurnkBackend;
-    readonly telegram: TelegramTransport | null;
+    readonly adapter?: ChatAdapter | null;
+    readonly adapters?: readonly ChatAdapter[];
     readonly acpBridge: AcpBridgePort;
     readonly transcripts?: TranscriptStore;
     readonly typingIntervalMs?: number;
-    readonly canReadAllGroupMessages?: boolean;
     readonly ownerAdminCheckTtlMs?: number;
     readonly mcpAlias?: string | null;
     readonly maxMediaBytes?: number;
@@ -99,17 +96,18 @@ export interface TelegramBridgeOptions {
     readonly onError?: (stage: string, error: unknown) => void;
 }
 
-export interface IngestUpdateResult {
+export interface IngestEventsResult {
     readonly processed: number;
     readonly duplicate: boolean;
 }
 
-export function workspaceIdForGroup(chatId: string): string {
-    const digits = chatId.replace(/[^0-9]/gu, "");
-    if (digits.length === 0) {
-        throw new RangeError(`Cannot derive workspace id from chatId ${JSON.stringify(chatId)}.`);
+export function workspaceIdForRoom(roomId: string, engine: ChatEngine = "chat"): string {
+    const clean = slugifyWorkspaceSegment(roomId);
+    if (clean.length === 0) {
+        throw new RangeError(`Cannot derive workspace id from roomId ${JSON.stringify(roomId)}.`);
     }
-    return `tg-${digits.slice(0, 56)}`;
+    const prefix = slugifyWorkspaceSegment(engine) || "chat";
+    return `${prefix.slice(0, 12)}-${clean.slice(0, 48)}`;
 }
 
 export function defaultDmWorkspaceId(botHandle: string): string {
@@ -132,13 +130,13 @@ export function slugifyWorkspaceSegment(title: string): string {
 export function deriveGroupWorkspaceId(
     botHandle: string,
     groupTitle: string,
-    chatId: string,
+    roomId: string,
     existingIds: Iterable<string> = [],
 ): string {
     const prefix = defaultDmWorkspaceId(botHandle);
-    const digits = chatId.replace(/[^0-9]/gu, "");
+    const fallbackSlug = slugifyWorkspaceSegment(roomId);
     const slug = slugifyWorkspaceSegment(groupTitle);
-    const rawBody = slug.length > 0 ? slug : digits.length > 0 ? digits : "group";
+    const rawBody = slug.length > 0 ? slug : fallbackSlug.length > 0 ? fallbackSlug : "room";
     const trimBody = (value: string, limit: number): string => {
         const sliced = value.slice(0, limit).replace(/_+$/u, "");
         return sliced.length > 0 ? sliced : value.slice(0, Math.max(1, limit));
@@ -161,26 +159,44 @@ export function deriveGroupWorkspaceId(
             return candidate;
         }
     }
-    return workspaceIdForGroup(chatId);
+    return workspaceIdForRoom(roomId);
 }
 
-export function sessionNameForThread(threadId: number | null): string {
+export function sessionNameForThread(threadId: string | null): string {
     if (threadId === null) {
         return GROUP_SESSION_NAME;
     }
-    if (!Number.isSafeInteger(threadId) || threadId <= 0) {
-        throw new RangeError(`Invalid Telegram topic threadId: ${String(threadId)}.`);
+    const trimmed = threadId.trim();
+    if (trimmed.length === 0) {
+        throw new RangeError(`Invalid chat threadId: ${JSON.stringify(threadId)}.`);
     }
-    return `${TOPIC_SESSION_PREFIX}${threadId}`;
+    if (SAFE_DIRECT_THREAD_PATTERN.test(trimmed) && !trimmed.startsWith("u_")) {
+        return `${TOPIC_SESSION_PREFIX}${trimmed}`;
+    }
+    const encoded = Buffer.from(trimmed, "utf8").toString("base64url");
+    const candidate = `${TOPIC_ENCODED_PREFIX}${encoded}`;
+    if (candidate.length > 64) {
+        throw new RangeError(`Chat threadId exceeds session name ceiling: ${JSON.stringify(threadId)}.`);
+    }
+    return candidate;
 }
 
-export function threadIdFromSessionName(sessionName: string): number | null {
-    const match = TOPIC_SESSION_PATTERN.exec(sessionName);
-    if (match === null) {
-        return null;
+export function threadIdFromSessionName(sessionName: string): string | null {
+    if (sessionName.startsWith(TOPIC_ENCODED_PREFIX)) {
+        const payload = sessionName.slice(TOPIC_ENCODED_PREFIX.length);
+        if (payload.length === 0) return null;
+        try {
+            const decoded = Buffer.from(payload, "base64url").toString("utf8").trim();
+            return decoded.length > 0 ? decoded : null;
+        } catch {
+            return null;
+        }
     }
-    const parsed = Number(match[1]);
-    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+    if (sessionName.startsWith(TOPIC_SESSION_PREFIX)) {
+        const rest = sessionName.slice(TOPIC_SESSION_PREFIX.length);
+        return SAFE_DIRECT_THREAD_PATTERN.test(rest) ? rest : null;
+    }
+    return null;
 }
 
 export function isGroupSessionName(sessionName: string): boolean {
@@ -197,7 +213,16 @@ function sanitizeActorDisplayName(raw: string): string | undefined {
     return collapsed.length > 0 ? collapsed : undefined;
 }
 
-export function formatTelegramActor(participant: TelegramParticipant): ExteriorActorPayload {
+function formatInlineCode(raw: string): string {
+    const cleaned = raw.replace(/[\r\n`]+/gu, " ").trim();
+    return `\`${cleaned.length > 0 ? cleaned : "(empty)"}\``;
+}
+
+function sanitizeMarkdownInline(raw: string): string {
+    return raw.replace(/[\r\n]+/gu, " ").replace(/[*_~`]/gu, "").trim();
+}
+
+export function formatChatActor(participant: ChatParticipant): ExteriorActorPayload {
     const name = sanitizeActorDisplayName(participant.displayName);
     let handle: string | undefined;
     if (participant.username !== null) {
@@ -212,7 +237,7 @@ export function formatTelegramActor(participant: TelegramParticipant): ExteriorA
         }
     }
     return {
-        id: participant.tgid,
+        id: participant.userId,
         ...(handle !== undefined ? { handle } : {}),
         ...(name !== undefined ? { name } : {}),
     };
@@ -220,7 +245,7 @@ export function formatTelegramActor(participant: TelegramParticipant): ExteriorA
 
 function formatReplyProvenance(
     replyToMessageId: string,
-    replyToSender: TelegramParticipant | null,
+    replyToSender: ChatParticipant | null,
 ): string {
     if (replyToSender === null) {
         return `Replying to message ${replyToMessageId}`;
@@ -228,11 +253,11 @@ function formatReplyProvenance(
     if (replyToSender.isBot && replyToSender.username !== null) {
         return `Replying to message ${replyToMessageId} by @${replyToSender.username}`;
     }
-    const cleanName = sanitizeActorDisplayName(replyToSender.displayName) ?? replyToSender.tgid;
+    const cleanName = sanitizeActorDisplayName(replyToSender.displayName) ?? replyToSender.userId;
     const label =
         replyToSender.username !== null
             ? `${cleanName} (@${replyToSender.username})`
-            : `${cleanName} (tg:${replyToSender.tgid})`;
+            : `${cleanName} (${replyToSender.engine}:${replyToSender.userId})`;
     return `Replying to message ${replyToMessageId} by ${label}`;
 }
 
@@ -254,60 +279,33 @@ function parseSlashCommand(
     };
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
-    const chunks: Buffer[] = [];
-    let total = 0;
-    for await (const chunk of req) {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array | string);
-        total += buf.byteLength;
-        if (total > MAX_WEBHOOK_BODY_BYTES) {
-            throw new HttpError(
-                413,
-                "payload-too-large",
-                "Payload Too Large",
-                "Telegram webhook payload exceeds maximum size.",
-            );
-        }
-        chunks.push(buf);
-    }
-    try {
-        return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
-    } catch (cause) {
-        throw new HttpError(
-            400,
-            "invalid-webhook-payload",
-            "Bad Request",
-            "Telegram webhook body must be valid JSON.",
-            { cause },
-        );
-    }
-}
-
 interface PendingProposalRecord {
-    readonly ownerTgid: string;
-    readonly chatId: string;
+    readonly ownerId: string;
+    readonly ownerChatUserId: string;
+    readonly engine: ChatEngine;
+    readonly roomId: string;
     readonly messageId: string;
-    readonly summaryHtml: string;
-    readonly groupNotice?: {
-        readonly chatId: string;
-        readonly messageId: string;
-    };
+    readonly summaryMarkdown: string;
+    readonly groupNotice?: { readonly roomId: string; readonly messageId: string };
     readonly proposal: AgentProposalRequest;
     settled: boolean;
 }
 
 interface PendingElicitationRecord {
-    readonly ownerTgid: string;
-    readonly chatId: string;
+    readonly ownerId: string;
+    readonly ownerChatUserId: string;
+    readonly engine: ChatEngine;
+    readonly roomId: string;
     readonly messageId: string;
-    readonly summaryHtml: string;
+    readonly summaryMarkdown: string;
     readonly elicitation: AgentElicitationRequest;
+    readonly expectsFreeText: boolean;
     settled: boolean;
 }
 
 interface TypingHandle {
-    readonly timer: ReturnType<typeof setInterval>;
-    readonly deadline: ReturnType<typeof setTimeout>;
+    readonly timer: NodeJS.Timeout;
+    readonly deadline: NodeJS.Timeout;
 }
 
 interface WorkspaceChoice {
@@ -317,12 +315,21 @@ interface WorkspaceChoice {
     readonly active: boolean;
 }
 
-export default class TelegramBridge {
+function isSafeHttpsUrl(raw: string): boolean {
+    try {
+        return new URL(raw).protocol === "https:";
+    } catch {
+        return false;
+    }
+}
+
+export default class ChatBridge {
     readonly #botHandle: string;
     readonly #botHandleLower: string;
-    readonly #store: TelegramStateStore;
+    readonly #store: ChatStateStore;
     readonly #backend: PlurnkBackend;
-    readonly #telegram: TelegramTransport | null;
+    readonly #adapters = new Map<ChatEngine, ChatAdapter>();
+    readonly #defaultEngine: ChatEngine;
     readonly #acpBridge: AcpBridgePort;
     readonly #transcripts: TranscriptStore;
     readonly #typingIntervalMs: number;
@@ -333,34 +340,38 @@ export default class TelegramBridge {
     readonly #groupWake: GroupWakePolicy;
     readonly #groupProposals: GroupProposalPolicy;
     readonly #now: () => number;
-    readonly #onError: TelegramBridgeOptions["onError"];
-    readonly #pendingByKey = new Map<string, Promise<void>>();
-    readonly #inFlight = new Set<Promise<void>>();
+    readonly #onError: ((stage: string, error: unknown) => void) | undefined;
+    readonly #queues = new Map<string, Promise<void>>();
+    readonly #inFlightTasks = new Set<Promise<void>>();
     readonly #pendingProposals = new Map<string, PendingProposalRecord>();
     readonly #pendingElicitations = new Map<string, PendingElicitationRecord>();
     readonly #activeTextElicitationByOwner = new Map<string, PendingElicitationRecord>();
     readonly #typingHandles = new Map<string, TypingHandle>();
-    readonly #callbackTokens = new Map<string, string>();
     readonly #ownerAdminVerifiedAt = new Map<string, number>();
-    #canReadAllGroupMessages: boolean;
+    readonly #lastDmEngineByOwner = new Map<string, ChatEngine>();
 
-    constructor(options: TelegramBridgeOptions) {
-        this.#botHandle = options.botHandle;
-        this.#botHandleLower = options.botHandle.toLowerCase();
+    constructor(options: ChatBridgeOptions) {
+        this.#botHandle = options.botHandle.trim().replace(/^@+/u, "");
+        this.#botHandleLower = this.#botHandle.toLowerCase();
         this.#store = options.store;
         this.#backend = options.backend;
-        this.#telegram = options.telegram;
+        if (options.adapter !== undefined && options.adapter !== null) {
+            this.#adapters.set(options.adapter.engine, options.adapter);
+        }
+        for (const candidate of options.adapters ?? []) {
+            this.#adapters.set(candidate.engine, candidate);
+        }
+        this.#defaultEngine =
+            options.adapter?.engine ?? options.adapters?.[0]?.engine ?? "chat";
         this.#acpBridge = options.acpBridge;
         this.#transcripts = options.transcripts ?? new TranscriptStore({ store: options.store });
         this.#typingIntervalMs = options.typingIntervalMs ?? DEFAULT_TYPING_INTERVAL_MS;
-        this.#canReadAllGroupMessages = options.canReadAllGroupMessages ?? true;
         this.#ownerAdminCheckTtlMs =
             options.ownerAdminCheckTtlMs ?? DEFAULT_OWNER_ADMIN_CHECK_TTL_MS;
-        const normalizedAlias =
+        this.#mcpAlias =
             typeof options.mcpAlias === "string" && options.mcpAlias.trim().length > 0
                 ? options.mcpAlias.trim().toLowerCase()
                 : null;
-        this.#mcpAlias = normalizedAlias;
         this.#maxMediaBytes = options.maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
         this.#allowPublicGroups = options.allowPublicGroups ?? false;
         this.#groupWake = options.groupWake ?? "all";
@@ -369,36 +380,41 @@ export default class TelegramBridge {
         this.#onError = options.onError;
     }
 
-    get configured(): boolean {
-        return this.#telegram !== null;
-    }
-
-    setCanReadAllGroupMessages(canReadAll: boolean): void {
-        this.#canReadAllGroupMessages = canReadAll;
-    }
-
     get botHandle(): string {
         return this.#botHandle;
     }
 
-    async drain(timeoutMs?: number): Promise<void> {
+    getAdapter(engine: ChatEngine): ChatAdapter | null {
+        return this.#adapters.get(engine) ?? null;
+    }
+
+    #adapterFor(engine: ChatEngine): ChatAdapter | null {
+        return this.#adapters.get(engine) ?? this.#adapters.get(this.#defaultEngine) ?? null;
+    }
+
+    async #resolveOwnerChatUserId(ownerId: string, engine: ChatEngine): Promise<string | null> {
+        if (this.#backend.resolveOwnerChatUserId !== undefined) {
+            return await this.#backend.resolveOwnerChatUserId(ownerId, engine);
+        }
+        return ownerId;
+    }
+
+    async drain(timeoutMs = 5000): Promise<void> {
         this.#stopAllTyping();
-        const waitAll = async (): Promise<void> => {
-            while (this.#inFlight.size > 0) {
-                await Promise.allSettled([...this.#inFlight]);
-            }
-        };
-        if (timeoutMs === undefined) {
-            await waitAll();
+        if (this.#inFlightTasks.size === 0) {
             return;
         }
-        let timer: ReturnType<typeof setTimeout> | undefined;
+        const pending = Promise.allSettled([...this.#inFlightTasks]).then(() => undefined);
+        if (timeoutMs <= 0) {
+            await pending;
+            return;
+        }
+        let timer: NodeJS.Timeout | undefined;
         try {
             await Promise.race([
-                waitAll(),
-                new Promise<void>((resolve) => {
-                    timer = setTimeout(resolve, timeoutMs);
-                    timer.unref();
+                pending,
+                new Promise<void>((resolveDelay) => {
+                    timer = setTimeout(resolveDelay, timeoutMs);
                 }),
             ]);
         } finally {
@@ -408,165 +424,125 @@ export default class TelegramBridge {
         }
     }
 
-    async ingestUpdate(payload: unknown): Promise<IngestUpdateResult> {
-        if (this.#telegram === null) {
-            throw new HttpError(
-                503,
-                "telegram-unconfigured",
-                "Service Unavailable",
-                "Telegram bot integration is not configured on this instance.",
-                { retryable: false },
-            );
-        }
-
-        const events = this.#telegram.parseUpdate(payload);
-        const updateId = extractTelegramUpdateId(payload);
-
-        if (updateId !== null) {
-            const fresh = await this.#store.recordTelegramUpdate(
-                updateId,
+    async ingestEvents(
+        engine: ChatEngine,
+        eventId: string | null,
+        events: readonly ChatInboundEvent[],
+    ): Promise<IngestEventsResult> {
+        if (eventId !== null && eventId.length > 0) {
+            const admitted = await this.#store.recordChatEvent(
+                engine,
+                eventId,
                 Date.now(),
-                MAX_DEDUP_UPDATE_IDS,
+                MAX_DEDUP_EVENT_IDS,
             );
-            if (!fresh) {
+            if (!admitted) {
                 return { processed: 0, duplicate: true };
             }
         }
-
         for (const event of events) {
             await this.#admitEvent(event);
         }
-
         return { processed: events.length, duplicate: false };
     }
 
-    hasPendingInteraction(ownerTgid: string): boolean {
+    hasPendingInteraction(ownerId: string): boolean {
         for (const record of this.#pendingProposals.values()) {
-            if (!record.settled && record.ownerTgid === ownerTgid) {
+            if (!record.settled && record.ownerId === ownerId) {
                 return true;
             }
         }
         for (const record of this.#pendingElicitations.values()) {
-            if (!record.settled && record.ownerTgid === ownerTgid) {
+            if (!record.settled && record.ownerId === ownerId) {
                 return true;
             }
         }
         return false;
     }
 
-    async handleWebhook(req: IncomingMessage, res: ServerResponse): Promise<void> {
-        if (this.#telegram === null) {
-            throw new HttpError(
-                503,
-                "telegram-unconfigured",
-                "Service Unavailable",
-                "Telegram bot integration is not configured on this deployment.",
-                { retryable: false },
-            );
-        }
-
-        const header = req.headers["x-telegram-bot-api-secret-token"];
-        const secretToken = typeof header === "string" ? header : undefined;
-        this.#telegram.verifyWebhookSecret(secretToken);
-
-        const payload = await readJsonBody(req);
-        const result = await this.ingestUpdate(payload);
-        this.#writeJson(res, 200, { ok: true, ...result });
-    }
-
-    async processEvent(event: TelegramInboundEvent): Promise<void> {
+    async processEvent(event: ChatInboundEvent): Promise<void> {
         switch (event.kind) {
-            case "bot_group_joined":
-                await this.#onBotGroupJoined(event);
+            case "bot_room_joined":
+                await this.#onBotRoomJoined(event);
                 return;
-            case "bot_group_left":
-                await this.#onBotGroupLeft(event.chatId);
+            case "bot_room_left":
+                await this.#onBotRoomLeft(event.engine, event.roomId);
                 return;
             case "member_updated":
                 await this.#onMemberUpdated(event);
                 return;
-            case "group_migrated":
-                await this.#onGroupMigrated(event.oldChatId, event.newChatId);
+            case "room_migrated":
+                await this.#onRoomMigrated(event.engine, event.oldRoomId, event.newRoomId);
                 return;
             case "topic_updated":
                 await this.#onTopicUpdated(event);
                 return;
-            case "group_message":
-                await this.#onGroupMessage(event);
+            case "room_message":
+                await this.#onRoomMessage(event);
                 return;
             case "direct_message":
                 await this.#onDirectMessage(event);
                 return;
-            case "callback_query":
-                await this.#onCallbackQuery(event);
+            case "interaction":
+                await this.#onInteraction(event);
                 return;
         }
     }
 
-    #writeJson(res: ServerResponse, status: number, payload: unknown): void {
-        const body = `${JSON.stringify(payload)}\n`;
-        res.writeHead(status, {
-            "Cache-Control": "no-store",
-            "Content-Length": String(Buffer.byteLength(body, "utf8")),
-            "Content-Type": "application/json; charset=utf-8",
-            "X-Content-Type-Options": "nosniff",
-        });
-        res.end(body);
-    }
-
     #enqueue(key: string, stage: string, task: () => Promise<void>): void {
-        const previous = this.#pendingByKey.get(key) ?? Promise.resolve();
-        const run = previous
+        const previous = this.#queues.get(key) ?? Promise.resolve();
+        const next = previous
             .catch(() => undefined)
-            .then(async () => {
-                try {
-                    await task();
-                } catch (error) {
-                    this.#onError?.(stage, error);
-                }
+            .then(task)
+            .catch((error: unknown) => {
+                this.#onError?.(stage, error);
             });
-        const tracked = run.finally(() => {
-            this.#inFlight.delete(tracked);
-            if (this.#pendingByKey.get(key) === tracked) {
-                this.#pendingByKey.delete(key);
+        const tracked = next.finally(() => {
+            this.#inFlightTasks.delete(tracked);
+            if (this.#queues.get(key) === tracked) {
+                this.#queues.delete(key);
             }
         });
-        this.#inFlight.add(tracked);
-        this.#pendingByKey.set(key, tracked);
+        this.#queues.set(key, tracked);
+        this.#inFlightTasks.add(tracked);
     }
 
-    async #admitEvent(event: TelegramInboundEvent): Promise<void> {
+    async #admitEvent(event: ChatInboundEvent): Promise<void> {
         switch (event.kind) {
-            case "bot_group_left":
-                await this.#onBotGroupLeft(event.chatId);
+            case "bot_room_left":
+                await this.#onBotRoomLeft(event.engine, event.roomId);
                 return;
-            case "group_migrated":
-                await this.#onGroupMigrated(event.oldChatId, event.newChatId);
+            case "room_migrated":
+                await this.#onRoomMigrated(event.engine, event.oldRoomId, event.newRoomId);
                 return;
             case "topic_updated":
                 await this.#onTopicUpdated(event);
                 return;
-            case "bot_group_joined":
-                this.#enqueue(`chat:${event.group.chatId}`, "group-join", () =>
-                    this.#onBotGroupJoined(event),
+            case "bot_room_joined":
+                this.#enqueue(`room:${event.room.engine}:${event.room.roomId}`, "bot-join", () =>
+                    this.#onBotRoomJoined(event),
                 );
                 return;
             case "member_updated":
-                this.#enqueue(`chat:${event.group.chatId}`, "member-update", () =>
+                this.#enqueue(`room:${event.room.engine}:${event.room.roomId}`, "member-update", () =>
                     this.#onMemberUpdated(event),
                 );
                 return;
             case "direct_message":
-                this.#enqueue(`dm:${event.sender.tgid}`, "direct-message", () =>
-                    this.#onDirectMessage(event),
+                this.#enqueue(
+                    `dm:${event.engine}:${event.sender.userId}`,
+                    "direct-message",
+                    () => this.#onDirectMessage(event),
                 );
                 return;
-            case "callback_query":
-                this.#enqueue(`cb:${event.from.tgid}`, "callback-query", () =>
-                    this.#onCallbackQuery(event),
+            case "interaction":
+                this.#enqueue(
+                    `interaction:${event.engine}:${event.roomId ?? event.actor.userId}`,
+                    "interaction",
+                    () => this.#onInteraction(event),
                 );
                 return;
-            case "group_message": {
+            case "room_message": {
                 const slash = parseSlashCommand(event.rawText, this.#botHandleLower);
                 if (
                     slash !== null &&
@@ -574,81 +550,96 @@ export default class TelegramBridge {
                         slash.command === "status" ||
                         slash.command === "help")
                 ) {
-                    this.#enqueue(`chat:${event.group.chatId}`, "group-command", () =>
-                        this.#onGroupCommand(event, slash.command, slash.args),
+                    const sessionKey = sessionNameForThread(event.threadId);
+                    this.#enqueue(
+                        `room:${event.room.engine}:${event.room.roomId}:${sessionKey}`,
+                        "room-command",
+                        () => this.#onRoomCommand(event, slash.command, slash.args),
                     );
                     return;
                 }
 
-                const sessionName = sessionNameForThread(event.threadId);
-                const chatKey = `chat:${event.group.chatId}`;
-                const sessionKey = `${chatKey}:${sessionName}`;
-                if (this.#pendingByKey.has(chatKey) || this.#pendingByKey.has(sessionKey)) {
-                    this.#enqueue(sessionKey, "group-message", () => this.#onGroupMessage(event));
-                    return;
-                }
-                const spooled = await this.#hooverGroupMessage(event);
+                // Spool every room message synchronously with zero daemon wakes.
+                const spooled = await this.#hooverRoomMessage(event);
                 if (spooled === null) {
                     return;
                 }
-                if (
-                    (event.isMention || event.isReplyToBot || event.isCommand) &&
-                    this.#canWakeGroup(spooled.workspace, event.sender)
-                ) {
-                    this.#enqueue(sessionKey, "group-wake", () =>
-                        this.#dispatchGroupWake(spooled.workspace, event, spooled.hoovered),
-                    );
+                if (!event.isMention && !event.isReplyToBot && !event.isCommand) {
+                    return;
                 }
+                if (!(await this.#canWakeRoom(spooled.workspace, event.sender))) {
+                    return;
+                }
+                const sessionKey = sessionNameForThread(event.threadId);
+                this.#enqueue(
+                    `room:${event.room.engine}:${event.room.roomId}:${sessionKey}`,
+                    "room-wake",
+                    () => this.#dispatchRoomWake(spooled.workspace, event, spooled.hoovered),
+                );
                 return;
             }
         }
     }
 
     handleLoopState(event: AgentLoopStateEvent): void {
-        const key = `${event.ownerTgid}:${event.workspaceId}:${event.sessionName}`;
+        const key = `${event.ownerId}:${event.workspaceId}:${event.sessionName}`;
         if (event.state === "terminated") {
             this.#stopTyping(key);
             return;
         }
-        void this.#resolveDeliveryTarget(event.ownerTgid, event.workspaceId, event.sessionName)
+        void this.#resolveDeliveryTarget(event.ownerId, event.workspaceId, event.sessionName)
             .then((target) => {
                 if (target !== null) {
-                    this.#startTyping(key, target.chatId, target.threadId);
+                    this.#startTyping(key, target.engine, target.roomId, target.threadId);
                 }
             })
             .catch(() => undefined);
     }
 
     async deliverProposal(proposal: AgentProposalRequest): Promise<void> {
-        if (this.#telegram === null) {
-            throw new Error("Telegram transport is not configured.");
+        const workspace = await this.#store.getWorkspaceByOwnerAndId(
+            proposal.ownerId,
+            proposal.workspaceId,
+        );
+        const engine =
+            workspace?.engine ??
+            this.#lastDmEngineByOwner.get(proposal.ownerId) ??
+            this.#defaultEngine;
+        const adapter = this.#adapterFor(engine);
+        if (adapter === null) {
+            throw new Error(`Chat adapter '${engine}' is not configured for proposal delivery.`);
         }
         const target = await this.#resolveDeliveryTarget(
-            proposal.ownerTgid,
+            proposal.ownerId,
             proposal.workspaceId,
             proposal.sessionName,
         );
         if (target === null) {
             throw new Error(
-                `No active Telegram target for ${proposal.workspaceId}#${proposal.sessionName}.`,
+                `No active chat delivery target for ${proposal.ownerId}/${proposal.workspaceId}#${proposal.sessionName}.`,
+            );
+        }
+        const ownerChatUserId = await this.#resolveOwnerChatUserId(proposal.ownerId, adapter.engine);
+        if (ownerChatUserId === null) {
+            throw new Error(
+                `No ${adapter.engine} user identity resolved for owner ${proposal.ownerId}.`,
             );
         }
 
-        const isGroupTarget = target.chatId !== proposal.ownerTgid;
-        const workspace = isGroupTarget
-            ? await this.#store.getWorkspaceByOwnerAndId(proposal.ownerTgid, proposal.workspaceId)
-            : null;
-        const webUrl =
-            this.#backend.buildWebSessionUrl?.(proposal.workspaceId, proposal.sessionName) ?? null;
+        const isGroupTarget = target.kind === "group";
         const header = isGroupTarget
-            ? `<b>Approval requested</b> (<i>${escapeTelegramHtml(workspace?.label ?? proposal.workspaceId)}</i> · <code>#${escapeTelegramHtml(proposal.sessionName)}</code>)`
-            : "<b>Approval requested</b>";
-        const lines = [header, `<code>${escapeTelegramHtml(proposal.title)}</code>`];
-        if (proposal.description.length > 0 && proposal.description !== proposal.title) {
-            lines.push(escapeTelegramHtml(proposal.description.slice(0, 400)));
+            ? `**Approval requested** (*${sanitizeMarkdownInline(workspace?.label ?? proposal.workspaceId)}* · ${formatInlineCode(`#${proposal.sessionName}`)})`
+            : "**Approval requested**";
+        const lines = [header, formatInlineCode(proposal.title)];
+        if (proposal.description !== undefined && proposal.description.length > 0) {
+            lines.push(proposal.description.slice(0, 400));
         }
-        const summaryHtml = lines.join("\n");
-        const inlineKeyboard: TelegramInlineKeyboard =
+        const summaryMarkdown = lines.join("\n");
+
+        const rawWebUrl =
+            this.#backend.buildWebSessionUrl?.(proposal.workspaceId, proposal.sessionName) ?? null;
+        const webUrl = rawWebUrl !== null && isSafeHttpsUrl(rawWebUrl) ? rawWebUrl : null;
+        const buttons: ChatButtonGrid =
             webUrl !== null
                 ? [
                       [
@@ -665,11 +656,11 @@ export default class TelegramBridge {
                   ];
 
         // Approval cards and Approve/Reject buttons are sent exclusively to the owner's private DM.
-        let dmMessageId: string | null;
+        let dmSent: { readonly roomId: string; readonly messageId: string | null };
         try {
-            dmMessageId = await this.#telegram.sendMessage(proposal.ownerTgid, summaryHtml, {
-                format: "html",
-                inlineKeyboard,
+            dmSent = await adapter.sendDirectMessage(ownerChatUserId, summaryMarkdown, {
+                format: "markdown",
+                buttons,
                 ...(!isGroupTarget && proposal.replyToMessageId !== undefined
                     ? { replyToMessageId: proposal.replyToMessageId }
                     : {}),
@@ -681,12 +672,12 @@ export default class TelegramBridge {
             this.#onError?.("proposal-dm-delivery", error);
             const fallbackText =
                 webUrl !== null
-                    ? `⏳ Owner approval required — open a private DM with @${this.#botHandle} (/start) to receive Telegram approval cards, or review in Web.`
-                    : `⏳ Owner approval required — open a private DM with @${this.#botHandle} (/start) to receive Telegram approval cards.`;
-            const fallbackId = await this.#telegram
-                .sendMessage(target.chatId, fallbackText, {
+                    ? `⏳ Owner approval required — open a private DM with @${this.#botHandle} (/start) to receive approval cards, or review in Web.`
+                    : `⏳ Owner approval required — open a private DM with @${this.#botHandle} (/start) to receive approval cards.`;
+            const fallbackId = await adapter
+                .sendMessage(target.roomId, fallbackText, {
                     ...(webUrl !== null
-                        ? { inlineKeyboard: [[{ text: "🌐 Review in Web", url: webUrl }]] }
+                        ? { buttons: [[{ text: "🌐 Review in Web", url: webUrl }]] }
                         : {}),
                     ...(target.threadId !== null ? { threadId: target.threadId } : {}),
                     ...(proposal.replyToMessageId !== undefined
@@ -696,12 +687,12 @@ export default class TelegramBridge {
                 .catch(() => null);
             if (fallbackId !== null) {
                 const onFallbackAbort = (): void => {
-                    void this.#telegram
-                        ?.editMessageText?.(
-                            target.chatId,
+                    void adapter
+                        .editMessage?.(
+                            target.roomId,
                             fallbackId,
-                            "<i>Approval resolved elsewhere or expired.</i>",
-                            { format: "html", inlineKeyboard: [] },
+                            "*Approval resolved elsewhere or expired.*",
+                            { format: "markdown", buttons: [] },
                         )
                         .catch(() => undefined);
                 };
@@ -713,14 +704,14 @@ export default class TelegramBridge {
             }
             return;
         }
-        if (dmMessageId === null) {
-            throw new Error("Telegram did not return a message_id for proposal card.");
+        if (dmSent.messageId === null) {
+            throw new Error("Chat adapter did not return a messageId for proposal card.");
         }
 
         let groupNotice: PendingProposalRecord["groupNotice"];
         if (isGroupTarget) {
-            const noticeId = await this.#telegram
-                .sendMessage(target.chatId, "⏳ Waiting for owner approval in private DM…", {
+            const noticeId = await adapter
+                .sendMessage(target.roomId, "⏳ Waiting for owner approval in private DM…", {
                     ...(target.threadId !== null ? { threadId: target.threadId } : {}),
                     ...(proposal.replyToMessageId !== undefined
                         ? { replyToMessageId: proposal.replyToMessageId }
@@ -728,15 +719,17 @@ export default class TelegramBridge {
                 })
                 .catch(() => null);
             if (noticeId !== null) {
-                groupNotice = { chatId: target.chatId, messageId: noticeId };
+                groupNotice = { roomId: target.roomId, messageId: noticeId };
             }
         }
 
         const record: PendingProposalRecord = {
-            ownerTgid: proposal.ownerTgid,
-            chatId: proposal.ownerTgid,
-            messageId: dmMessageId,
-            summaryHtml,
+            ownerId: proposal.ownerId,
+            ownerChatUserId,
+            engine: adapter.engine,
+            roomId: dmSent.roomId,
+            messageId: dmSent.messageId,
+            summaryMarkdown,
             ...(groupNotice !== undefined ? { groupNotice } : {}),
             proposal,
             settled: false,
@@ -747,21 +740,21 @@ export default class TelegramBridge {
             if (record.settled) return;
             record.settled = true;
             this.#pendingProposals.delete(proposal.requestId);
-            void this.#telegram
-                ?.editMessageText?.(
-                    record.chatId,
+            void adapter
+                .editMessage?.(
+                    record.roomId,
                     record.messageId,
-                    `${record.summaryHtml}\n\n<i>Resolved elsewhere or expired.</i>`,
-                    { format: "html", inlineKeyboard: [] },
+                    `${record.summaryMarkdown}\n\n*Resolved elsewhere or expired.*`,
+                    { format: "markdown", buttons: [] },
                 )
                 .catch(() => undefined);
             if (record.groupNotice !== undefined) {
-                void this.#telegram
-                    ?.editMessageText?.(
-                        record.groupNotice.chatId,
+                void adapter
+                    .editMessage?.(
+                        record.groupNotice.roomId,
                         record.groupNotice.messageId,
-                        "<i>Approval resolved elsewhere or expired.</i>",
-                        { format: "html", inlineKeyboard: [] },
+                        "*Approval resolved elsewhere or expired.*",
+                        { format: "markdown", buttons: [] },
                     )
                     .catch(() => undefined);
             }
@@ -774,130 +767,121 @@ export default class TelegramBridge {
     }
 
     async deliverElicitation(elicitation: AgentElicitationRequest): Promise<void> {
-        if (this.#telegram === null) {
-            throw new Error("Telegram transport is not configured.");
+        const engine =
+            this.#lastDmEngineByOwner.get(elicitation.ownerId) ?? this.#defaultEngine;
+        const adapter = this.#adapterFor(engine);
+        if (adapter === null) {
+            throw new Error(`Chat adapter '${engine}' is not configured for elicitation delivery.`);
+        }
+        const ownerChatUserId = await this.#resolveOwnerChatUserId(
+            elicitation.ownerId,
+            adapter.engine,
+        );
+        if (ownerChatUserId === null) {
+            throw new Error(
+                `No ${adapter.engine} user identity resolved for owner ${elicitation.ownerId}.`,
+            );
         }
 
-        const workspace = await this.#store.getWorkspaceByOwnerAndId(
-            elicitation.ownerTgid,
-            elicitation.workspaceId,
+        const contextLabel = formatInlineCode(
+            `${elicitation.workspaceId}#${elicitation.sessionName}`,
         );
-        const isGroupSession =
-            workspace !== null &&
-            workspace.kind === "group" &&
-            isGroupSessionName(elicitation.sessionName);
-        const contextLabel = `<code>${escapeTelegramHtml(elicitation.workspaceId)}#${escapeTelegramHtml(elicitation.sessionName)}</code>`;
-
-        const webUrl =
-            this.#backend.buildWebSessionUrl?.(elicitation.workspaceId, elicitation.sessionName) ??
-            null;
-        let summaryHtml: string;
-        let inlineKeyboard: TelegramInlineKeyboard;
+        let summaryMarkdown: string;
+        let buttons: ChatButtonGrid;
+        let expectsFreeText = false;
 
         if (elicitation.kind === "url") {
-            summaryHtml = [
-                `<b>Action required</b> — ${contextLabel}`,
-                escapeTelegramHtml(elicitation.message.slice(0, 600)),
+            summaryMarkdown = [
+                `**Action required** — ${contextLabel}`,
+                elicitation.message.slice(0, 600),
             ].join("\n");
-            inlineKeyboard = [
+            buttons = [
                 [{ text: "🔗 Open link", url: elicitation.url }],
-                [{ text: "❌ Dismiss", callbackData: `elic:x:${elicitation.requestId}` }],
+                [{ text: "❌ Cancel", callbackData: `elic:x:${elicitation.requestId}` }],
             ];
         } else if (elicitation.choices !== undefined && elicitation.choices.length > 0) {
             const lines = [
-                `<b>Question</b> — ${contextLabel}`,
-                escapeTelegramHtml(elicitation.message.slice(0, 600)),
+                `**Question** — ${contextLabel}`,
+                elicitation.message.slice(0, 600),
             ];
-            const described = elicitation.choices.filter((c) => c.description !== undefined);
+            const described = elicitation.choices.filter(
+                (c) => c.description !== undefined && c.description.length > 0,
+            );
             if (described.length > 0) {
                 lines.push(
                     "",
-                    ...described.map(
-                        (c) =>
-                            `• <b>${escapeTelegramHtml(c.title)}</b> — ${escapeTelegramHtml(c.description!)}`,
-                    ),
+                    ...described
+                        .slice(0, 8)
+                        .map(
+                            (c) =>
+                                `• **${sanitizeMarkdownInline(c.title)}** — ${c.description!}`,
+                        ),
                 );
             }
-            summaryHtml = lines.join("\n");
-            const perRow = elicitation.choices.some((c) => c.title.length > 22) ? 1 : 2;
-            const rows: Array<
-                Array<{ readonly text: string; readonly callbackData: string } | { readonly text: string; readonly url: string }>
-            > = [];
-            for (let i = 0; i < elicitation.choices.length; i += perRow) {
+            summaryMarkdown = lines.join("\n");
+            const rows: Array<Array<{ readonly text: string; readonly callbackData: string }>> = [];
+            for (let i = 0; i < elicitation.choices.length; i += 2) {
                 rows.push(
-                    elicitation.choices.slice(i, i + perRow).map((choice, offset) => ({
+                    elicitation.choices.slice(i, i + 2).map((choice, offset) => ({
                         text: choice.title.slice(0, 48),
                         callbackData: `elic:c:${elicitation.requestId}:${i + offset}`,
                     })),
                 );
             }
             rows.push([{ text: "❌ Cancel", callbackData: `elic:x:${elicitation.requestId}` }]);
-            if (webUrl !== null) {
-                rows.push([{ text: "🌐 Answer in Web", url: webUrl }]);
-            }
-            inlineKeyboard = rows;
+            buttons = rows;
         } else {
-            summaryHtml = [
-                `<b>Question</b> — ${contextLabel}`,
-                escapeTelegramHtml(elicitation.message.slice(0, 600)),
+            expectsFreeText = true;
+            summaryMarkdown = [
+                `**Question** — ${contextLabel}`,
+                elicitation.message.slice(0, 600),
                 "",
-                "<i>Reply below to answer, or tap Cancel (/cancel).</i>",
+                "*Reply below to answer, or tap Cancel (/cancel).*",
             ].join("\n");
-            inlineKeyboard =
-                webUrl !== null
-                    ? [
-                          [{ text: "❌ Cancel", callbackData: `elic:x:${elicitation.requestId}` }],
-                          [{ text: "🌐 Answer in Web", url: webUrl }],
-                      ]
-                    : [[{ text: "❌ Cancel", callbackData: `elic:x:${elicitation.requestId}` }]];
+            buttons = [[{ text: "❌ Cancel", callbackData: `elic:x:${elicitation.requestId}` }]];
         }
 
-        const dmMessageId = await this.#telegram.sendMessage(elicitation.ownerTgid, summaryHtml, {
-            format: "html",
-            inlineKeyboard,
-            ...(!isGroupSession &&
-            elicitation.kind === "form" &&
-            elicitation.replyToMessageId !== undefined
-                ? { replyToMessageId: elicitation.replyToMessageId }
-                : {}),
+        const dmSent = await adapter.sendDirectMessage(ownerChatUserId, summaryMarkdown, {
+            format: "markdown",
+            buttons,
         });
-        if (dmMessageId === null) {
-            throw new Error("Telegram did not return a message_id for elicitation card.");
+        if (dmSent.messageId === null) {
+            throw new Error("Chat adapter did not return a messageId for elicitation card.");
         }
 
         const record: PendingElicitationRecord = {
-            ownerTgid: elicitation.ownerTgid,
-            chatId: elicitation.ownerTgid,
-            messageId: dmMessageId,
-            summaryHtml,
+            ownerId: elicitation.ownerId,
+            ownerChatUserId,
+            engine: adapter.engine,
+            roomId: dmSent.roomId,
+            messageId: dmSent.messageId,
+            summaryMarkdown,
             elicitation,
+            expectsFreeText,
             settled: false,
         };
         this.#pendingElicitations.set(elicitation.requestId, record);
-        if (
-            elicitation.kind === "form" &&
-            (elicitation.choices === undefined || elicitation.choices.length === 0)
-        ) {
-            this.#activeTextElicitationByOwner.set(elicitation.ownerTgid, record);
+        if (expectsFreeText) {
+            this.#activeTextElicitationByOwner.set(elicitation.ownerId, record);
         }
 
         const onAbort = (): void => {
             if (record.settled) return;
             record.settled = true;
             this.#pendingElicitations.delete(elicitation.requestId);
-            if (this.#activeTextElicitationByOwner.get(record.ownerTgid) === record) {
-                this.#activeTextElicitationByOwner.delete(record.ownerTgid);
+            if (this.#activeTextElicitationByOwner.get(record.ownerId) === record) {
+                this.#activeTextElicitationByOwner.delete(record.ownerId);
             }
-            const statusHtml =
+            const statusNote =
                 elicitation.kind === "url"
-                    ? "<i>Completed or dismissed.</i>"
-                    : "<i>Resolved elsewhere or expired.</i>";
-            void this.#telegram
-                ?.editMessageText?.(
-                    record.chatId,
+                    ? "*Completed or dismissed.*"
+                    : "*Resolved elsewhere or expired.*";
+            void adapter
+                .editMessage?.(
+                    record.roomId,
                     record.messageId,
-                    `${record.summaryHtml}\n\n${statusHtml}`,
-                    { format: "html", inlineKeyboard: [] },
+                    `${record.summaryMarkdown}\n\n${statusNote}`,
+                    { format: "markdown", buttons: [] },
                 )
                 .catch(() => undefined);
         };
@@ -909,34 +893,35 @@ export default class TelegramBridge {
     }
 
     async deliverAcpReply(reply: AgentReplyEvent): Promise<void> {
+        const typingKey = `${reply.ownerId}:${reply.workspaceId}:${reply.sessionName}`;
         if (reply.op === "done" || reply.op === "fail") {
-            this.#stopTyping(`${reply.ownerTgid}:${reply.workspaceId}:${reply.sessionName}`);
+            this.#stopTyping(typingKey);
         }
-        if (this.#telegram === null) return;
 
         const workspace = await this.#store.getWorkspaceByOwnerAndId(
-            reply.ownerTgid,
+            reply.ownerId,
             reply.workspaceId,
         );
-
         if (
             workspace !== null &&
             workspace.kind === "group" &&
             isGroupSessionName(reply.sessionName)
         ) {
-            if (!workspace.active || workspace.chatId === null) {
+            if (!workspace.active || workspace.roomId === null) {
                 return;
             }
+            const adapter = this.#adapterFor(workspace.engine);
+            if (adapter === null) return;
             const threadId = threadIdFromSessionName(reply.sessionName);
-            const sendOptions: TelegramSendOptions = {
+            const sendOptions: ChatSendOptions = {
                 format: "markdown",
                 ...(threadId !== null ? { threadId } : {}),
                 ...(reply.replyToMessageId !== undefined
                     ? { replyToMessageId: reply.replyToMessageId }
                     : {}),
             };
-            const sentMessageId = await this.#telegram.sendMessage(
-                workspace.chatId,
+            const sentMessageId = await adapter.sendMessage(
+                workspace.roomId,
                 reply.text,
                 sendOptions,
             );
@@ -951,20 +936,30 @@ export default class TelegramBridge {
             return;
         }
 
-        const pref = await this.#store.getDmPreference(reply.ownerTgid);
-        const matchesDm =
-            reply.sessionName === DM_SESSION_NAME ||
-            (pref !== null &&
-                pref.activeWorkspaceId === reply.workspaceId &&
-                pref.activeSessionName === reply.sessionName);
-        if (matchesDm) {
-            const sendOptions: TelegramSendOptions = {
+        const dmPref = await this.#store.getDmPreference(reply.ownerId);
+        const matchesActiveDmSession =
+            dmPref !== null &&
+            dmPref.activeWorkspaceId === reply.workspaceId &&
+            dmPref.activeSessionName === reply.sessionName;
+        if (reply.sessionName === DM_SESSION_NAME || matchesActiveDmSession) {
+            const engine =
+                this.#lastDmEngineByOwner.get(reply.ownerId) ??
+                workspace?.engine ??
+                this.#defaultEngine;
+            const adapter = this.#adapterFor(engine);
+            if (adapter === null) return;
+            const ownerChatUserId = await this.#resolveOwnerChatUserId(
+                reply.ownerId,
+                adapter.engine,
+            );
+            if (ownerChatUserId === null) return;
+            const sendOptions: ChatSendOptions = {
                 format: "markdown",
                 ...(reply.replyToMessageId !== undefined
                     ? { replyToMessageId: reply.replyToMessageId }
                     : {}),
             };
-            await this.#telegram.sendMessage(reply.ownerTgid, reply.text, sendOptions);
+            await adapter.sendDirectMessage(ownerChatUserId, reply.text, sendOptions);
         }
     }
 
@@ -988,7 +983,8 @@ export default class TelegramBridge {
                 replyToMessageId,
                 dateSec,
                 sender: {
-                    tgid: "0",
+                    engine: workspace.engine,
+                    userId: "bot",
                     username: this.#botHandle,
                     displayName: `@${this.#botHandle}`,
                     isBot: true,
@@ -1001,7 +997,7 @@ export default class TelegramBridge {
 
         try {
             const service = await this.#backend.ensureService(
-                workspace.ownerTgid,
+                workspace.ownerId,
                 workspace.workspaceId,
             );
             await this.#flushWorkspaceTranscript(workspace, service, resolvedSession);
@@ -1010,164 +1006,195 @@ export default class TelegramBridge {
         }
     }
 
-    async #onBotGroupJoined(
-        event: Extract<TelegramInboundEvent, { readonly kind: "bot_group_joined" }>,
+    async #onBotRoomJoined(
+        event: Extract<ChatInboundEvent, { readonly kind: "bot_room_joined" }>,
     ): Promise<void> {
-        if (this.#telegram === null) return;
+        const adapter = this.#adapterFor(event.room.engine);
+        if (adapter === null) return;
 
-        const existingChatRow = await this.#store.getWorkspaceByChatId(event.group.chatId);
+        const existingRoomRow = await this.#store.getWorkspaceByRoom(
+            event.room.engine,
+            event.room.roomId,
+        );
         const isInPlaceBotRoleChange =
             (event.previousBotRole === "member" || event.previousBotRole === "admin") &&
-            existingChatRow !== null &&
-            existingChatRow.active;
+            existingRoomRow !== null &&
+            existingRoomRow.active;
         if (isInPlaceBotRoleChange) {
-            if (this.#isDisallowedPublicGroup(event.group)) {
-                await this.#pauseGroupForPublicVisibility(event.group);
+            if (this.#isDisallowedPublicRoom(event.room)) {
+                await this.#pauseRoomForPublicVisibility(event.room);
                 return;
             }
             if (
-                !this.#canReadAllGroupMessages &&
                 event.botRole !== undefined &&
-                event.botRole !== event.previousBotRole
+                event.botRole !== event.previousBotRole &&
+                adapter.formatBotRoleChangeNotice !== undefined
             ) {
-                const notice =
-                    event.botRole === "admin"
-                        ? `@${this.#botHandle} now has full group message visibility (admin role) — room messages are remembered in the transcript and @${this.#botHandle} mentions work.`
-                        : `@${this.#botHandle} is now a regular member with Telegram Privacy Mode enabled — I can only see /commands and direct replies to my messages (not untagged messages or plain @${this.#botHandle} mentions).`;
-                await this.#telegram.sendMessage(event.group.chatId, notice);
+                const notice = adapter.formatBotRoleChangeNotice(
+                    this.#botHandle,
+                    event.previousBotRole,
+                    event.botRole,
+                );
+                if (notice !== null && notice.length > 0) {
+                    await adapter.sendMessage(event.room.roomId, notice);
+                }
             }
             return;
         }
 
         if (event.actor === null) return;
 
-        const ownerTgid = await this.#backend.authorizeOwner(event.actor);
-        if (ownerTgid === null) {
+        const ownerId = await this.#backend.authorizeOwner(event.actor);
+        if (ownerId === null) {
             if (this.#backend.announceRefusal !== false) {
-                await this.#telegram.sendMessage(
-                    event.group.chatId,
-                    `@${this.#botHandle} is a private instance and only its configured owner can link groups.`,
+                await adapter.sendMessage(
+                    event.room.roomId,
+                    `@${this.#botHandle} is a private instance and only its configured owner can link rooms.`,
                 );
             }
             return;
         }
 
-        const role = await this.#telegram.getChatMember(event.group.chatId, event.actor.tgid);
+        const role = await adapter.getMemberRole(event.room.roomId, event.actor.userId);
         if (role !== "admin") {
-            await this.#telegram.sendMessage(
-                event.group.chatId,
-                `Only a group administrator can link @${this.#botHandle} to a Plurnk workspace.`,
+            await adapter.sendMessage(
+                event.room.roomId,
+                `Only a room administrator can link @${this.#botHandle} to a Plurnk workspace.`,
             );
             return;
         }
 
-        const publicUsername = this.#publicGroupUsername(event.group);
-        if (!this.#allowPublicGroups && publicUsername !== null) {
-            await this.#telegram.sendMessage(
-                event.group.chatId,
-                this.#publicGroupRefusalMessage(publicUsername),
+        if (this.#isDisallowedPublicRoom(event.room)) {
+            await adapter.sendMessage(
+                event.room.roomId,
+                this.#publicRoomRefusalMessage(this.#publicRoomHandle(event.room)),
             );
             return;
         }
 
         let workspaceId: string;
-        if (existingChatRow !== null && existingChatRow.ownerTgid === ownerTgid) {
-            workspaceId = existingChatRow.workspaceId;
+        if (existingRoomRow !== null && existingRoomRow.ownerId === ownerId) {
+            workspaceId = existingRoomRow.workspaceId;
         } else {
-            if (existingChatRow !== null) {
-                await this.#store.detachChatIdFromWorkspace(event.group.chatId);
+            if (existingRoomRow !== null) {
+                await this.#store.detachRoomFromWorkspace(event.room.engine, event.room.roomId);
             }
             const existingIds = new Set<string>();
-            for (const ws of await this.#store.listWorkspacesByOwner(ownerTgid)) {
+            for (const ws of await this.#store.listWorkspacesByOwner(ownerId)) {
                 existingIds.add(ws.workspaceId);
             }
-            for (const ws of await this.#discoverRemoteWorkspaces(ownerTgid)) {
+            for (const ws of await this.#discoverRemoteWorkspaces(ownerId)) {
                 existingIds.add(ws.name);
             }
             workspaceId = deriveGroupWorkspaceId(
                 this.#botHandle,
-                event.group.title,
-                event.group.chatId,
+                event.room.title,
+                event.room.roomId,
                 existingIds,
             );
         }
 
         await this.#store.upsertWorkspace({
-            ownerTgid,
+            ownerId,
             workspaceId,
-            label: event.group.title,
+            label: event.room.title,
             kind: "group",
-            chatId: event.group.chatId,
+            engine: event.room.engine,
+            roomId: event.room.roomId,
             active: true,
         });
-        this.#markOwnerAdminVerified(event.group.chatId, ownerTgid);
+        this.#markOwnerAdminVerified(event.room.engine, event.room.roomId, ownerId);
 
+        const disclosure =
+            adapter.formatJoinDisclosure !== undefined
+                ? adapter.formatJoinDisclosure({
+                      botHandle: this.#botHandle,
+                      workspaceId,
+                      ...(event.botRole !== undefined ? { botRole: event.botRole } : {}),
+                      groupWake: this.#groupWake,
+                      discoverRemoteWorkspaces: this.#backend.discoverRemoteWorkspaces === true,
+                      webHomeUrl: this.#backend.webHomeUrl ?? null,
+                  })
+                : this.#defaultJoinDisclosure(workspaceId);
+        await adapter.sendMessage(event.room.roomId, disclosure);
+    }
+
+    #defaultJoinDisclosure(workspaceId: string): string {
         const webNote = this.#backend.webHomeUrl
             ? ` Configure in the web UI at ${this.#backend.webHomeUrl}.`
             : "";
         const bindHint =
             this.#backend.discoverRemoteWorkspaces === true
-                ? " Tip: run /bind to link this group to an existing Plurnk workspace instead."
+                ? " Tip: run /bind to link this room to an existing Plurnk workspace instead."
                 : "";
-        const hasFullVisibility = this.#canReadAllGroupMessages || event.botRole === "admin";
         const wakeClause =
             this.#groupWake === "owners"
                 ? `wake only when the workspace owner mentions (@${this.#botHandle}) or replies to me`
                 : `wake when mentioned (@${this.#botHandle}) or replied to`;
-        const visibilityNote = hasFullVisibility
-            ? `I remember group messages in the room's session transcript and ${wakeClause}.`
-            : `Telegram Privacy Mode is enabled and I am a regular member, so I can only see /commands and direct replies to my messages (not untagged room messages or plain @${this.#botHandle} mentions). Promote me to admin (no moderation permissions needed) or disable Privacy Mode in @BotFather for full room memory and @mentions.`;
-        await this.#telegram.sendMessage(
-            event.group.chatId,
+        return (
             `@${this.#botHandle} is linked to Plurnk workspace "${workspaceId}". ` +
-                `${visibilityNote}${bindHint}${webNote}`,
+            `I remember room messages in the session transcript and ${wakeClause}.${bindHint}${webNote}`
         );
     }
 
-    async #onBotGroupLeft(chatId: string): Promise<void> {
-        await this.#store.deactivateWorkspaceByChatId(chatId);
-        this.#clearOwnerAdminCacheForChat(chatId);
+    async #onBotRoomLeft(engine: ChatEngine, roomId: string): Promise<void> {
+        await this.#store.deactivateWorkspaceByRoom(engine, roomId);
+        this.#clearOwnerAdminCacheForRoom(engine, roomId);
     }
 
-    async #pauseGroupForOwnerDemotion(chatId: string): Promise<void> {
-        await this.#store.deactivateWorkspaceByChatId(chatId);
-        this.#clearOwnerAdminCacheForChat(chatId);
+    async #pauseRoomForOwnerDemotion(engine: ChatEngine, roomId: string): Promise<void> {
+        await this.#store.deactivateWorkspaceByRoom(engine, roomId);
+        this.#clearOwnerAdminCacheForRoom(engine, roomId);
 
-        if (this.#telegram !== null) {
-            await this.#telegram.sendMessage(
-                chatId,
+        const adapter = this.#adapterFor(engine);
+        if (adapter !== null) {
+            await adapter.sendMessage(
+                roomId,
                 `The deploying admin is no longer an administrator here, so @${this.#botHandle} ` +
-                    "has paused live delivery for this group (the previous workspace remains safely preserved). " +
-                    `Another group admin may remove and re-add @${this.#botHandle} to link a fresh workspace.`,
+                    "has paused live delivery for this room (the previous workspace remains safely preserved). " +
+                    `Another room admin may remove and re-add @${this.#botHandle} to link a fresh workspace.`,
             );
         }
     }
 
     async #onMemberUpdated(
-        event: Extract<TelegramInboundEvent, { readonly kind: "member_updated" }>,
+        event: Extract<ChatInboundEvent, { readonly kind: "member_updated" }>,
     ): Promise<void> {
-        const workspace = await this.#store.getWorkspaceByChatId(event.group.chatId);
-        if (workspace === null) return;
-        if (!workspace.active || workspace.ownerTgid !== event.member.tgid) {
-            return;
-        }
-        if (event.role === "admin") {
-            this.#markOwnerAdminVerified(event.group.chatId, workspace.ownerTgid);
-            return;
-        }
+        const workspace = await this.#store.getWorkspaceByRoom(
+            event.room.engine,
+            event.room.roomId,
+        );
+        if (workspace === null || !workspace.active) return;
 
-        await this.#pauseGroupForOwnerDemotion(event.group.chatId);
+        const ownerChatUserId = await this.#resolveOwnerChatUserId(
+            workspace.ownerId,
+            event.room.engine,
+        );
+        if (ownerChatUserId === null || event.member.userId !== ownerChatUserId) return;
+
+        if (event.role === "admin") {
+            this.#markOwnerAdminVerified(event.room.engine, event.room.roomId, workspace.ownerId);
+            return;
+        }
+        await this.#pauseRoomForOwnerDemotion(event.room.engine, event.room.roomId);
     }
 
-    async #onGroupMigrated(oldChatId: string, newChatId: string): Promise<void> {
-        await this.#store.migrateWorkspaceChatId(oldChatId, newChatId);
-        this.#clearOwnerAdminCacheForChat(oldChatId);
+    async #onRoomMigrated(
+        engine: ChatEngine,
+        oldRoomId: string,
+        newRoomId: string,
+    ): Promise<void> {
+        this.#clearOwnerAdminCacheForRoom(engine, oldRoomId);
+        await this.#store.migrateWorkspaceRoom(engine, oldRoomId, newRoomId);
     }
 
     async #onTopicUpdated(
-        event: Extract<TelegramInboundEvent, { readonly kind: "topic_updated" }>,
+        event: Extract<ChatInboundEvent, { readonly kind: "topic_updated" }>,
     ): Promise<void> {
-        const workspace = await this.#store.getWorkspaceByChatId(event.group.chatId);
+        const workspace = await this.#store.getWorkspaceByRoom(
+            event.room.engine,
+            event.room.roomId,
+        );
         if (workspace === null) return;
         if (event.title !== undefined) {
             await this.#store.upsertTopic(workspace.id, event.threadId, event.title, event.closed);
@@ -1176,34 +1203,35 @@ export default class TelegramBridge {
         }
     }
 
-    async #onGroupCommand(
-        event: Extract<TelegramInboundEvent, { readonly kind: "group_message" }>,
+    async #onRoomCommand(
+        event: Extract<ChatInboundEvent, { readonly kind: "room_message" }>,
         command: string,
         args: string,
     ): Promise<void> {
-        if (this.#telegram === null) return;
+        const adapter = this.#adapterFor(event.room.engine);
+        if (adapter === null) return;
         const threadSendOpt = event.threadId !== null ? { threadId: event.threadId } : {};
 
         if (command === "help") {
-            const ws = await this.#store.getWorkspaceByChatId(event.group.chatId);
+            const ws = await this.#store.getWorkspaceByRoom(event.room.engine, event.room.roomId);
             const sessionName = sessionNameForThread(event.threadId);
             const boundSummary = ws
                 ? `Linked workspace: ${ws.workspaceId} (${ws.active ? "active" : "paused"}) → session #${sessionName}`
-                : "This group is not linked to a Plurnk workspace yet.";
+                : "This room is not linked to a Plurnk workspace yet.";
             const bindLine =
                 this.#backend.discoverRemoteWorkspaces === true
-                    ? "/bind [workspaceId] — bind this group to an existing Plurnk workspace\n"
+                    ? "/bind [workspaceId] — bind this room to an existing Plurnk workspace\n"
                     : "";
             const wakeHelpLine =
                 this.#groupWake === "owners"
                     ? `Workspace owner: mention @${this.#botHandle} or reply to one of my messages to prompt Plurnk.`
                     : `Mention @${this.#botHandle} or reply to one of my messages to prompt Plurnk.`;
-            await this.#telegram.sendMessage(
-                event.group.chatId,
+            await adapter.sendMessage(
+                event.room.roomId,
                 `${boundSummary}\n\n` +
-                    "Group commands:\n" +
+                    "Room commands:\n" +
                     bindLine +
-                    "/status — show current workspace and topic session\n" +
+                    "/status — show current workspace and thread session\n" +
                     "/help — show this message\n\n" +
                     wakeHelpLine,
                 { replyToMessageId: event.messageId, ...threadSendOpt },
@@ -1212,22 +1240,22 @@ export default class TelegramBridge {
         }
 
         if (command === "status") {
-            const ws = await this.#store.getWorkspaceByChatId(event.group.chatId);
+            const ws = await this.#store.getWorkspaceByRoom(event.room.engine, event.room.roomId);
             const sessionName = sessionNameForThread(event.threadId);
             if (ws === null) {
-                await this.#telegram.sendMessage(
-                    event.group.chatId,
-                    "This group is not linked to a Plurnk workspace yet." +
+                await adapter.sendMessage(
+                    event.room.roomId,
+                    "This room is not linked to a Plurnk workspace yet." +
                         (this.#backend.discoverRemoteWorkspaces === true
-                            ? " An authorized group admin can run /bind to attach one."
+                            ? " An authorized room admin can run /bind to attach one."
                             : ""),
                     { replyToMessageId: event.messageId, ...threadSendOpt },
                 );
                 return;
             }
             const webUrl = this.#backend.buildWebSessionUrl?.(ws.workspaceId, sessionName) ?? null;
-            await this.#telegram.sendMessage(
-                event.group.chatId,
+            await adapter.sendMessage(
+                event.room.roomId,
                 `Workspace: ${ws.workspaceId} (${ws.label})\n` +
                     `Session: #${sessionName}\n` +
                     `Status: ${ws.active ? "active" : "paused"}` +
@@ -1239,37 +1267,36 @@ export default class TelegramBridge {
 
         if (command === "bind") {
             if (this.#backend.discoverRemoteWorkspaces !== true) {
-                await this.#telegram.sendMessage(
-                    event.group.chatId,
-                    "Group workspace rebinding via /bind is not enabled on this deployment.",
+                await adapter.sendMessage(
+                    event.room.roomId,
+                    "Room workspace rebinding via /bind is not enabled on this deployment.",
                     { replyToMessageId: event.messageId, ...threadSendOpt },
                 );
                 return;
             }
 
-            const ownerTgid = await this.#backend.authorizeOwner(event.sender);
-            if (ownerTgid === null) {
-                await this.#telegram.sendMessage(
-                    event.group.chatId,
-                    `Only the configured owner of @${this.#botHandle} can bind a group workspace.`,
+            const ownerId = await this.#backend.authorizeOwner(event.sender);
+            if (ownerId === null) {
+                await adapter.sendMessage(
+                    event.room.roomId,
+                    `Only the configured owner of @${this.#botHandle} can bind a room workspace.`,
                     { replyToMessageId: event.messageId, ...threadSendOpt },
                 );
                 return;
             }
-            const role = await this.#telegram.getChatMember(event.group.chatId, event.sender.tgid);
+            const role = await adapter.getMemberRole(event.room.roomId, event.sender.userId);
             if (role !== "admin") {
-                await this.#telegram.sendMessage(
-                    event.group.chatId,
-                    "Only a group administrator can bind this group to a Plurnk workspace.",
+                await adapter.sendMessage(
+                    event.room.roomId,
+                    "Only a room administrator can bind this room to a Plurnk workspace.",
                     { replyToMessageId: event.messageId, ...threadSendOpt },
                 );
                 return;
             }
-            const publicUsername = this.#publicGroupUsername(event.group);
-            if (!this.#allowPublicGroups && publicUsername !== null) {
-                await this.#telegram.sendMessage(
-                    event.group.chatId,
-                    this.#publicGroupRefusalMessage(publicUsername),
+            if (this.#isDisallowedPublicRoom(event.room)) {
+                await adapter.sendMessage(
+                    event.room.roomId,
+                    this.#publicRoomRefusalMessage(this.#publicRoomHandle(event.room)),
                     { replyToMessageId: event.messageId, ...threadSendOpt },
                 );
                 return;
@@ -1277,32 +1304,36 @@ export default class TelegramBridge {
 
             if (args.length > 0) {
                 const targetId = args.split(/\s+/u)[0] ?? "";
-                const errorMessage = await this.#bindGroupToWorkspace(
-                    ownerTgid,
-                    event.group.chatId,
-                    event.group.title,
+                const errorMessage = await this.#bindRoomToWorkspace(
+                    ownerId,
+                    event.room.engine,
+                    event.room.roomId,
+                    event.room.title,
                     targetId,
                 );
                 if (errorMessage !== null) {
-                    await this.#telegram.sendMessage(event.group.chatId, errorMessage, {
+                    await adapter.sendMessage(event.room.roomId, errorMessage, {
                         replyToMessageId: event.messageId,
                         ...threadSendOpt,
                     });
                     return;
                 }
-                await this.#telegram.sendMessage(
-                    event.group.chatId,
-                    `Bound this group to Plurnk workspace "${targetId}" (session #${GROUP_SESSION_NAME}; forum topics map to #topic-<id>).`,
+                await adapter.sendMessage(
+                    event.room.roomId,
+                    `Bound this room to Plurnk workspace "${targetId}" (session #${GROUP_SESSION_NAME}; threads map to #topic-<id>).`,
                     { replyToMessageId: event.messageId, ...threadSendOpt },
                 );
                 return;
             }
 
-            const remoteWorkspaces = await this.#discoverRemoteWorkspaces(ownerTgid);
-            const current = await this.#store.getWorkspaceByChatId(event.group.chatId);
+            const remoteWorkspaces = await this.#discoverRemoteWorkspaces(ownerId);
+            const current = await this.#store.getWorkspaceByRoom(
+                event.room.engine,
+                event.room.roomId,
+            );
             if (remoteWorkspaces.length === 0) {
-                await this.#telegram.sendMessage(
-                    event.group.chatId,
+                await adapter.sendMessage(
+                    event.room.roomId,
                     "No existing workspaces were found on Plurnk. Run `/bind <workspaceId>` to create and bind one.",
                     { replyToMessageId: event.messageId, ...threadSendOpt },
                 );
@@ -1316,57 +1347,59 @@ export default class TelegramBridge {
                         const prefix = current?.workspaceId === ws.name ? "✓ " : "";
                         return {
                             text: `${prefix}${ws.name}`.slice(0, 32),
-                            callbackData: this.#encodeCallbackData("bind", ws.name),
+                            callbackData: `bind:${ws.name}`,
                         };
                     }),
                 );
             }
-            await this.#telegram.sendMessage(
-                event.group.chatId,
-                "Choose a Plurnk workspace to bind to this group (or run /bind <workspaceId>):",
+            await adapter.sendMessage(
+                event.room.roomId,
+                "Choose a Plurnk workspace to bind to this room (or run /bind <workspaceId>):",
                 {
                     replyToMessageId: event.messageId,
-                    inlineKeyboard: rows,
+                    buttons: rows,
                     ...threadSendOpt,
                 },
             );
         }
     }
 
-    async #bindGroupToWorkspace(
-        ownerTgid: string,
-        chatId: string,
-        groupTitle: string,
+    async #bindRoomToWorkspace(
+        ownerId: string,
+        engine: ChatEngine,
+        roomId: string,
+        roomTitle: string,
         workspaceId: string,
     ): Promise<string | null> {
         const validationError = this.#validateWorkspaceId(workspaceId);
         if (validationError !== null) {
             return validationError;
         }
-        const existingTarget = await this.#store.getWorkspaceByOwnerAndId(ownerTgid, workspaceId);
+        const existingTarget = await this.#store.getWorkspaceByOwnerAndId(ownerId, workspaceId);
         if (
             existingTarget !== null &&
-            existingTarget.chatId !== null &&
-            existingTarget.chatId !== chatId &&
+            existingTarget.roomId !== null &&
+            (existingTarget.engine !== engine || existingTarget.roomId !== roomId) &&
             existingTarget.active
         ) {
-            return `Workspace "${workspaceId}" is already bound to another active Telegram group.`;
+            return `Workspace "${workspaceId}" is already bound to another active chat room.`;
         }
 
-        const currentChat = await this.#store.getWorkspaceByChatId(chatId);
-        if (currentChat !== null && currentChat.workspaceId !== workspaceId) {
-            await this.#store.detachChatIdFromWorkspace(chatId);
+        const currentRoom = await this.#store.getWorkspaceByRoom(engine, roomId);
+        if (currentRoom !== null && currentRoom.workspaceId !== workspaceId) {
+            await this.#store.detachRoomFromWorkspace(engine, roomId);
         }
 
         await this.#store.upsertWorkspace({
-            ownerTgid,
+            ownerId,
             workspaceId,
-            label: groupTitle,
+            label: roomTitle,
             kind: "group",
-            chatId,
+            engine,
+            roomId,
             active: true,
         });
-        this.#markOwnerAdminVerified(chatId, ownerTgid);
+        this.#markOwnerAdminVerified(engine, roomId, ownerId);
         return null;
     }
 
@@ -1374,7 +1407,7 @@ export default class TelegramBridge {
         workspaceBindingId: number,
         sessionName: string,
         messageId: string,
-        items: readonly TelegramMediaItem[] | undefined,
+        items: readonly ChatMediaItem[] | undefined,
     ): Promise<readonly TranscriptMediaEntry[]> {
         if (items === undefined || items.length === 0) {
             return [];
@@ -1382,12 +1415,12 @@ export default class TelegramBridge {
         const entries: TranscriptMediaEntry[] = [];
         for (const item of items) {
             let indexed = false;
-            if (this.#store.upsertTelegramMedia !== undefined) {
-                await this.#store.upsertTelegramMedia({
+            if (this.#store.upsertChatMedia !== undefined) {
+                await this.#store.upsertChatMedia({
                     workspaceBindingId,
                     messageId,
                     sessionName,
-                    fileId: item.fileId,
+                    mediaRef: item.mediaRef,
                     kind: item.kind,
                     mimeType: item.mimeType,
                     fileName: item.fileName,
@@ -1401,12 +1434,12 @@ export default class TelegramBridge {
             const uri =
                 indexed &&
                 this.#mcpAlias !== null &&
-                this.#store.getTelegramMedia !== undefined &&
+                this.#store.getChatMedia !== undefined &&
                 isSupportedMediaMimeType(item.mimeType) &&
                 withinLimit
                     ? buildPlurnkMcpResourceUri(
                           this.#mcpAlias,
-                          buildTelegramMediaResourceUri(messageId, item.fileName),
+                          buildChatMediaResourceUri(messageId, item.fileName),
                       )
                     : undefined;
             entries.push({
@@ -1418,19 +1451,17 @@ export default class TelegramBridge {
                 ...(uri !== undefined ? { uri } : {}),
             });
         }
-        if (this.#store.trimTelegramMedia !== undefined) {
-            await this.#store.trimTelegramMedia(
-                workspaceBindingId,
-                MAX_MEDIA_RECORDS_PER_WORKSPACE,
-            );
+        if (this.#store.trimChatMedia !== undefined) {
+            await this.#store.trimChatMedia(workspaceBindingId, MAX_MEDIA_RECORDS_PER_WORKSPACE);
         }
         return entries;
     }
 
     async #preparePromptAttachments(
+        engine: ChatEngine,
         candidates: readonly {
             readonly messageId: string;
-            readonly item: TelegramMediaItem;
+            readonly item: ChatMediaItem;
             readonly fromReply: boolean;
         }[],
     ): Promise<{
@@ -1440,20 +1471,23 @@ export default class TelegramBridge {
         if (candidates.length === 0) {
             return { attachments: [], notes: [] };
         }
+        const adapter = this.#adapterFor(engine);
         const attachments: PromptAttachment[] = [];
         const notes: string[] = [];
-        const seenFileIds = new Set<string>();
+        const seenRefs = new Set<string>();
 
         for (const { messageId, item, fromReply } of candidates) {
-            if (seenFileIds.has(item.fileId)) continue;
-            seenFileIds.add(item.fileId);
+            if (seenRefs.has(item.mediaRef)) continue;
+            seenRefs.add(item.mediaRef);
 
             const originPrefix = fromReply
                 ? `Attached ${item.kind} from replied-to message #${messageId}`
                 : `Attached ${item.kind}`;
 
             if (!isSupportedMediaMimeType(item.mimeType)) {
-                notes.push(`[${originPrefix}: ${item.fileName} (${item.mimeType}) — unsupported binary format]`);
+                notes.push(
+                    `[${originPrefix}: ${item.fileName} (${item.mimeType}) — unsupported binary format]`,
+                );
                 continue;
             }
             if (item.sizeBytes !== undefined && item.sizeBytes > this.#maxMediaBytes) {
@@ -1464,14 +1498,14 @@ export default class TelegramBridge {
                 );
                 continue;
             }
-            if (this.#telegram === null || this.#telegram.downloadFile === undefined) {
+            if (adapter === null || adapter.downloadMedia === undefined) {
                 notes.push(
                     `[${originPrefix}: ${item.fileName} (${item.mimeType}) — file download unavailable]`,
                 );
                 continue;
             }
             try {
-                const downloaded = await this.#telegram.downloadFile(item.fileId, {
+                const downloaded = await adapter.downloadMedia(item.mediaRef, {
                     maxBytes: this.#maxMediaBytes,
                 });
                 const kind: PromptAttachment["kind"] = item.mimeType.startsWith("image/")
@@ -1484,7 +1518,7 @@ export default class TelegramBridge {
                     name: item.fileName,
                     mimeType: item.mimeType,
                     bytes: downloaded.bytes,
-                    uri: buildTelegramMediaResourceUri(messageId, item.fileName),
+                    uri: buildChatMediaResourceUri(messageId, item.fileName),
                 });
                 if (fromReply) {
                     const durationPart =
@@ -1496,20 +1530,23 @@ export default class TelegramBridge {
             } catch (error) {
                 this.#onError?.("media-download", error);
                 notes.push(
-                    `[${originPrefix}: ${item.fileName} (${item.mimeType}) could not be downloaded from Telegram]`,
+                    `[${originPrefix}: ${item.fileName} (${item.mimeType}) could not be downloaded]`,
                 );
             }
         }
         return { attachments, notes };
     }
 
-    async #hooverGroupMessage(
-        event: Extract<TelegramInboundEvent, { readonly kind: "group_message" }>,
+    async #hooverRoomMessage(
+        event: Extract<ChatInboundEvent, { readonly kind: "room_message" }>,
     ): Promise<{ readonly workspace: BoundWorkspace; readonly hoovered: HooverReceipt } | null> {
-        const workspace = await this.#store.getWorkspaceByChatId(event.group.chatId);
+        const workspace = await this.#store.getWorkspaceByRoom(
+            event.room.engine,
+            event.room.roomId,
+        );
         if (workspace === null || !workspace.active) return null;
-        if (this.#isDisallowedPublicGroup(event.group)) {
-            await this.#pauseGroupForPublicVisibility(event.group);
+        if (this.#isDisallowedPublicRoom(event.room)) {
+            await this.#pauseRoomForPublicVisibility(event.room);
             return null;
         }
 
@@ -1553,49 +1590,56 @@ export default class TelegramBridge {
         return { workspace, hoovered };
     }
 
-    async #onGroupMessage(
-        event: Extract<TelegramInboundEvent, { readonly kind: "group_message" }>,
+    async #onRoomMessage(
+        event: Extract<ChatInboundEvent, { readonly kind: "room_message" }>,
     ): Promise<void> {
         const slash = parseSlashCommand(event.rawText, this.#botHandleLower);
         if (
             slash !== null &&
             (slash.command === "bind" || slash.command === "status" || slash.command === "help")
         ) {
-            await this.#onGroupCommand(event, slash.command, slash.args);
+            await this.#onRoomCommand(event, slash.command, slash.args);
             return;
         }
 
-        const spooled = await this.#hooverGroupMessage(event);
+        const spooled = await this.#hooverRoomMessage(event);
         if (spooled === null) return;
 
         // Ordinary untagged chatter is spooled with zero daemon wakes or LLM inference.
         if (!event.isMention && !event.isReplyToBot && !event.isCommand) {
             return;
         }
-        if (!this.#canWakeGroup(spooled.workspace, event.sender)) {
+        if (!(await this.#canWakeRoom(spooled.workspace, event.sender))) {
             return;
         }
-        await this.#dispatchGroupWake(spooled.workspace, event, spooled.hoovered);
+        await this.#dispatchRoomWake(spooled.workspace, event, spooled.hoovered);
     }
 
-    async #dispatchGroupWake(
+    async #dispatchRoomWake(
         initialWorkspace: BoundWorkspace,
-        event: Extract<TelegramInboundEvent, { readonly kind: "group_message" }>,
+        event: Extract<ChatInboundEvent, { readonly kind: "room_message" }>,
         hoovered: HooverReceipt,
     ): Promise<void> {
+        const adapter = this.#adapterFor(event.room.engine);
         const latest = await this.#store.getWorkspaceByOwnerAndId(
-            initialWorkspace.ownerTgid,
+            initialWorkspace.ownerId,
             initialWorkspace.workspaceId,
         );
         const workspace = latest ?? initialWorkspace;
         if (!workspace.active) {
             return;
         }
-        if (!this.#canWakeGroup(workspace, event.sender)) {
+        if (!(await this.#canWakeRoom(workspace, event.sender))) {
             return;
         }
 
-        if (!(await this.#verifyOwnerStillAdmin(event.group.chatId, workspace.ownerTgid))) {
+        if (
+            !(await this.#verifyOwnerStillAdmin(
+                event.room.engine,
+                event.room.roomId,
+                workspace.ownerId,
+            ))
+        ) {
             return;
         }
 
@@ -1603,10 +1647,10 @@ export default class TelegramBridge {
         const threadSendOpt = event.threadId !== null ? { threadId: event.threadId } : {};
 
         if (this.#backend.checkQuota !== undefined) {
-            const quota = await this.#backend.checkQuota(workspace.ownerTgid);
+            const quota = await this.#backend.checkQuota(workspace.ownerId);
             if (quota.overQuota) {
-                await this.#telegram?.sendMessage(
-                    event.group.chatId,
+                await adapter?.sendMessage(
+                    event.room.roomId,
                     quota.message ??
                         "Storage quota reached. Free space before sending new prompts.",
                     { replyToMessageId: event.messageId, ...threadSendOpt },
@@ -1615,21 +1659,21 @@ export default class TelegramBridge {
             }
         }
 
-        const typingKey = `${workspace.ownerTgid}:${workspace.workspaceId}:${sessionName}`;
-        this.#startTyping(typingKey, event.group.chatId, event.threadId);
-        void this.#telegram
-            ?.setMessageReaction(event.group.chatId, event.messageId, "👀")
-            .catch(() => undefined);
+        const typingKey = `${workspace.ownerId}:${workspace.workspaceId}:${sessionName}`;
+        this.#startTyping(typingKey, event.room.engine, event.room.roomId, event.threadId);
+        if (adapter?.react !== undefined) {
+            void adapter.react(event.room.roomId, event.messageId, "👀").catch(() => undefined);
+        }
 
         let service;
         try {
-            service = await this.#backend.ensureService(workspace.ownerTgid, workspace.workspaceId);
+            service = await this.#backend.ensureService(workspace.ownerId, workspace.workspaceId);
         } catch (error) {
             this.#stopTyping(typingKey);
-            this.#onError?.("group-service", error);
-            await this.#telegram
+            this.#onError?.("room-service", error);
+            await adapter
                 ?.sendMessage(
-                    event.group.chatId,
+                    event.room.roomId,
                     this.#formatUserFailure(
                         error,
                         "Could not reach Plurnk right now. Try again shortly.",
@@ -1655,7 +1699,7 @@ export default class TelegramBridge {
 
         const mediaCandidates: Array<{
             readonly messageId: string;
-            readonly item: TelegramMediaItem;
+            readonly item: ChatMediaItem;
             readonly fromReply: boolean;
         }> = [];
         for (const item of event.media ?? []) {
@@ -1668,7 +1712,10 @@ export default class TelegramBridge {
                 fromReply: true,
             });
         }
-        const { attachments, notes } = await this.#preparePromptAttachments(mediaCandidates);
+        const { attachments, notes } = await this.#preparePromptAttachments(
+            event.room.engine,
+            mediaCandidates,
+        );
 
         const promptParts: string[] = [];
         if (topicTitle !== null) {
@@ -1707,28 +1754,35 @@ export default class TelegramBridge {
         const proposalPolicy = this.#resolveProposalPolicy(workspace);
         try {
             await this.#acpBridge.promptSession({
-                ownerTgid: workspace.ownerTgid,
+                ownerId: workspace.ownerId,
                 origin: service.origin,
-                ...(service.getAuthToken !== undefined ? { getAuthToken: service.getAuthToken } : {}),
+                ...(service.getAuthToken !== undefined
+                    ? { getAuthToken: service.getAuthToken }
+                    : {}),
                 ...(service.workspacePath !== undefined
                     ? { workspacePath: service.workspacePath }
                     : {}),
                 workspaceId: workspace.workspaceId,
                 sessionName,
-                actor: formatTelegramActor(event.sender),
+                actor: formatChatActor(event.sender),
                 text: promptParts.join("\n"),
                 ...(attachments.length > 0 ? { attachments } : {}),
                 ...(proposalPolicy !== undefined ? { proposalPolicy } : {}),
                 interactive: false,
-                messageId: `tg-${event.group.chatId}-${event.messageId}`,
+                messageId: buildPromptMessageId(
+                    "chat",
+                    event.room.engine,
+                    event.room.roomId,
+                    event.messageId,
+                ),
                 replyToMessageId: event.messageId,
             });
         } catch (error) {
             this.#stopTyping(typingKey);
-            this.#onError?.("group-prompt", error);
-            await this.#telegram
+            this.#onError?.("room-prompt", error);
+            await adapter
                 ?.sendMessage(
-                    event.group.chatId,
+                    event.room.roomId,
                     this.#formatUserFailure(
                         error,
                         "Could not dispatch your message to Plurnk right now. Try again shortly.",
@@ -1739,30 +1793,35 @@ export default class TelegramBridge {
         }
     }
 
-    async #onCallbackQuery(
-        event: Extract<TelegramInboundEvent, { readonly kind: "callback_query" }>,
+    async #onInteraction(
+        event: Extract<ChatInboundEvent, { readonly kind: "interaction" }>,
     ): Promise<void> {
-        if (this.#telegram === null) return;
+        const adapter = this.#adapterFor(event.engine);
+        if (adapter === null) return;
 
         if (event.data.startsWith("prop:")) {
             const parts = event.data.split(":");
             const action = parts[1];
             const requestId = parts[2];
             if ((action !== "a" && action !== "r") || !requestId) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "Invalid proposal action.",
                 });
                 return;
             }
             const record = this.#pendingProposals.get(requestId);
             if (record === undefined || record.settled) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "This proposal is no longer pending.",
                 });
                 return;
             }
-            if (event.from.tgid !== record.ownerTgid || event.chatId !== record.ownerTgid) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+            if (
+                event.engine !== record.engine ||
+                event.actor.userId !== record.ownerChatUserId ||
+                event.roomId !== record.roomId
+            ) {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "Only the workspace owner can approve or reject proposals from private DM.",
                     showAlert: true,
                 });
@@ -1773,33 +1832,32 @@ export default class TelegramBridge {
             const decision = action === "a" ? "allow" : "reject";
             const resolved = record.proposal.resolve(decision);
             if (!resolved) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "This proposal was already settled.",
                 });
                 return;
             }
-            await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+            await adapter.answerInteraction?.(event.interactionId, {
                 text: decision === "allow" ? "Approved." : "Rejected.",
             });
-            const statusLine =
-                decision === "allow" ? "✅ <b>Approved</b>" : "❌ <b>Rejected</b>";
-            await this.#telegram
-                .editMessageText?.(
-                    record.chatId,
+            const statusLine = decision === "allow" ? "✅ **Approved**" : "❌ **Rejected**";
+            await adapter
+                .editMessage?.(
+                    record.roomId,
                     record.messageId,
-                    `${record.summaryHtml}\n\n${statusLine}`,
-                    { format: "html", inlineKeyboard: [] },
+                    `${record.summaryMarkdown}\n\n${statusLine}`,
+                    { format: "markdown", buttons: [] },
                 )
                 .catch(() => undefined);
             if (record.groupNotice !== undefined) {
                 const groupStatus =
                     decision === "allow" ? "✅ Approved by owner." : "❌ Rejected by owner.";
-                await this.#telegram
-                    .editMessageText?.(
-                        record.groupNotice.chatId,
+                await adapter
+                    .editMessage?.(
+                        record.groupNotice.roomId,
                         record.groupNotice.messageId,
                         groupStatus,
-                        { inlineKeyboard: [] },
+                        { buttons: [] },
                     )
                     .catch(() => undefined);
             }
@@ -1811,20 +1869,24 @@ export default class TelegramBridge {
             const action = parts[1];
             const requestId = parts[2];
             if ((action !== "c" && action !== "x") || !requestId) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "Invalid question action.",
                 });
                 return;
             }
             const record = this.#pendingElicitations.get(requestId);
             if (record === undefined || record.settled) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "This question is no longer pending.",
                 });
                 return;
             }
-            if (event.from.tgid !== record.ownerTgid || event.chatId !== record.ownerTgid) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+            if (
+                event.engine !== record.engine ||
+                event.actor.userId !== record.ownerChatUserId ||
+                event.roomId !== record.roomId
+            ) {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "Only the workspace owner can answer from private DM.",
                     showAlert: true,
                 });
@@ -1833,32 +1895,32 @@ export default class TelegramBridge {
             if (action === "x") {
                 record.settled = true;
                 this.#pendingElicitations.delete(requestId);
-                if (this.#activeTextElicitationByOwner.get(record.ownerTgid) === record) {
-                    this.#activeTextElicitationByOwner.delete(record.ownerTgid);
+                if (this.#activeTextElicitationByOwner.get(record.ownerId) === record) {
+                    this.#activeTextElicitationByOwner.delete(record.ownerId);
                 }
                 const cancelled = record.elicitation.cancel();
                 if (!cancelled) {
-                    await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                    await adapter.answerInteraction?.(event.interactionId, {
                         text: "This question was already settled.",
                     });
                     return;
                 }
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "Cancelled.",
                 });
-                await this.#telegram
-                    .editMessageText?.(
-                        record.chatId,
+                await adapter
+                    .editMessage?.(
+                        record.roomId,
                         record.messageId,
-                        `${record.summaryHtml}\n\n❌ <b>Cancelled</b>`,
-                        { format: "html", inlineKeyboard: [] },
+                        `${record.summaryMarkdown}\n\n❌ **Cancelled**`,
+                        { format: "markdown", buttons: [] },
                     )
                     .catch(() => undefined);
                 return;
             }
 
             if (record.elicitation.kind !== "form" || record.elicitation.choices === undefined) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "Invalid choice selection.",
                 });
                 return;
@@ -1867,247 +1929,265 @@ export default class TelegramBridge {
             const choice =
                 Number.isSafeInteger(idx) && idx >= 0 ? record.elicitation.choices[idx] : undefined;
             if (choice === undefined) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "Invalid choice selection.",
                 });
                 return;
             }
             record.settled = true;
             this.#pendingElicitations.delete(requestId);
-            if (this.#activeTextElicitationByOwner.get(record.ownerTgid) === record) {
-                this.#activeTextElicitationByOwner.delete(record.ownerTgid);
+            if (this.#activeTextElicitationByOwner.get(record.ownerId) === record) {
+                this.#activeTextElicitationByOwner.delete(record.ownerId);
             }
             const value =
                 record.elicitation.valueType === "boolean" ? choice.value === "true" : choice.value;
             const accepted = record.elicitation.accept({ [record.elicitation.fieldName]: value });
             if (!accepted) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "This question was already settled.",
                 });
                 return;
             }
-            await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+            await adapter.answerInteraction?.(event.interactionId, {
                 text: `Selected: ${choice.title.slice(0, 80)}`,
             });
-            await this.#telegram
-                .editMessageText?.(
-                    record.chatId,
+            await adapter
+                .editMessage?.(
+                    record.roomId,
                     record.messageId,
-                    `${record.summaryHtml}\n\n✅ <b>Answered:</b> <code>${escapeTelegramHtml(choice.title)}</code>`,
-                    { format: "html", inlineKeyboard: [] },
+                    `${record.summaryMarkdown}\n\n✅ **Answered:** ${formatInlineCode(choice.title)}`,
+                    { format: "markdown", buttons: [] },
                 )
                 .catch(() => undefined);
             return;
         }
 
-        if (event.data.startsWith("bind:") || event.data.startsWith("bind~")) {
-            if (event.chatId === null || event.chatId === event.from.tgid) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
-                    text: "Group binding is only available in group chats.",
+        if (event.data.startsWith("bind:")) {
+            if (event.roomId === null || event.isDirectMessage === true) {
+                await adapter.answerInteraction?.(event.interactionId, {
+                    text: "Room binding is only available in group rooms.",
                     showAlert: true,
                 });
                 return;
             }
-            const publicUsername = this.#publicGroupUsername({ username: event.chatUsername });
-            if (!this.#allowPublicGroups && publicUsername !== null) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
-                    text: this.#publicGroupRefusalMessage(publicUsername).slice(0, 180),
+            if (
+                !this.#allowPublicGroups &&
+                (event.isPublicRoom === true ||
+                    this.#publicRoomHandle({ handle: event.roomHandle }) !== null)
+            ) {
+                await adapter.answerInteraction?.(event.interactionId, {
+                    text: this.#publicRoomRefusalMessage(
+                        this.#publicRoomHandle({ handle: event.roomHandle }),
+                    ).slice(0, 180),
                     showAlert: true,
                 });
                 return;
             }
             if (this.#backend.discoverRemoteWorkspaces !== true) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "Workspace binding is not enabled on this deployment.",
                     showAlert: true,
                 });
                 return;
             }
-            const ownerTgid = await this.#backend.authorizeOwner(event.from);
-            if (ownerTgid === null) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
-                    text: "Only the bot owner can bind this group.",
+            const ownerId = await this.#backend.authorizeOwner(event.actor);
+            if (ownerId === null) {
+                await adapter.answerInteraction?.(event.interactionId, {
+                    text: "Only the bot owner can bind this room.",
                     showAlert: true,
                 });
                 return;
             }
-            const role = await this.#telegram.getChatMember(event.chatId, event.from.tgid);
+            const role = await adapter.getMemberRole(event.roomId, event.actor.userId);
             if (role !== "admin") {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
-                    text: "Only a group administrator can bind this group.",
+                await adapter.answerInteraction?.(event.interactionId, {
+                    text: "Only a room administrator can bind this room.",
                     showAlert: true,
                 });
                 return;
             }
-            const targetId = this.#decodeCallbackData("bind", event.data);
-            if (targetId === null) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+            const targetId = event.data.slice("bind:".length).trim();
+            if (targetId.length === 0) {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "This menu expired. Run /bind again.",
                     showAlert: true,
                 });
                 return;
             }
-            const existing = await this.#store.getWorkspaceByChatId(event.chatId);
+            const existing = await this.#store.getWorkspaceByRoom(event.engine, event.roomId);
             const label = existing?.label ?? targetId;
-            const errorMessage = await this.#bindGroupToWorkspace(
-                ownerTgid,
-                event.chatId,
+            const errorMessage = await this.#bindRoomToWorkspace(
+                ownerId,
+                event.engine,
+                event.roomId,
                 label,
                 targetId,
             );
             if (errorMessage !== null) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: errorMessage.slice(0, 180),
                     showAlert: true,
                 });
                 return;
             }
-            await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
-                text: `Bound group to ${targetId}`,
+            await adapter.answerInteraction?.(event.interactionId, {
+                text: `Bound room to ${targetId}`,
             });
             if (event.messageId !== null) {
-                await this.#telegram
-                    .editMessageText?.(
-                        event.chatId,
+                await adapter
+                    .editMessage?.(
+                        event.roomId,
                         event.messageId,
-                        `Bound this group to Plurnk workspace "${targetId}" (session #${GROUP_SESSION_NAME}; forum topics map to #topic-<id>).`,
-                        { inlineKeyboard: [] },
+                        `Bound this room to Plurnk workspace "${targetId}" (session #${GROUP_SESSION_NAME}; threads map to #topic-<id>).`,
+                        { buttons: [] },
                     )
                     .catch(() => undefined);
             }
             return;
         }
 
-        if (event.data.startsWith("ws:") || event.data.startsWith("ws~")) {
-            if (event.chatId === null || event.chatId !== event.from.tgid) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+        if (event.data.startsWith("ws:")) {
+            const isDm =
+                event.isDirectMessage !== undefined
+                    ? event.isDirectMessage
+                    : event.roomId !== null &&
+                      (await this.#store.getWorkspaceByRoom(event.engine, event.roomId)) === null;
+            if (event.roomId === null || !isDm) {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "Workspace switching is only available in private DM.",
                     showAlert: true,
                 });
                 return;
             }
-            const ownerTgid = await this.#backend.authorizeOwner(event.from);
-            if (ownerTgid === null) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+            const ownerId = await this.#backend.authorizeOwner(event.actor);
+            if (ownerId === null) {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "You are not authorized to use this bot.",
                     showAlert: true,
                 });
                 return;
             }
-            const targetId = this.#decodeCallbackData("ws", event.data);
-            if (targetId === null) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+            const targetId = event.data.slice("ws:".length).trim();
+            if (targetId.length === 0) {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "This menu expired. Run /workspaces again.",
                     showAlert: true,
                 });
                 return;
             }
-            const target = await this.#selectDmWorkspace(ownerTgid, targetId);
+            const target = await this.#selectDmWorkspace(ownerId, event.engine, targetId);
             if (target === null) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "Workspace not found.",
                     showAlert: true,
                 });
                 return;
             }
-            await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+            await adapter.answerInteraction?.(event.interactionId, {
                 text: `Switched DM to ${target.label}`,
             });
             if (event.messageId !== null) {
-                const list = await this.#listOwnerWorkspaceChoices(ownerTgid);
-                const activeSession = await this.#resolveActiveDmSession(ownerTgid);
+                const list = await this.#listOwnerWorkspaceChoices(ownerId);
+                const activeSession = await this.#resolveActiveDmSession(ownerId);
                 const rendered = this.#renderWorkspacesMenu(list, target.workspaceId, activeSession);
-                await this.#telegram
-                    .editMessageText?.(event.chatId, event.messageId, rendered.text, {
-                        inlineKeyboard: rendered.inlineKeyboard,
+                await adapter
+                    .editMessage?.(event.roomId, event.messageId, rendered.text, {
+                        buttons: rendered.buttons,
                     })
                     .catch(() => undefined);
             }
             return;
         }
 
-        if (event.data.startsWith("sess:") || event.data.startsWith("sess~")) {
-            if (event.chatId === null || event.chatId !== event.from.tgid) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+        if (event.data.startsWith("sess:")) {
+            const isDm =
+                event.isDirectMessage !== undefined
+                    ? event.isDirectMessage
+                    : event.roomId !== null &&
+                      (await this.#store.getWorkspaceByRoom(event.engine, event.roomId)) === null;
+            if (event.roomId === null || !isDm) {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "Session switching is only available in private DM.",
                     showAlert: true,
                 });
                 return;
             }
-            const ownerTgid = await this.#backend.authorizeOwner(event.from);
-            if (ownerTgid === null) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+            const ownerId = await this.#backend.authorizeOwner(event.actor);
+            if (ownerId === null) {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "You are not authorized to use this bot.",
                     showAlert: true,
                 });
                 return;
             }
-            const sessionName = this.#decodeCallbackData("sess", event.data);
-            if (sessionName === null) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+            const sessionName = event.data.slice("sess:".length).trim();
+            if (sessionName.length === 0) {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "This menu expired. Run /sessions again.",
                     showAlert: true,
                 });
                 return;
             }
             if (!SESSION_NAME_PATTERN.test(sessionName)) {
-                await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+                await adapter.answerInteraction?.(event.interactionId, {
                     text: "Invalid session name.",
                     showAlert: true,
                 });
                 return;
             }
-            const activeWs = await this.#resolveActiveDmWorkspace(ownerTgid);
-            await this.#store.setDmActiveWorkspace(ownerTgid, activeWs.workspaceId);
-            await this.#store.setDmActiveSession(ownerTgid, sessionName);
-            await this.#telegram.answerCallbackQuery?.(event.callbackQueryId, {
+            const activeWs = await this.#resolveActiveDmWorkspace(ownerId, event.engine);
+            await this.#store.setDmActiveWorkspace(ownerId, activeWs.workspaceId);
+            await this.#store.setDmActiveSession(ownerId, sessionName);
+            await adapter.answerInteraction?.(event.interactionId, {
                 text: `Switched DM session to #${sessionName}`,
             });
             if (event.messageId !== null) {
-                const sessions = await this.#listDmSessions(ownerTgid, activeWs.workspaceId);
+                const sessions = await this.#listDmSessions(ownerId, activeWs.workspaceId);
                 const rendered = this.#renderSessionsMenu(
                     activeWs.workspaceId,
                     sessions,
                     sessionName,
                 );
-                await this.#telegram
-                    .editMessageText?.(event.chatId, event.messageId, rendered.text, {
-                        inlineKeyboard: rendered.inlineKeyboard,
+                await adapter
+                    .editMessage?.(event.roomId, event.messageId, rendered.text, {
+                        buttons: rendered.buttons,
                     })
                     .catch(() => undefined);
             }
             return;
         }
 
-        await this.#telegram.answerCallbackQuery?.(event.callbackQueryId);
+        await adapter.answerInteraction?.(event.interactionId);
     }
 
     async #onDirectMessage(
-        event: Extract<TelegramInboundEvent, { readonly kind: "direct_message" }>,
+        event: Extract<ChatInboundEvent, { readonly kind: "direct_message" }>,
     ): Promise<void> {
-        const ownerTgid = await this.#backend.authorizeOwner(event.sender);
-        if (ownerTgid === null) {
+        const adapter = this.#adapterFor(event.engine);
+        const ownerId = await this.#backend.authorizeOwner(event.sender);
+        if (ownerId === null) {
             if (this.#backend.announceRefusal !== false) {
-                await this.#telegram?.sendMessage(
-                    event.chatId,
-                    `@${this.#botHandle} is a private Plurnk instance. Your Telegram ID (${event.sender.tgid}) is not in PLURNKBOT_OWNER_TGIDS.`,
+                await adapter?.sendMessage(
+                    event.roomId,
+                    `@${this.#botHandle} is a private Plurnk instance. Your ${event.engine} account (${event.sender.userId}) is not authorized.`,
                     { replyToMessageId: event.messageId },
                 );
             }
             return;
         }
+        this.#lastDmEngineByOwner.set(ownerId, event.engine);
 
         const trimmed = event.text.trim();
         const slash = parseSlashCommand(trimmed, this.#botHandleLower);
 
         if (slash !== null && (slash.command === "start" || slash.command === "help")) {
-            const active = await this.#resolveActiveDmWorkspace(ownerTgid);
-            const activeSession = await this.#resolveActiveDmSession(ownerTgid);
+            const active = await this.#resolveActiveDmWorkspace(ownerId, event.engine);
+            const activeSession = await this.#resolveActiveDmSession(ownerId);
             const webLine = this.#backend.webHomeUrl
                 ? `\n\nWeb UI: ${this.#backend.webHomeUrl}`
                 : "";
-            await this.#telegram?.sendMessage(
-                event.chatId,
+            await adapter?.sendMessage(
+                event.roomId,
                 `Welcome to @${this.#botHandle}.\n` +
                     `Active DM workspace: ${active.workspaceId} (${active.label}) → session #${activeSession}\n\n` +
                     "Commands:\n" +
@@ -2124,12 +2204,12 @@ export default class TelegramBridge {
         }
 
         if (slash !== null && slash.command === "status") {
-            const active = await this.#resolveActiveDmWorkspace(ownerTgid);
-            const activeSession = await this.#resolveActiveDmSession(ownerTgid);
+            const active = await this.#resolveActiveDmWorkspace(ownerId, event.engine);
+            const activeSession = await this.#resolveActiveDmSession(ownerId);
             const webUrl =
                 this.#backend.buildWebSessionUrl?.(active.workspaceId, activeSession) ?? null;
-            await this.#telegram?.sendMessage(
-                event.chatId,
+            await adapter?.sendMessage(
+                event.roomId,
                 `Workspace: ${active.workspaceId} (${active.label})\n` +
                     `Session: #${activeSession}` +
                     (webUrl !== null ? `\nWeb: ${webUrl}` : ""),
@@ -2139,28 +2219,34 @@ export default class TelegramBridge {
         }
 
         if (slash !== null && slash.command === "storage") {
-            await this.#handleDmStorageCommand(ownerTgid, event.chatId, event.messageId, slash.args);
+            await this.#handleDmStorageCommand(
+                ownerId,
+                event.engine,
+                event.roomId,
+                event.messageId,
+                slash.args,
+            );
             return;
         }
 
         if (slash !== null && slash.command === "workspaces") {
-            const active = await this.#resolveActiveDmWorkspace(ownerTgid);
-            const activeSession = await this.#resolveActiveDmSession(ownerTgid);
-            const list = await this.#listOwnerWorkspaceChoices(ownerTgid);
+            const active = await this.#resolveActiveDmWorkspace(ownerId, event.engine);
+            const activeSession = await this.#resolveActiveDmSession(ownerId);
+            const list = await this.#listOwnerWorkspaceChoices(ownerId);
             const rendered = this.#renderWorkspacesMenu(list, active.workspaceId, activeSession);
-            await this.#telegram?.sendMessage(event.chatId, rendered.text, {
-                inlineKeyboard: rendered.inlineKeyboard,
+            await adapter?.sendMessage(event.roomId, rendered.text, {
+                buttons: rendered.buttons,
             });
             return;
         }
 
         if (slash !== null && slash.command === "sessions") {
-            const active = await this.#resolveActiveDmWorkspace(ownerTgid);
-            const activeSession = await this.#resolveActiveDmSession(ownerTgid);
-            const sessions = await this.#listDmSessions(ownerTgid, active.workspaceId);
+            const active = await this.#resolveActiveDmWorkspace(ownerId, event.engine);
+            const activeSession = await this.#resolveActiveDmSession(ownerId);
+            const sessions = await this.#listDmSessions(ownerId, active.workspaceId);
             const rendered = this.#renderSessionsMenu(active.workspaceId, sessions, activeSession);
-            await this.#telegram?.sendMessage(event.chatId, rendered.text, {
-                inlineKeyboard: rendered.inlineKeyboard,
+            await adapter?.sendMessage(event.roomId, rendered.text, {
+                buttons: rendered.buttons,
             });
             return;
         }
@@ -2168,19 +2254,19 @@ export default class TelegramBridge {
         if (slash !== null && slash.command === "session") {
             const targetSession = slash.args.split(/\s+/u)[0] ?? "";
             if (!SESSION_NAME_PATTERN.test(targetSession)) {
-                await this.#telegram?.sendMessage(
-                    event.chatId,
+                await adapter?.sendMessage(
+                    event.roomId,
                     "Usage: /session <name> (letters, digits, '.', '_' or '-', max 64 chars).",
                     { replyToMessageId: event.messageId },
                 );
                 return;
             }
-            const active = await this.#resolveActiveDmWorkspace(ownerTgid);
-            await this.#store.setDmActiveWorkspace(ownerTgid, active.workspaceId);
-            await this.#store.setDmActiveSession(ownerTgid, targetSession);
-            await this.#telegram?.sendMessage(
-                event.chatId,
-                `Switched DM session to #${targetSession} on workspace ${active.workspaceId}.`,
+            const active = await this.#resolveActiveDmWorkspace(ownerId, event.engine);
+            await this.#store.setDmActiveWorkspace(ownerId, active.workspaceId);
+            await this.#store.setDmActiveSession(ownerId, targetSession);
+            await adapter?.sendMessage(
+                event.roomId,
+                `Switched DM target to ${active.workspaceId}#${targetSession}.`,
                 { replyToMessageId: event.messageId },
             );
             return;
@@ -2189,56 +2275,61 @@ export default class TelegramBridge {
         if (slash !== null && slash.command === "use") {
             const targetId = slash.args.split(/\s+/u)[0] ?? "";
             if (targetId.length === 0) {
-                await this.#telegram?.sendMessage(
-                    event.chatId,
-                    "Usage: /use <workspaceId>. Run /workspaces to see available workspaces.",
+                await adapter?.sendMessage(
+                    event.roomId,
+                    "Usage: /use <workspaceId> — run /workspaces to see available workspaces.",
                     { replyToMessageId: event.messageId },
                 );
                 return;
             }
-            const target = await this.#selectDmWorkspace(ownerTgid, targetId);
+            const target = await this.#selectDmWorkspace(ownerId, event.engine, targetId);
             if (target === null) {
-                await this.#telegram?.sendMessage(
-                    event.chatId,
-                    `Unknown workspace "${targetId}". Run /workspaces to list available workspaces.`,
+                await adapter?.sendMessage(
+                    event.roomId,
+                    `Workspace "${targetId}" was not found. Run /workspaces or /new ${targetId}.`,
                     { replyToMessageId: event.messageId },
                 );
                 return;
             }
-            const activeSession = await this.#resolveActiveDmSession(ownerTgid);
-            await this.#telegram?.sendMessage(
-                event.chatId,
-                `Switched DM workspace to ${target.workspaceId} (${target.label}) — session #${activeSession}.`,
+            const activeSession = await this.#resolveActiveDmSession(ownerId);
+            await adapter?.sendMessage(
+                event.roomId,
+                `Switched DM target to workspace "${target.workspaceId}" (${target.label}) → session #${activeSession}.`,
                 { replyToMessageId: event.messageId },
             );
             return;
         }
 
         if (slash !== null && slash.command === "new") {
-            const [rawId, ...labelParts] = slash.args.split(/\s+/u);
-            const workspaceId = rawId ?? "";
-            const validationError = this.#validateWorkspaceId(workspaceId);
-            if (validationError !== null) {
-                await this.#telegram?.sendMessage(event.chatId, validationError, {
+            const tokens = slash.args.split(/\s+/u).filter((t) => t.length > 0);
+            const rawId = tokens[0] ?? "";
+            const label = tokens.slice(1).join(" ").trim() || rawId;
+            if (rawId.length === 0) {
+                await adapter?.sendMessage(event.roomId, "Usage: /new <workspaceId> [label]", {
                     replyToMessageId: event.messageId,
                 });
                 return;
             }
-            const label = (labelParts.join(" ").trim() || workspaceId).slice(0, 160);
-
+            const validationError = this.#validateWorkspaceId(rawId);
+            if (validationError !== null) {
+                await adapter?.sendMessage(event.roomId, validationError, {
+                    replyToMessageId: event.messageId,
+                });
+                return;
+            }
             if (
                 this.#backend.discoverRemoteWorkspaces === true &&
                 this.#acpBridge.createWorkspace !== undefined
             ) {
                 try {
-                    const service = await this.#backend.ensureService(ownerTgid, workspaceId);
+                    const service = await this.#backend.ensureService(ownerId, rawId);
                     await this.#acpBridge.createWorkspace({
-                        ownerTgid,
+                        ownerId,
                         origin: service.origin,
                         ...(service.getAuthToken !== undefined
                             ? { getAuthToken: service.getAuthToken }
                             : {}),
-                        name: workspaceId,
+                        name: rawId,
                         ...(service.workspacePath !== undefined
                             ? { projectRoot: service.workspacePath }
                             : {}),
@@ -2247,71 +2338,76 @@ export default class TelegramBridge {
                     this.#onError?.("workspace-create", error);
                 }
             }
-
-            await this.#store.upsertWorkspace({
-                ownerTgid,
-                workspaceId,
-                label,
+            const created = await this.#store.upsertWorkspace({
+                ownerId,
+                workspaceId: rawId,
+                label: label.slice(0, 160),
                 kind: "personal",
-                chatId: null,
+                engine: event.engine,
+                roomId: null,
                 active: true,
             });
-            await this.#store.setDmActiveWorkspace(ownerTgid, workspaceId);
-            await this.#store.setDmActiveSession(ownerTgid, DM_SESSION_NAME);
-            await this.#telegram?.sendMessage(
-                event.chatId,
-                `Created and selected workspace ${workspaceId} (${label}) — session #${DM_SESSION_NAME}.`,
+            await this.#store.setDmActiveWorkspace(ownerId, created.workspaceId);
+            await adapter?.sendMessage(
+                event.roomId,
+                `Created and selected workspace "${created.workspaceId}" (${created.label}).`,
                 { replyToMessageId: event.messageId },
             );
             return;
         }
 
         if (slash !== null && slash.command === "cancel") {
-            const pendingText = this.#activeTextElicitationByOwner.get(ownerTgid);
+            const pendingText = this.#activeTextElicitationByOwner.get(ownerId);
             if (pendingText !== undefined && !pendingText.settled) {
                 pendingText.settled = true;
                 this.#pendingElicitations.delete(pendingText.elicitation.requestId);
-                this.#activeTextElicitationByOwner.delete(ownerTgid);
-                pendingText.elicitation.cancel();
-                await this.#telegram
-                    ?.editMessageText?.(
-                        pendingText.chatId,
-                        pendingText.messageId,
-                        `${pendingText.summaryHtml}\n\n❌ <b>Cancelled</b>`,
-                        { format: "html", inlineKeyboard: [] },
-                    )
-                    .catch(() => undefined);
-                await this.#telegram?.sendMessage(event.chatId, "Cancelled pending question.", {
-                    replyToMessageId: event.messageId,
-                });
-            } else {
-                await this.#telegram?.sendMessage(event.chatId, "No pending question to cancel.", {
-                    replyToMessageId: event.messageId,
-                });
+                this.#activeTextElicitationByOwner.delete(ownerId);
+                const cancelled = pendingText.elicitation.cancel();
+                if (cancelled) {
+                    const targetAdapter = this.#adapterFor(pendingText.engine);
+                    await targetAdapter
+                        ?.editMessage?.(
+                            pendingText.roomId,
+                            pendingText.messageId,
+                            `${pendingText.summaryMarkdown}\n\n❌ **Cancelled**`,
+                            { format: "markdown", buttons: [] },
+                        )
+                        .catch(() => undefined);
+                    await adapter?.sendMessage(event.roomId, "Cancelled the pending question.", {
+                        replyToMessageId: event.messageId,
+                    });
+                    return;
+                }
             }
+            await adapter?.sendMessage(event.roomId, "No pending question to cancel.", {
+                replyToMessageId: event.messageId,
+            });
             return;
         }
 
-        if (slash === null && trimmed.length > 0) {
-            const pendingText = this.#activeTextElicitationByOwner.get(ownerTgid);
+        // Capture plain-text replies for an open free-text elicitation before normal prompt dispatch.
+        if (slash === null && trimmed.length > 0 && (event.media?.length ?? 0) === 0) {
+            const pendingText = this.#activeTextElicitationByOwner.get(ownerId);
             if (
                 pendingText !== undefined &&
                 !pendingText.settled &&
+                pendingText.expectsFreeText &&
                 pendingText.elicitation.kind === "form"
             ) {
                 pendingText.settled = true;
                 this.#pendingElicitations.delete(pendingText.elicitation.requestId);
-                this.#activeTextElicitationByOwner.delete(ownerTgid);
+                this.#activeTextElicitationByOwner.delete(ownerId);
                 const accepted = pendingText.elicitation.accept({
                     [pendingText.elicitation.fieldName]: trimmed,
                 });
                 if (accepted) {
-                    await this.#telegram
-                        ?.editMessageText?.(
-                            pendingText.chatId,
+                    const targetAdapter = this.#adapterFor(pendingText.engine);
+                    await targetAdapter
+                        ?.editMessage?.(
+                            pendingText.roomId,
                             pendingText.messageId,
-                            `${pendingText.summaryHtml}\n\n✅ <b>Answered:</b> ${escapeTelegramHtml(trimmed.slice(0, 200))}`,
-                            { format: "html", inlineKeyboard: [] },
+                            `${pendingText.summaryMarkdown}\n\n✅ **Answered:** ${sanitizeMarkdownInline(trimmed.slice(0, 200))}`,
+                            { format: "markdown", buttons: [] },
                         )
                         .catch(() => undefined);
                     return;
@@ -2319,14 +2415,14 @@ export default class TelegramBridge {
             }
         }
 
-        const active = await this.#resolveActiveDmWorkspace(ownerTgid);
-        const activeSession = await this.#resolveActiveDmSession(ownerTgid);
+        const active = await this.#resolveActiveDmWorkspace(ownerId, event.engine);
+        const activeSession = await this.#resolveActiveDmSession(ownerId);
 
         if (this.#backend.checkQuota !== undefined) {
-            const quota = await this.#backend.checkQuota(ownerTgid);
+            const quota = await this.#backend.checkQuota(ownerId);
             if (quota.overQuota) {
-                await this.#telegram?.sendMessage(
-                    event.chatId,
+                await adapter?.sendMessage(
+                    event.roomId,
                     quota.message ?? "Storage quota reached. Free space before sending new prompts.",
                     { replyToMessageId: event.messageId },
                 );
@@ -2334,17 +2430,17 @@ export default class TelegramBridge {
             }
         }
 
-        const dmTypingKey = `${ownerTgid}:${active.workspaceId}:${activeSession}`;
-        this.#startTyping(dmTypingKey, event.chatId, null);
+        const dmTypingKey = `${ownerId}:${active.workspaceId}:${activeSession}`;
+        this.#startTyping(dmTypingKey, event.engine, event.roomId, null);
         let service;
         try {
-            service = await this.#backend.ensureService(ownerTgid, active.workspaceId);
+            service = await this.#backend.ensureService(ownerId, active.workspaceId);
         } catch (error) {
             this.#stopTyping(dmTypingKey);
             this.#onError?.("dm-service", error);
-            await this.#telegram
+            await adapter
                 ?.sendMessage(
-                    event.chatId,
+                    event.roomId,
                     this.#formatUserFailure(
                         error,
                         "Could not reach Plurnk right now. Try again shortly.",
@@ -2357,7 +2453,7 @@ export default class TelegramBridge {
 
         const dmMediaCandidates: Array<{
             readonly messageId: string;
-            readonly item: TelegramMediaItem;
+            readonly item: ChatMediaItem;
             readonly fromReply: boolean;
         }> = [];
         for (const item of event.media ?? []) {
@@ -2378,7 +2474,10 @@ export default class TelegramBridge {
                 event.media,
             ).catch(() => undefined);
         }
-        const { attachments, notes } = await this.#preparePromptAttachments(dmMediaCandidates);
+        const { attachments, notes } = await this.#preparePromptAttachments(
+            event.engine,
+            dmMediaCandidates,
+        );
         const dmPromptParts: string[] = [];
         if (notes.length > 0) {
             dmPromptParts.push(...notes);
@@ -2395,28 +2494,30 @@ export default class TelegramBridge {
         const proposalPolicy = this.#resolveProposalPolicy(active);
         try {
             await this.#acpBridge.promptSession({
-                ownerTgid,
+                ownerId,
                 origin: service.origin,
-                ...(service.getAuthToken !== undefined ? { getAuthToken: service.getAuthToken } : {}),
+                ...(service.getAuthToken !== undefined
+                    ? { getAuthToken: service.getAuthToken }
+                    : {}),
                 ...(service.workspacePath !== undefined
                     ? { workspacePath: service.workspacePath }
                     : {}),
                 workspaceId: active.workspaceId,
                 sessionName: activeSession,
-                actor: formatTelegramActor(event.sender),
+                actor: formatChatActor(event.sender),
                 text: dmPromptText,
                 ...(attachments.length > 0 ? { attachments } : {}),
                 ...(proposalPolicy !== undefined ? { proposalPolicy } : {}),
                 interactive: true,
-                messageId: `dm-${event.chatId}-${event.messageId}`,
+                messageId: buildPromptMessageId("dm", event.engine, event.roomId, event.messageId),
                 replyToMessageId: event.messageId,
             });
         } catch (error) {
             this.#stopTyping(dmTypingKey);
             this.#onError?.("dm-prompt", error);
-            await this.#telegram
+            await adapter
                 ?.sendMessage(
-                    event.chatId,
+                    event.roomId,
                     this.#formatUserFailure(
                         error,
                         "Could not dispatch your message to Plurnk right now. Try again shortly.",
@@ -2437,7 +2538,7 @@ export default class TelegramBridge {
         return null;
     }
 
-    async #discoverRemoteWorkspaces(ownerTgid: string): Promise<readonly RemoteWorkspaceSummary[]> {
+    async #discoverRemoteWorkspaces(ownerId: string): Promise<readonly RemoteWorkspaceSummary[]> {
         if (
             this.#backend.discoverRemoteWorkspaces !== true ||
             this.#acpBridge.listWorkspaces === undefined
@@ -2445,11 +2546,13 @@ export default class TelegramBridge {
             return [];
         }
         try {
-            const service = await this.#backend.ensureService(ownerTgid);
+            const service = await this.#backend.ensureService(ownerId);
             return await this.#acpBridge.listWorkspaces({
-                ownerTgid,
+                ownerId,
                 origin: service.origin,
-                ...(service.getAuthToken !== undefined ? { getAuthToken: service.getAuthToken } : {}),
+                ...(service.getAuthToken !== undefined
+                    ? { getAuthToken: service.getAuthToken }
+                    : {}),
             });
         } catch (error) {
             this.#onError?.("workspace-list", error);
@@ -2457,8 +2560,8 @@ export default class TelegramBridge {
         }
     }
 
-    async #listOwnerWorkspaceChoices(ownerTgid: string): Promise<readonly WorkspaceChoice[]> {
-        const local = await this.#store.listWorkspacesByOwner(ownerTgid);
+    async #listOwnerWorkspaceChoices(ownerId: string): Promise<readonly WorkspaceChoice[]> {
+        const local = await this.#store.listWorkspacesByOwner(ownerId);
         const byId = new Map<string, WorkspaceChoice>();
         for (const ws of local) {
             byId.set(ws.workspaceId, {
@@ -2468,7 +2571,7 @@ export default class TelegramBridge {
                 active: ws.active,
             });
         }
-        const remote = await this.#discoverRemoteWorkspaces(ownerTgid);
+        const remote = await this.#discoverRemoteWorkspaces(ownerId);
         for (const ws of remote) {
             if (!byId.has(ws.name)) {
                 byId.set(ws.name, {
@@ -2483,85 +2586,92 @@ export default class TelegramBridge {
     }
 
     async #selectDmWorkspace(
-        ownerTgid: string,
+        ownerId: string,
+        engine: ChatEngine,
         workspaceId: string,
     ): Promise<BoundWorkspace | null> {
-        const local = await this.#store.getWorkspaceByOwnerAndId(ownerTgid, workspaceId);
+        const local = await this.#store.getWorkspaceByOwnerAndId(ownerId, workspaceId);
         if (local !== null) {
-            await this.#store.setDmActiveWorkspace(ownerTgid, local.workspaceId);
+            await this.#store.setDmActiveWorkspace(ownerId, local.workspaceId);
             return local;
         }
-        const remote = await this.#discoverRemoteWorkspaces(ownerTgid);
+        const remote = await this.#discoverRemoteWorkspaces(ownerId);
         const matched = remote.find((ws) => ws.name === workspaceId);
         if (matched === undefined) {
             return null;
         }
         const created = await this.#store.upsertWorkspace({
-            ownerTgid,
+            ownerId,
             workspaceId: matched.name,
             label: (matched.projectLabel ?? matched.name).slice(0, 160),
             kind: "personal",
-            chatId: null,
+            engine,
+            roomId: null,
             active: true,
         });
-        await this.#store.setDmActiveWorkspace(ownerTgid, created.workspaceId);
+        await this.#store.setDmActiveWorkspace(ownerId, created.workspaceId);
         return created;
     }
 
-    async #resolveActiveDmWorkspace(ownerTgid: string): Promise<BoundWorkspace> {
-        const pref = await this.#store.getDmPreference(ownerTgid);
+    async #resolveActiveDmWorkspace(
+        ownerId: string,
+        engine: ChatEngine,
+    ): Promise<BoundWorkspace> {
+        const pref = await this.#store.getDmPreference(ownerId);
         if (pref !== null) {
-            const ws = await this.#store.getWorkspaceByOwnerAndId(ownerTgid, pref.activeWorkspaceId);
+            const ws = await this.#store.getWorkspaceByOwnerAndId(ownerId, pref.activeWorkspaceId);
             if (ws !== null) {
                 return ws;
             }
         }
 
-        const existing = await this.#store.listWorkspacesByOwner(ownerTgid);
+        const existing = await this.#store.listWorkspacesByOwner(ownerId);
         if (existing.length > 0) {
-            await this.#store.setDmActiveWorkspace(ownerTgid, existing[0].workspaceId);
+            await this.#store.setDmActiveWorkspace(ownerId, existing[0].workspaceId);
             return existing[0];
         }
 
-        const remote = await this.#discoverRemoteWorkspaces(ownerTgid);
+        const remote = await this.#discoverRemoteWorkspaces(ownerId);
         if (remote.length > 0) {
             const first = remote[0];
             const bound = await this.#store.upsertWorkspace({
-                ownerTgid,
+                ownerId,
                 workspaceId: first.name,
                 label: (first.projectLabel ?? first.name).slice(0, 160),
                 kind: "personal",
-                chatId: null,
+                engine,
+                roomId: null,
                 active: true,
             });
-            await this.#store.setDmActiveWorkspace(ownerTgid, bound.workspaceId);
+            await this.#store.setDmActiveWorkspace(ownerId, bound.workspaceId);
             return bound;
         }
 
         const created = await this.#store.upsertWorkspace({
-            ownerTgid,
+            ownerId,
             workspaceId: defaultDmWorkspaceId(this.#botHandle),
             label: "Direct Messages",
             kind: "personal",
-            chatId: null,
+            engine,
+            roomId: null,
             active: true,
         });
-        await this.#store.setDmActiveWorkspace(ownerTgid, created.workspaceId);
+        await this.#store.setDmActiveWorkspace(ownerId, created.workspaceId);
         return created;
     }
 
-    async #resolveActiveDmSession(ownerTgid: string): Promise<string> {
-        const pref = await this.#store.getDmPreference(ownerTgid);
+    async #resolveActiveDmSession(ownerId: string): Promise<string> {
+        const pref = await this.#store.getDmPreference(ownerId);
         return pref?.activeSessionName || DM_SESSION_NAME;
     }
 
-    async #listDmSessions(ownerTgid: string, workspaceId: string): Promise<readonly string[]> {
+    async #listDmSessions(ownerId: string, workspaceId: string): Promise<readonly string[]> {
         const names = new Set<string>([DM_SESSION_NAME]);
         if (this.#acpBridge.listSessions !== undefined) {
             try {
-                const service = await this.#backend.ensureService(ownerTgid, workspaceId);
+                const service = await this.#backend.ensureService(ownerId, workspaceId);
                 const listed = await this.#acpBridge.listSessions({
-                    ownerTgid,
+                    ownerId,
                     origin: service.origin,
                     ...(service.getAuthToken !== undefined
                         ? { getAuthToken: service.getAuthToken }
@@ -2593,7 +2703,7 @@ export default class TelegramBridge {
             workspace.id,
             async ({ entryUri, text }) => {
                 await this.#acpBridge.appendSessionEntry({
-                    ownerTgid: workspace.ownerTgid,
+                    ownerId: workspace.ownerId,
                     origin: service.origin,
                     ...(service.getAuthToken !== undefined
                         ? { getAuthToken: service.getAuthToken }
@@ -2612,35 +2722,48 @@ export default class TelegramBridge {
     }
 
     async #resolveDeliveryTarget(
-        ownerTgid: string,
+        ownerId: string,
         workspaceId: string,
         sessionName: string,
-    ): Promise<{ readonly chatId: string; readonly threadId: number | null } | null> {
-        const workspace = await this.#store.getWorkspaceByOwnerAndId(ownerTgid, workspaceId);
+    ): Promise<{
+        readonly kind: "group" | "dm";
+        readonly engine: ChatEngine;
+        readonly roomId: string;
+        readonly threadId: string | null;
+    } | null> {
+        const workspace = await this.#store.getWorkspaceByOwnerAndId(ownerId, workspaceId);
         if (
             workspace !== null &&
             workspace.kind === "group" &&
             isGroupSessionName(sessionName)
         ) {
-            if (!workspace.active || workspace.chatId === null) {
+            if (!workspace.active || workspace.roomId === null) {
                 return null;
             }
             return {
-                chatId: workspace.chatId,
+                kind: "group",
+                engine: workspace.engine,
+                roomId: workspace.roomId,
                 threadId: threadIdFromSessionName(sessionName),
             };
         }
 
-        if (sessionName === DM_SESSION_NAME) {
-            return { chatId: ownerTgid, threadId: null };
+        const engine =
+            this.#lastDmEngineByOwner.get(ownerId) ?? workspace?.engine ?? this.#defaultEngine;
+        const ownerChatUserId = await this.#resolveOwnerChatUserId(ownerId, engine);
+        if (ownerChatUserId === null) {
+            return null;
         }
-        const pref = await this.#store.getDmPreference(ownerTgid);
+        if (sessionName === DM_SESSION_NAME) {
+            return { kind: "dm", engine, roomId: ownerChatUserId, threadId: null };
+        }
+        const pref = await this.#store.getDmPreference(ownerId);
         if (
             pref !== null &&
             pref.activeWorkspaceId === workspaceId &&
             pref.activeSessionName === sessionName
         ) {
-            return { chatId: ownerTgid, threadId: null };
+            return { kind: "dm", engine, roomId: ownerChatUserId, threadId: null };
         }
         return null;
     }
@@ -2649,7 +2772,7 @@ export default class TelegramBridge {
         list: readonly WorkspaceChoice[],
         activeWorkspaceId: string,
         activeSessionName: string,
-    ): { readonly text: string; readonly inlineKeyboard: TelegramInlineKeyboard } {
+    ): { readonly text: string; readonly buttons: ChatButtonGrid } {
         const lines = list.map(
             (ws) =>
                 `${ws.workspaceId === activeWorkspaceId ? "* " : "  "}${ws.workspaceId} (${ws.kind}${ws.active ? "" : ", paused"}): ${ws.label}`,
@@ -2660,13 +2783,13 @@ export default class TelegramBridge {
             const pair = limited.slice(i, i + 2).map((ws) => {
                 const prefix = ws.workspaceId === activeWorkspaceId ? "✓ " : "";
                 const label = `${prefix}${ws.label}`.slice(0, 32);
-                return { text: label, callbackData: this.#encodeCallbackData("ws", ws.workspaceId) };
+                return { text: label, callbackData: `ws:${ws.workspaceId}` };
             });
             rows.push(pair);
         }
         return {
             text: `Your workspaces (DM targets #${activeSessionName}):\n${lines.join("\n")}\n\nTap a workspace below or use /use <workspaceId> to switch.`,
-            inlineKeyboard: rows,
+            buttons: rows,
         };
     }
 
@@ -2674,7 +2797,7 @@ export default class TelegramBridge {
         workspaceId: string,
         sessions: readonly string[],
         activeSessionName: string,
-    ): { readonly text: string; readonly inlineKeyboard: TelegramInlineKeyboard } {
+    ): { readonly text: string; readonly buttons: ChatButtonGrid } {
         const lines = sessions.map(
             (name) => `${name === activeSessionName ? "* " : "  "}#${name}`,
         );
@@ -2684,48 +2807,18 @@ export default class TelegramBridge {
             rows.push(
                 limited.slice(i, i + 2).map((name) => ({
                     text: `${name === activeSessionName ? "✓ " : ""}#${name}`.slice(0, 32),
-                    callbackData: this.#encodeCallbackData("sess", name),
+                    callbackData: `sess:${name}`,
                 })),
             );
         }
         return {
             text: `Sessions on workspace "${workspaceId}":\n${lines.join("\n")}\n\nTap a session below or use /session <name> to switch.`,
-            inlineKeyboard: rows,
+            buttons: rows,
         };
     }
 
-    #encodeCallbackData(prefix: "ws" | "bind" | "sess", value: string): string {
-        const direct = `${prefix}:${value}`;
-        if (Buffer.byteLength(direct, "utf8") <= MAX_CALLBACK_DATA_BYTES) {
-            return direct;
-        }
-        const token = `${prefix}~${randomBytes(8).toString("base64url")}`;
-        this.#callbackTokens.delete(token);
-        this.#callbackTokens.set(token, value);
-        if (this.#callbackTokens.size > MAX_CALLBACK_TOKENS) {
-            const oldest = this.#callbackTokens.keys().next().value;
-            if (oldest !== undefined) {
-                this.#callbackTokens.delete(oldest);
-            }
-        }
-        return token;
-    }
-
-    #decodeCallbackData(prefix: "ws" | "bind" | "sess", rawData: string): string | null {
-        const directPrefix = `${prefix}:`;
-        if (rawData.startsWith(directPrefix)) {
-            const value = rawData.slice(directPrefix.length).trim();
-            return value.length > 0 ? value : null;
-        }
-        const tokenPrefix = `${prefix}~`;
-        if (rawData.startsWith(tokenPrefix)) {
-            return this.#callbackTokens.get(rawData) ?? null;
-        }
-        return null;
-    }
-
-    #markOwnerAdminVerified(chatId: string, ownerTgid: string): void {
-        const key = `${chatId}:${ownerTgid}`;
+    #markOwnerAdminVerified(engine: ChatEngine, roomId: string, ownerId: string): void {
+        const key = `${engine}:${roomId}:${ownerId}`;
         this.#ownerAdminVerifiedAt.delete(key);
         this.#ownerAdminVerifiedAt.set(key, this.#now());
         if (this.#ownerAdminVerifiedAt.size > MAX_ADMIN_CACHE_ENTRIES) {
@@ -2736,8 +2829,8 @@ export default class TelegramBridge {
         }
     }
 
-    #clearOwnerAdminCacheForChat(chatId: string): void {
-        const prefix = `${chatId}:`;
+    #clearOwnerAdminCacheForRoom(engine: ChatEngine, roomId: string): void {
+        const prefix = `${engine}:${roomId}:`;
         for (const key of this.#ownerAdminVerifiedAt.keys()) {
             if (key.startsWith(prefix)) {
                 this.#ownerAdminVerifiedAt.delete(key);
@@ -2745,9 +2838,14 @@ export default class TelegramBridge {
         }
     }
 
-    async #verifyOwnerStillAdmin(chatId: string, ownerTgid: string): Promise<boolean> {
-        if (this.#telegram === null) return true;
-        const key = `${chatId}:${ownerTgid}`;
+    async #verifyOwnerStillAdmin(
+        engine: ChatEngine,
+        roomId: string,
+        ownerId: string,
+    ): Promise<boolean> {
+        const adapter = this.#adapterFor(engine);
+        if (adapter === null) return true;
+        const key = `${engine}:${roomId}:${ownerId}`;
         const verifiedAt = this.#ownerAdminVerifiedAt.get(key);
         if (
             verifiedAt !== undefined &&
@@ -2756,66 +2854,78 @@ export default class TelegramBridge {
         ) {
             return true;
         }
-        let role: TelegramChatRole | null;
+        const ownerChatUserId = await this.#resolveOwnerChatUserId(ownerId, engine);
+        if (ownerChatUserId === null) {
+            await this.#pauseRoomForOwnerDemotion(engine, roomId);
+            return false;
+        }
+        let role: ChatMemberRole | null;
         try {
-            role = await this.#telegram.getChatMember(chatId, ownerTgid);
+            role = await adapter.getMemberRole(roomId, ownerChatUserId);
         } catch (error) {
-            // Fail-open on transient Telegram API / network blips so a brief outage never pauses a live room.
+            // Fail-open on transient API / network blips so a brief outage never pauses a live room.
             this.#onError?.("owner-admin-check", error);
             return true;
         }
         if (role === "admin") {
-            this.#markOwnerAdminVerified(chatId, ownerTgid);
+            this.#markOwnerAdminVerified(engine, roomId, ownerId);
             return true;
         }
-        await this.#pauseGroupForOwnerDemotion(chatId);
+        await this.#pauseRoomForOwnerDemotion(engine, roomId);
         return false;
     }
 
-    #publicGroupUsername(group: { readonly username?: string | null }): string | null {
-        if (typeof group.username !== "string") {
+    #publicRoomHandle(room: { readonly handle?: string | null }): string | null {
+        if (typeof room.handle !== "string") {
             return null;
         }
-        const cleaned = group.username.trim().replace(/^@+/u, "");
+        const cleaned = room.handle.trim().replace(/^@+/u, "");
         return cleaned.length > 0 ? cleaned : null;
     }
 
-    #isDisallowedPublicGroup(group: { readonly username?: string | null }): boolean {
-        return !this.#allowPublicGroups && this.#publicGroupUsername(group) !== null;
+    #isDisallowedPublicRoom(room: {
+        readonly handle?: string | null;
+        readonly isPublic?: boolean;
+    }): boolean {
+        if (this.#allowPublicGroups) return false;
+        return room.isPublic === true || this.#publicRoomHandle(room) !== null;
     }
 
-    #publicGroupRefusalMessage(username: string): string {
+    #publicRoomRefusalMessage(handle: string | null): string {
+        const label = handle !== null ? ` (@${handle})` : "";
         return (
-            `Public Telegram groups (@${username}) are disabled on @${this.#botHandle} ` +
-            "(PLURNKBOT_ALLOW_PUBLIC_GROUPS=0). Use a private group instead, or opt in explicitly on a hardened daemon."
+            `Public rooms${label} are disabled on @${this.#botHandle} ` +
+            "(PLURNKBOT_ALLOW_PUBLIC_GROUPS=0). Use a private room instead, or opt in explicitly on a hardened daemon."
         );
     }
 
-    async #pauseGroupForPublicVisibility(group: TelegramGroupProfile): Promise<void> {
-        await this.#store.deactivateWorkspaceByChatId(group.chatId);
-        this.#clearOwnerAdminCacheForChat(group.chatId);
-        const username = this.#publicGroupUsername(group);
-        if (this.#telegram !== null) {
-            const label = username !== null ? ` (@${username})` : "";
-            await this.#telegram
+    async #pauseRoomForPublicVisibility(room: ChatRoomProfile): Promise<void> {
+        await this.#store.deactivateWorkspaceByRoom(room.engine, room.roomId);
+        this.#clearOwnerAdminCacheForRoom(room.engine, room.roomId);
+        const adapter = this.#adapterFor(room.engine);
+        if (adapter !== null) {
+            const handle = this.#publicRoomHandle(room);
+            const label = handle !== null ? ` (@${handle})` : "";
+            await adapter
                 .sendMessage(
-                    group.chatId,
-                    `This group now has a public handle${label}, so @${this.#botHandle} has paused live delivery ` +
+                    room.roomId,
+                    `This room now has a public handle${label}, so @${this.#botHandle} has paused live delivery ` +
                         "(PLURNKBOT_ALLOW_PUBLIC_GROUPS=0). Remove the public handle or opt in explicitly on a hardened daemon to resume.",
                 )
                 .catch(() => undefined);
         }
     }
 
-    #canWakeGroup(workspace: BoundWorkspace, sender: TelegramParticipant): boolean {
+    async #canWakeRoom(workspace: BoundWorkspace, sender: ChatParticipant): Promise<boolean> {
         if (this.#groupWake === "all") {
             return true;
         }
-        return sender.tgid === workspace.ownerTgid;
+        const senderOwnerId = await this.#backend.authorizeOwner(sender);
+        return senderOwnerId === workspace.ownerId;
     }
 
     #resolveProposalPolicy(workspace: BoundWorkspace): AcpProposalPolicy | undefined {
-        if (workspace.kind !== "group" && workspace.chatId === null) {
+        if (workspace.kind !== "group" && workspace.roomId === null) {
             return undefined;
         }
         return this.#groupProposals === "inherit" ? undefined : this.#groupProposals;
@@ -2841,11 +2951,13 @@ export default class TelegramBridge {
     }
 
     async #handleDmStorageCommand(
-        ownerTgid: string,
-        chatId: string,
+        ownerId: string,
+        engine: ChatEngine,
+        roomId: string,
         replyToMessageId: string,
         rawArgs: string,
     ): Promise<void> {
+        const adapter = this.#adapterFor(engine);
         const formatBytes = (bytes: number): string => {
             if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GiB`;
             if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
@@ -2854,44 +2966,45 @@ export default class TelegramBridge {
         };
         const sub = rawArgs.trim().toLowerCase();
         if (sub !== "" && sub !== "status" && sub !== "reclaim") {
-            await this.#telegram?.sendMessage(
-                chatId,
-                "Usage: /storage or /storage reclaim",
-                { replyToMessageId },
-            );
+            await adapter?.sendMessage(roomId, "Usage: /storage or /storage reclaim", {
+                replyToMessageId,
+            });
             return;
         }
-        const active = await this.#resolveActiveDmWorkspace(ownerTgid);
+        const active = await this.#resolveActiveDmWorkspace(ownerId, engine);
         let service;
         try {
-            service = await this.#backend.ensureService(ownerTgid, active.workspaceId);
+            service = await this.#backend.ensureService(ownerId, active.workspaceId);
         } catch (error) {
             this.#onError?.("dm-storage", error);
-            await this.#telegram?.sendMessage(
-                chatId,
-                this.#formatUserFailure(error, "Could not reach your Plurnk service for storage telemetry."),
+            await adapter?.sendMessage(
+                roomId,
+                this.#formatUserFailure(
+                    error,
+                    "Could not reach your Plurnk service for storage telemetry.",
+                ),
                 { replyToMessageId },
             );
             return;
         }
         const target = {
-            ownerTgid,
+            ownerId,
             origin: service.origin,
             ...(service.getAuthToken !== undefined ? { getAuthToken: service.getAuthToken } : {}),
         };
         if (sub === "reclaim") {
             const result = (await this.#acpBridge.reclaimStorage?.(target)) ?? null;
             if (result === null) {
-                await this.#telegram?.sendMessage(
-                    chatId,
+                await adapter?.sendMessage(
+                    roomId,
                     "Storage reclamation is not supported by this Plurnk daemon.",
                     { replyToMessageId },
                 );
                 return;
             }
             const state = result.status?.state ?? "normal";
-            await this.#telegram?.sendMessage(
-                chatId,
+            await adapter?.sendMessage(
+                roomId,
                 `Reclaimed ${formatBytes(result.reclaimedBytes)} (${formatBytes(result.bytesAfter)} used, state: ${state}).`,
                 { replyToMessageId },
             );
@@ -2900,8 +3013,8 @@ export default class TelegramBridge {
         const status =
             (await this.#acpBridge.getStorageStatus?.(target, { refresh: true })) ?? null;
         if (status === null) {
-            await this.#telegram?.sendMessage(
-                chatId,
+            await adapter?.sendMessage(
+                roomId,
                 "Storage telemetry is not supported by this Plurnk daemon.",
                 { replyToMessageId },
             );
@@ -2917,17 +3030,25 @@ export default class TelegramBridge {
             `DB ${formatBytes(b.databaseBytes)} · WAL ${formatBytes(b.walBytes)} · State ${formatBytes(b.stateBytes)} · Files ${formatBytes(b.filesBytes)}`,
         ];
         if (status.reclaimableBytes > 0) {
-            lines.push(`Reclaimable: ${formatBytes(status.reclaimableBytes)} (run /storage reclaim)`);
+            lines.push(
+                `Reclaimable: ${formatBytes(status.reclaimableBytes)} (run /storage reclaim)`,
+            );
         }
-        await this.#telegram?.sendMessage(chatId, lines.join("\n"), { replyToMessageId });
+        await adapter?.sendMessage(roomId, lines.join("\n"), { replyToMessageId });
     }
 
-    #startTyping(key: string, chatId: string, threadId: number | null): void {
+    #startTyping(
+        key: string,
+        engine: ChatEngine,
+        roomId: string,
+        threadId: string | null,
+    ): void {
         this.#stopTyping(key);
-        if (this.#telegram === null) return;
+        const adapter = this.#adapterFor(engine);
+        if (adapter === null || adapter.sendTyping === undefined) return;
         const sendTyping = (): void => {
-            void this.#telegram
-                ?.sendChatAction(chatId, "typing", threadId !== null ? { threadId } : undefined)
+            void adapter
+                .sendTyping?.(roomId, threadId !== null ? { threadId } : undefined)
                 .catch(() => undefined);
         };
         sendTyping();
