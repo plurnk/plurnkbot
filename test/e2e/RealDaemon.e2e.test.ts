@@ -1,0 +1,549 @@
+// {§plurnkbot-telegram-bridge} {§plurnkbot-mcp} {§plurnkbot-runner}
+// Tier A real-daemon contract E2E: real plurnk-service child process + real Plurnkbot
+// (TelegramPoller, TelegramClient, TelegramBridge, PlurnkAcpBridge, NotificationsClient,
+// PlurnkbotMcpServer) + loopback Fake Telegram Bot API + deterministic OpenAI SSE server.
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { Plurnkbot, readConfig, type DiagnosticEvent } from "../../src/index.ts";
+import {
+    bootRealPlurnkService,
+    flattenChatMessages,
+    getFreePort,
+    startFakeTelegramServer,
+    startScriptedOpenAiServer,
+    waitFor,
+    type ScriptedTurnOutput,
+} from "./harness.ts";
+
+// Valid minimal 1x1 PNG bytes for real media download / MCP resource verification
+const TINY_PNG = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+X8sAAAAASUVORK5CYII=",
+    "base64",
+);
+
+describe("{§plurnkbot-telegram-bridge} {§plurnkbot-mcp} Real-daemon E2E contract suite", () => {
+    it("{§plurnkbot-telegram-bridge} {§plurnkbot-mcp} {§plurnkbot-runner} verifies transcript tail reads, 1:1 reply threading, MCP readOnlyHint vs proposal gates, DM elicitations, and lazy/native media end-to-end", async (t) => {
+        const fakeTg = await startFakeTelegramServer({
+            botToken: "987654:e2e-real-daemon-token",
+            botHandle: "plurnkbot",
+            botId: 999000,
+            canReadAllGroupMessages: true,
+        });
+        t.after(() => fakeTg.close());
+
+        const scriptedTurns: Array<
+            (req: { index: number; text: string }) => ScriptedTurnOutput
+        > = [];
+        const llm = await startScriptedOpenAiServer((req) => {
+            const next = scriptedTurns.shift();
+            if (!next) {
+                return {
+                    toolCalls: [
+                        {
+                            server: "plurnk",
+                            tool: "done",
+                            arguments: { text: "Unexpected extra LLM turn." },
+                        },
+                    ],
+                };
+            }
+            return next({ index: req.index, text: flattenChatMessages(req.messages) });
+        });
+        t.after(() => llm.close());
+
+        const svcPort = await getFreePort();
+        const diagnostics: DiagnosticEvent[] = [];
+        const config = readConfig({
+            ...process.env,
+            PLURNK_URL: `http://127.0.0.1:${svcPort}`,
+            PLURNK_PUBLIC_URL: "https://web.example.test",
+            PLURNKBOT_OWNER_TGIDS: "1001",
+            PLURNKBOT_BOT_HANDLE: "",
+            PLURNKBOT_TELEGRAM_API_ORIGIN: fakeTg.origin,
+            PLURNKBOT_TRANSPORT: "polling",
+            PLURNKBOT_POLL_TIMEOUT_SEC: "1",
+            PLURNKBOT_HOST: "127.0.0.1",
+            PLURNKBOT_PORT: "0",
+            PLURNKBOT_MCP_ENABLED: "1",
+            PLURNKBOT_MCP_ALIAS: "plurnkbot",
+            PLURNKBOT_GROUP_PROPOSALS: "review",
+            PLURNKBOT_DB_PATH: ":memory:",
+            PLURNKBOT_STOP_TIMEOUT_MS: "5000",
+            TELEGRAM_BOT_TOKEN: fakeTg.botToken,
+            PLURNKBOT_MCP_TOKEN: "e2e-real-mcp-secret",
+        });
+
+        const bot = new Plurnkbot({
+            config,
+            onDiagnostic: (ev) => {
+                diagnostics.push(ev);
+            },
+        });
+        const started = await bot.start();
+        t.after(() => bot.stop());
+        assert.equal(started.botHandle, "plurnkbot");
+        assert.ok(started.mcpUrl !== null);
+
+        const svc = await bootRealPlurnkService({
+            port: svcPort,
+            env: {
+                OPENAI_BASE_URL: llm.baseUrl,
+                OPENAI_API_KEY: "scripted-e2e-key",
+                PLURNK_MODEL_e2e: `openai/${llm.modelId}`,
+                PLURNK_PROVIDERS_EFFORT_E2E: "off",
+                PLURNK_MODEL: "e2e",
+                PLURNK_SERVICE_PROPOSALS: "accept",
+                PLURNK_MCP_WORKSPACE_TRANSPORTS: "streamable-http",
+                PLURNK_MCP_PUBLIC_ONLY: "1",
+                PLURNK_MCP_plurnkbot: JSON.stringify({
+                    type: "streamable-http",
+                    url: started.mcpUrl,
+                    headers: {
+                        "X-Plurnk-Workspace": "${PLURNK_WORKSPACE}",
+                        Authorization: "Bearer e2e-real-mcp-secret",
+                    },
+                }),
+            },
+        });
+        t.after(() => svc.stop());
+
+        try {
+        const groupChatId = -100777888;
+        const alice = { id: 1001, is_bot: false, first_name: "Alice", username: "alice" };
+        const bob = { id: 2002, is_bot: false, first_name: "Bob", username: "bob" };
+        const groupChat = { id: groupChatId, type: "supergroup", title: "Release Ops" };
+        fakeTg.roles.set(`${groupChatId}:1001`, "creator");
+        fakeTg.roles.set(`${groupChatId}:2002`, "member");
+
+        // ------------------------------------------------------------------
+        // Scenario 1: Group join + silent chatter hoovering + wake transcript tail read
+        //             + plurnk.send progress + plurnk.done 1:1 reply threading + zero duplicates
+        // ------------------------------------------------------------------
+        fakeTg.pushUpdate({
+            my_chat_member: {
+                chat: groupChat,
+                from: alice,
+                date: 1_764_547_200,
+                old_chat_member: { status: "left", user: { id: fakeTg.botId, is_bot: true, first_name: "Plurnkbot", username: "plurnkbot" } },
+                new_chat_member: { status: "member", user: { id: fakeTg.botId, is_bot: true, first_name: "Plurnkbot", username: "plurnkbot" } },
+            },
+        });
+        await waitFor(
+            () =>
+                fakeTg.sentMessages.some(
+                    (m) => m.chatId === String(groupChatId) && m.text.includes("linked to Plurnk workspace"),
+                ),
+            "group join disclosure",
+        );
+
+        // Register a photo file for Bob's untagged message to verify zero eager download on chatter
+        fakeTg.files.set("photo-bob-1", { filePath: "photos/bob-board.png", bytes: TINY_PNG });
+
+        // Bob sends 2 untagged messages (one with a photo) -> MUST NOT wake LLM or download bytes!
+        const msgDateSec = Math.floor(Date.now() / 1000);
+        fakeTg.pushUpdate({
+            message: {
+                message_id: 10,
+                from: bob,
+                chat: groupChat,
+                date: msgDateSec,
+                text: "The staging deploy hash is 9f3c2a1 and redis cert rotates tonight.",
+            },
+        });
+        fakeTg.pushUpdate({
+            message: {
+                message_id: 11,
+                from: bob,
+                chat: groupChat,
+                date: msgDateSec + 1,
+                caption: "Whiteboard snapshot",
+                photo: [{ file_id: "photo-bob-1", file_unique_id: "u1", width: 1, height: 1, file_size: TINY_PNG.byteLength }],
+            },
+        });
+        await new Promise((r) => setTimeout(r, 250));
+        assert.equal(llm.requests.length, 0, "untagged group chatter must never invoke LLM");
+        assert.equal(fakeTg.downloadedFiles.length, 0, "untagged group media must never download eagerly");
+
+        // Script Scenario 1 LLM turns:
+        // Turn 0: extract transcript URI from Alice's waking prompt and call plurnk.read with tail range "-5,-1"
+        //         AND assert Bob's chatter text was NOT stuffed into Alice's waking prompt!
+        // Turn 1: verify Bob's JSONL transcript lines + lazy MCP URI arrived in tool receipt,
+        //         then call plurnk.send (progress) + plurnk.done (final answer).
+        let discoveredTranscriptUri: string | null = null;
+        let discoveredLazyMediaUri: string | null = null;
+        scriptedTurns.push(
+            ({ text }) => {
+                assert.ok(
+                    !text.includes("9f3c2a1"),
+                    "third-party untrusted group chatter must NOT be stuffed into Alice's waking prompt",
+                );
+                const match = /Transcript:\s*(session:\/\/chat\/transcript\/\d{4}-\d{2}-\d{2}\.jsonl)/u.exec(text);
+                assert.ok(match !== null, `expected session:// transcript URI in prompt, got:\n${text}`);
+                discoveredTranscriptUri = match[1];
+                return {
+                    toolCalls: [
+                        {
+                            server: "plurnk",
+                            tool: "read",
+                            arguments: { path: discoveredTranscriptUri, range: "-5,-1" },
+                        },
+                    ],
+                };
+            },
+            ({ text }) => {
+                assert.ok(
+                    text.includes("9f3c2a1"),
+                    `expected Bob's deploy hash in plurnk.read transcript receipt, got:\n${text}`,
+                );
+                const mediaMatch = /(plurnkbot:\/\/\/resources\/telegram%3A%2F%2Fmedia%2F11[^\s"\\]*)/u.exec(text);
+                assert.ok(mediaMatch !== null, `expected lazy MCP media URI in transcript receipt, got:\n${text}`);
+                discoveredLazyMediaUri = mediaMatch[1];
+                return {
+                    toolCalls: [
+                        {
+                            server: "plurnk",
+                            tool: "send",
+                            arguments: { text: "Checked the room transcript..." },
+                        },
+                        {
+                            server: "plurnk",
+                            tool: "done",
+                            arguments: { text: "Bob reported staging deploy hash `9f3c2a1`." },
+                        },
+                    ],
+                };
+            },
+        );
+
+        // Alice wakes @plurnkbot
+        fakeTg.pushUpdate({
+            message: {
+                message_id: 12,
+                from: alice,
+                chat: groupChat,
+                date: msgDateSec + 2,
+                text: "@plurnkbot what deploy hash did Bob mention?",
+                entities: [{ type: "mention", offset: 0, length: 10 }],
+            },
+        });
+
+        await waitFor(
+            () => fakeTg.sentMessages.some((m) => m.chatId === String(groupChatId) && m.text.includes("9f3c2a1")),
+            "Scenario 1 final reply in group",
+        );
+        // Wait briefly to confirm Watch session/replied does NOT double-deliver
+        await new Promise((r) => setTimeout(r, 300));
+
+        assert.ok(
+            fakeTg.reactions.some((r) => r.chatId === String(groupChatId) && r.messageId === 12 && r.emoji === "👀"),
+            "must react with 👀 on group wake",
+        );
+        assert.ok(
+            fakeTg.chatActions.some((a) => a.chatId === String(groupChatId) && a.action === "typing"),
+            "must send typing heartbeat",
+        );
+        const progressReplies = fakeTg.sentMessages.filter(
+            (m) => m.chatId === String(groupChatId) && m.text.includes("Checked the room transcript"),
+        );
+        const finalReplies = fakeTg.sentMessages.filter(
+            (m) => m.chatId === String(groupChatId) && m.text.includes("9f3c2a1"),
+        );
+        assert.equal(progressReplies.length, 1, "intermediate plurnk.send must deliver exactly once");
+        assert.equal(finalReplies.length, 1, "terminal plurnk.done must deliver exactly once (zero Watch dup)");
+        assert.equal(progressReplies[0].replyToMessageId, 12, "progress reply must thread 1:1 to waking message");
+        assert.equal(finalReplies[0].replyToMessageId, 12, "final reply must thread 1:1 to waking message");
+        assert.ok(finalReplies[0].text.includes("<code>9f3c2a1</code>"), "Markdown code span must render to Telegram HTML");
+
+        // ------------------------------------------------------------------
+        // Scenario 2: Real MCP round-trip (room_info readOnlyHint=true zero friction,
+        //             lazy media resource read, AND gated send_message -> owner DM Approve)
+        // ------------------------------------------------------------------
+        assert.ok(discoveredLazyMediaUri !== null);
+        const lazyUri = discoveredLazyMediaUri;
+        const sentBeforeScenario2 = fakeTg.sentMessages.length;
+
+        scriptedTurns.push(
+            // Turn 0: read-only MCP room_info + lazy MCP media resource read (BOTH zero proposal friction!)
+            () => ({
+                toolCalls: [
+                    { server: "plurnkbot", tool: "room_info", arguments: {} },
+                    { server: "plurnk", tool: "read", arguments: { path: lazyUri } },
+                ],
+            }),
+            // Turn 1: verify real room_info JSON + downloaded media, then invoke gated plurnkbot.send_message
+            ({ text }) => {
+                assert.ok(text.includes("Release Ops"), `expected room_info title in receipt, got:\n${text}`);
+                assert.ok(text.includes(String(groupChatId)), `expected chatId in room_info receipt`);
+                return {
+                    toolCalls: [
+                        {
+                            server: "plurnkbot",
+                            tool: "send_message",
+                            arguments: { text: "Approved MCP broadcast!" },
+                        },
+                    ],
+                };
+            },
+            // Turn 2: finish after owner approves MCP send_message
+            ({ text }) => {
+                assert.ok(text.includes("sent") || text.includes("messageId"), `expected send_message receipt, got:\n${text}`);
+                return {
+                    toolCalls: [
+                        {
+                            server: "plurnk",
+                            tool: "done",
+                            arguments: { text: "MCP broadcast completed after approval." },
+                        },
+                    ],
+                };
+            },
+        );
+
+        fakeTg.pushUpdate({
+            message: {
+                message_id: 20,
+                from: alice,
+                chat: groupChat,
+                date: msgDateSec + 10,
+                text: "@plurnkbot inspect the room, read Bob's whiteboard photo, and post an announcement",
+                entities: [{ type: "mention", offset: 0, length: 10 }],
+            },
+        });
+
+        // Wait for the real session/requestPermission card to arrive in Alice's private DM!
+        await waitFor(
+            () => fakeTg.sentMessages.slice(sentBeforeScenario2).some((m) => m.chatId === "1001" && m.inlineKeyboard !== null),
+            "owner DM proposal card for gated plurnkbot.send_message",
+        );
+        // Verify lazy media was actually downloaded via HTTP getFile + /file/bot...
+        assert.ok(
+            fakeTg.downloadedFiles.includes("photos/bob-board.png"),
+            "lazy MCP resource read must download Bob's photo on demand over HTTP",
+        );
+        assert.equal(bot.telegramBridge.hasPendingInteraction("1001"), true);
+
+        // Verify group received ONLY a neutral button-free placeholder (no Approve buttons in group!)
+        await waitFor(
+            () =>
+                fakeTg.sentMessages
+                    .slice(sentBeforeScenario2)
+                    .some((m) => m.chatId === String(groupChatId) && m.text.includes("Waiting for owner approval")),
+            "neutral group approval placeholder",
+        );
+        const groupPlaceholder = fakeTg.sentMessages
+            .slice(sentBeforeScenario2)
+            .find((m) => m.chatId === String(groupChatId) && m.text.includes("Waiting for owner approval"))!;
+        assert.equal(groupPlaceholder.inlineKeyboard, null, "group placeholder must have zero buttons");
+
+        const dmProposalCard = fakeTg.sentMessages
+            .slice(sentBeforeScenario2)
+            .find((m) => m.chatId === "1001" && m.inlineKeyboard !== null)!;
+        const buttons = dmProposalCard.inlineKeyboard!.flat();
+        const approveBtn = buttons.find((b) => b.text.includes("Approve"));
+        assert.ok(approveBtn?.callback_data, "DM proposal card must include Approve button");
+        assert.ok(
+            buttons.some((b) => typeof b.url === "string" && b.url.startsWith("https://web.example.test/")),
+            "HTTPS PLURNK_PUBLIC_URL must render Review in Web button",
+        );
+
+        // Non-owner Bob attempts to forge the callback_data -> rejected!
+        fakeTg.pushUpdate({
+            callback_query: {
+                id: "cb-bob-forged",
+                from: bob,
+                message: {
+                    message_id: dmProposalCard.messageId,
+                    chat: { id: 1001, type: "private" },
+                },
+                data: approveBtn.callback_data,
+            },
+        });
+        await waitFor(
+            () => fakeTg.callbackAnswers.some((a) => a.callbackQueryId === "cb-bob-forged"),
+            "Bob forged callback rejection",
+        );
+        assert.equal(
+            fakeTg.callbackAnswers.find((a) => a.callbackQueryId === "cb-bob-forged")?.showAlert,
+            true,
+        );
+
+        // Owner Alice taps Approve -> executes real MCP send_message + collapses cards + finishes turn
+        fakeTg.pushUpdate({
+            callback_query: {
+                id: "cb-alice-approve",
+                from: alice,
+                message: {
+                    message_id: dmProposalCard.messageId,
+                    chat: { id: 1001, type: "private" },
+                },
+                data: approveBtn.callback_data,
+            },
+        });
+
+        await waitFor(
+            () => fakeTg.sentMessages.some((m) => m.chatId === String(groupChatId) && m.text.includes("Approved MCP broadcast!")),
+            "approved MCP send_message delivery",
+        );
+        await waitFor(
+            () => fakeTg.sentMessages.some((m) => m.chatId === String(groupChatId) && m.text.includes("MCP broadcast completed after approval.")),
+            "Scenario 2 terminal done reply",
+        );
+        await waitFor(
+            () => fakeTg.editedMessages.some((e) => e.messageId === dmProposalCard.messageId),
+            "DM proposal card collapse edit",
+        );
+        assert.equal(bot.telegramBridge.hasPendingInteraction("1001"), false);
+
+        // ------------------------------------------------------------------
+        // Scenario 3: Real owner-DM plurnk.question -> real ACP elicitation/create
+        //             -> inline button selection -> completes cleanly
+        // ------------------------------------------------------------------
+        const sentBeforeScenario3 = fakeTg.sentMessages.length;
+        scriptedTurns.push(
+            () => ({
+                toolCalls: [
+                    {
+                        server: "plurnk",
+                        tool: "question",
+                        arguments: {
+                            text: "Which environment should I deploy?",
+                            options: ["staging", "production"],
+                        },
+                    },
+                    {
+                        server: "plurnk",
+                        tool: "wait",
+                        arguments: { text: "Waiting for environment choice." },
+                    },
+                ],
+            }),
+            ({ text }) => {
+                assert.ok(text.includes("staging"), `expected Alice's 'staging' elicitation answer, got:\n${text}`);
+                return {
+                    toolCalls: [
+                        {
+                            server: "plurnk",
+                            tool: "done",
+                            arguments: { text: "Deployed cleanly to staging." },
+                        },
+                    ],
+                };
+            },
+        );
+
+        fakeTg.pushUpdate({
+            message: {
+                message_id: 30,
+                from: alice,
+                chat: { id: 1001, type: "private" },
+                date: msgDateSec + 20,
+                text: "Please deploy now",
+            },
+        });
+
+        await waitFor(
+            () =>
+                fakeTg.sentMessages
+                    .slice(sentBeforeScenario3)
+                    .some((m) => m.chatId === "1001" && m.text.includes("Which environment") && m.inlineKeyboard !== null),
+            "real DM elicitation card from plurnk.question",
+        );
+        assert.equal(bot.telegramBridge.hasPendingInteraction("1001"), true);
+
+        const elicCard = fakeTg.sentMessages
+            .slice(sentBeforeScenario3)
+            .find((m) => m.chatId === "1001" && m.text.includes("Which environment"))!;
+        const stagingBtn = elicCard.inlineKeyboard!.flat().find((b) => b.text.includes("staging"));
+        assert.ok(stagingBtn?.callback_data, "elicitation card must expose 'staging' button");
+
+        fakeTg.pushUpdate({
+            callback_query: {
+                id: "cb-elic-staging",
+                from: alice,
+                message: {
+                    message_id: elicCard.messageId,
+                    chat: { id: 1001, type: "private" },
+                },
+                data: stagingBtn.callback_data,
+            },
+        });
+
+        await waitFor(
+            () =>
+                fakeTg.sentMessages
+                    .slice(sentBeforeScenario3)
+                    .some((m) => m.chatId === "1001" && m.text.includes("Deployed cleanly to staging.")),
+            "Scenario 3 terminal done reply after elicitation",
+        );
+        assert.equal(bot.telegramBridge.hasPendingInteraction("1001"), false);
+
+        // ------------------------------------------------------------------
+        // Scenario 4: Real DM photo attachment -> native ACP v2 staging
+        // ------------------------------------------------------------------
+        fakeTg.files.set("photo-alice-dm", { filePath: "photos/alice-receipt.png", bytes: TINY_PNG });
+        const sentBeforeScenario4 = fakeTg.sentMessages.length;
+        scriptedTurns.push(({ text }) => {
+            assert.ok(
+                text.includes("attachments/") || text.includes("<image_url>") || text.includes("image"),
+                `expected staged attachment reference or image block in LLM request, got:\n${text}`,
+            );
+            return {
+                toolCalls: [
+                    {
+                        server: "plurnk",
+                        tool: "done",
+                        arguments: { text: "Received your screenshot." },
+                    },
+                ],
+            };
+        });
+
+        fakeTg.pushUpdate({
+            message: {
+                message_id: 40,
+                from: alice,
+                chat: { id: 1001, type: "private" },
+                date: msgDateSec + 30,
+                caption: "Look at this screenshot",
+                photo: [
+                    {
+                        file_id: "photo-alice-dm",
+                        file_unique_id: "u-dm-1",
+                        width: 1,
+                        height: 1,
+                        file_size: TINY_PNG.byteLength,
+                    },
+                ],
+            },
+        });
+
+        await waitFor(
+            () =>
+                fakeTg.sentMessages
+                    .slice(sentBeforeScenario4)
+                    .some((m) => m.chatId === "1001" && m.text.includes("Received your screenshot.")),
+            "Scenario 4 DM media reply",
+        );
+        assert.ok(
+            fakeTg.downloadedFiles.includes("photos/alice-receipt.png"),
+            "DM photo must download over HTTP and forward via ACP v2",
+        );
+
+        const fatalDiagnostics = diagnostics.filter((d) => d.event.includes("error"));
+        assert.deepEqual(fatalDiagnostics, [], `unexpected error diagnostics: ${JSON.stringify(fatalDiagnostics)}`);
+        } catch (err) {
+            const detail = [
+                `--- E2E FAILURE DIAGNOSTICS ---`,
+                `llm.requests.length = ${llm.requests.length}`,
+                `diagnostics = ${JSON.stringify(diagnostics, null, 2)}`,
+                `sentMessages = ${JSON.stringify(fakeTg.sentMessages, null, 2)}`,
+                `svc.stdout = ${svc.getStdout()}`,
+                `svc.stderr = ${svc.getStderr()}`,
+            ].join("\n");
+            if (err instanceof Error) {
+                err.message = `${err.message}\n${detail}`;
+            }
+            throw err;
+        }
+    });
+});

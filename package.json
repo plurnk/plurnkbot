@@ -48,7 +48,9 @@
         "deps:check": "node scripts/check-deps-drift.ts --offline",
         "deps:drift": "node scripts/check-deps-drift.ts",
         "test:unit": "node --env-file=.env.defaults --experimental-test-coverage --test-coverage-include-all '--test-coverage-include=src/**' '--test-coverage-exclude=src/**/*.test.ts' '--test-coverage-exclude=src/main.ts' --test 'src/**/*.test.ts'",
-        "test": "npm run build && npm run test:lint && npm run test:unit",
+        "test:e2e": "node --env-file=.env.defaults --test 'test/e2e/*.e2e.test.ts'",
+        "test:e2e:live": "node --env-file=.env.defaults --test 'test/e2e/*.live.test.ts'",
+        "test": "npm run build && npm run test:lint && npm run test:unit && npm run test:e2e",
         "prepack": "npm run build"
     },
     "dependencies": {

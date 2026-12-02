@@ -197,6 +197,13 @@ export interface ServiceStorageStatus {
     readonly measuredAt: string;
 }
 
+export interface ServiceStorageReclaimResult {
+    readonly bytesBefore: number;
+    readonly bytesAfter: number;
+    readonly reclaimedBytes: number;
+    readonly status: ServiceStorageStatus | null;
+}
+
 export interface AcpBridgePort {
     promptSession(request: PromptSessionRequest): Promise<PromptSessionReceipt>;
     appendSessionEntry(request: EntryAppendRequest): Promise<void>;
@@ -208,6 +215,7 @@ export interface AcpBridgePort {
         target: PlurnkTargetCoords,
         options?: { readonly refresh?: boolean },
     ): Promise<ServiceStorageStatus | null>;
+    reclaimStorage?(target: PlurnkTargetCoords): Promise<ServiceStorageReclaimResult | null>;
     connectOwner?(target: PlurnkTargetCoords): Promise<void>;
     stopOwner(ownerTgid: string): Promise<void>;
     stopAll(): Promise<void>;
@@ -320,6 +328,59 @@ function parseSingleFieldFormSchema(
         return { fieldName, valueType: "string", choices };
     }
     return { fieldName, valueType: "string" };
+}
+
+function parseServiceStorageStatus(raw: unknown): ServiceStorageStatus | null {
+    if (!isRecord(raw) || !isRecord(raw.breakdown)) {
+        return null;
+    }
+    const state = raw.state;
+    if (
+        state !== "unlimited" &&
+        state !== "normal" &&
+        state !== "pressure" &&
+        state !== "exceeded"
+    ) {
+        return null;
+    }
+    const usedBytes = typeof raw.usedBytes === "number" ? raw.usedBytes : null;
+    const quotaBytes =
+        raw.quotaBytes === null
+            ? null
+            : typeof raw.quotaBytes === "number"
+              ? raw.quotaBytes
+              : undefined;
+    const percent =
+        raw.percent === null
+            ? null
+            : typeof raw.percent === "number"
+              ? raw.percent
+              : undefined;
+    const reclaimableBytes =
+        typeof raw.reclaimableBytes === "number" ? raw.reclaimableBytes : 0;
+    const measuredAt =
+        typeof raw.measuredAt === "string" && raw.measuredAt.length > 0
+            ? raw.measuredAt
+            : new Date().toISOString();
+    if (usedBytes === null || quotaBytes === undefined || percent === undefined) {
+        return null;
+    }
+    const b = raw.breakdown;
+    return {
+        state,
+        quotaBytes,
+        usedBytes,
+        percent,
+        reclaimableBytes,
+        breakdown: {
+            databaseBytes: typeof b.databaseBytes === "number" ? b.databaseBytes : 0,
+            freelistBytes: typeof b.freelistBytes === "number" ? b.freelistBytes : 0,
+            walBytes: typeof b.walBytes === "number" ? b.walBytes : 0,
+            stateBytes: typeof b.stateBytes === "number" ? b.stateBytes : 0,
+            filesBytes: typeof b.filesBytes === "number" ? b.filesBytes : 0,
+        },
+        measuredAt,
+    };
 }
 
 class ServiceConnection {
@@ -699,55 +760,33 @@ class ServiceConnection {
         } catch {
             return null;
         }
-        if (!isRecord(raw) || !isRecord(raw.breakdown)) {
+        return parseServiceStorageStatus(raw);
+    }
+
+    async reclaimStorage(): Promise<ServiceStorageReclaimResult | null> {
+        const conn = await this.#getConnection();
+        let raw: unknown;
+        try {
+            raw = await conn.agent.request("_plurnk/action", {
+                kind: "service.storage.reclaim",
+                params: {},
+            });
+        } catch {
             return null;
         }
-        const state = raw.state;
         if (
-            state !== "unlimited" &&
-            state !== "normal" &&
-            state !== "pressure" &&
-            state !== "exceeded"
+            !isRecord(raw) ||
+            typeof raw.bytesBefore !== "number" ||
+            typeof raw.bytesAfter !== "number" ||
+            typeof raw.reclaimedBytes !== "number"
         ) {
             return null;
         }
-        const usedBytes = typeof raw.usedBytes === "number" ? raw.usedBytes : null;
-        const quotaBytes =
-            raw.quotaBytes === null
-                ? null
-                : typeof raw.quotaBytes === "number"
-                  ? raw.quotaBytes
-                  : undefined;
-        const percent =
-            raw.percent === null
-                ? null
-                : typeof raw.percent === "number"
-                  ? raw.percent
-                  : undefined;
-        const reclaimableBytes =
-            typeof raw.reclaimableBytes === "number" ? raw.reclaimableBytes : 0;
-        const measuredAt =
-            typeof raw.measuredAt === "string" && raw.measuredAt.length > 0
-                ? raw.measuredAt
-                : new Date().toISOString();
-        if (usedBytes === null || quotaBytes === undefined || percent === undefined) {
-            return null;
-        }
-        const b = raw.breakdown;
         return {
-            state,
-            quotaBytes,
-            usedBytes,
-            percent,
-            reclaimableBytes,
-            breakdown: {
-                databaseBytes: typeof b.databaseBytes === "number" ? b.databaseBytes : 0,
-                freelistBytes: typeof b.freelistBytes === "number" ? b.freelistBytes : 0,
-                walBytes: typeof b.walBytes === "number" ? b.walBytes : 0,
-                stateBytes: typeof b.stateBytes === "number" ? b.stateBytes : 0,
-                filesBytes: typeof b.filesBytes === "number" ? b.filesBytes : 0,
-            },
-            measuredAt,
+            bytesBefore: raw.bytesBefore,
+            bytesAfter: raw.bytesAfter,
+            reclaimedBytes: raw.reclaimedBytes,
+            status: parseServiceStorageStatus(raw.status),
         };
     }
 
@@ -1878,6 +1917,11 @@ export default class PlurnkAcpBridge implements AcpBridgePort {
     ): Promise<ServiceStorageStatus | null> {
         const conn = await this.#getOrCreateConnection(target);
         return await conn.getStorageStatus(options?.refresh);
+    }
+
+    async reclaimStorage(target: PlurnkTargetCoords): Promise<ServiceStorageReclaimResult | null> {
+        const conn = await this.#getOrCreateConnection(target);
+        return await conn.reclaimStorage();
     }
 
     async connectOwner(target: PlurnkTargetCoords): Promise<void> {

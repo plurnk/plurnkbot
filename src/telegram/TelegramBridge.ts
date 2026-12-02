@@ -56,6 +56,7 @@ export const DEFAULT_PRIVATE_BOT_COMMANDS: readonly TelegramBotCommand[] = Objec
     { command: "sessions", description: "List and switch active DM session" },
     { command: "new", description: "Create a workspace (/new <id> [label])" },
     { command: "status", description: "Show active workspace and session" },
+    { command: "storage", description: "Inspect storage usage or reclaim space" },
     { command: "help", description: "Show Plurnkbot commands and status" },
 ]);
 export const DEFAULT_GROUP_BOT_COMMANDS: readonly TelegramBotCommand[] = Object.freeze([
@@ -2115,7 +2116,8 @@ export default class TelegramBridge {
                     "/sessions — list and switch sessions on the active workspace\n" +
                     "/session <name> — target a specific session (default: dm)\n" +
                     "/new <workspaceId> [label] — create a workspace\n" +
-                    "/status — show current DM target" +
+                    "/status — show current DM target\n" +
+                    "/storage [reclaim] — inspect storage usage or reclaim free space" +
                     webLine,
             );
             return;
@@ -2133,6 +2135,11 @@ export default class TelegramBridge {
                     (webUrl !== null ? `\nWeb: ${webUrl}` : ""),
                 { replyToMessageId: event.messageId },
             );
+            return;
+        }
+
+        if (slash !== null && slash.command === "storage") {
+            await this.#handleDmStorageCommand(ownerTgid, event.chatId, event.messageId, slash.args);
             return;
         }
 
@@ -2828,9 +2835,91 @@ export default class TelegramBridge {
         }
         const text = error instanceof Error ? error.message : String(error);
         if (/quota-exceeded|insufficient storage|\b507\b/iu.test(text)) {
-            return "Storage quota reached. Ask me to reclaim space or delete old sessions/workspaces, or open /storage in Web.";
+            return "Storage quota reached. Run /storage reclaim in DM, ask me to clean up old sessions/workspaces, or open Settings in Web.";
         }
         return fallback;
+    }
+
+    async #handleDmStorageCommand(
+        ownerTgid: string,
+        chatId: string,
+        replyToMessageId: string,
+        rawArgs: string,
+    ): Promise<void> {
+        const formatBytes = (bytes: number): string => {
+            if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GiB`;
+            if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+            if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+            return `${bytes} B`;
+        };
+        const sub = rawArgs.trim().toLowerCase();
+        if (sub !== "" && sub !== "status" && sub !== "reclaim") {
+            await this.#telegram?.sendMessage(
+                chatId,
+                "Usage: /storage or /storage reclaim",
+                { replyToMessageId },
+            );
+            return;
+        }
+        const active = await this.#resolveActiveDmWorkspace(ownerTgid);
+        let service;
+        try {
+            service = await this.#backend.ensureService(ownerTgid, active.workspaceId);
+        } catch (error) {
+            this.#onError?.("dm-storage", error);
+            await this.#telegram?.sendMessage(
+                chatId,
+                this.#formatUserFailure(error, "Could not reach your Plurnk service for storage telemetry."),
+                { replyToMessageId },
+            );
+            return;
+        }
+        const target = {
+            ownerTgid,
+            origin: service.origin,
+            ...(service.getAuthToken !== undefined ? { getAuthToken: service.getAuthToken } : {}),
+        };
+        if (sub === "reclaim") {
+            const result = (await this.#acpBridge.reclaimStorage?.(target)) ?? null;
+            if (result === null) {
+                await this.#telegram?.sendMessage(
+                    chatId,
+                    "Storage reclamation is not supported by this Plurnk daemon.",
+                    { replyToMessageId },
+                );
+                return;
+            }
+            const state = result.status?.state ?? "normal";
+            await this.#telegram?.sendMessage(
+                chatId,
+                `Reclaimed ${formatBytes(result.reclaimedBytes)} (${formatBytes(result.bytesAfter)} used, state: ${state}).`,
+                { replyToMessageId },
+            );
+            return;
+        }
+        const status =
+            (await this.#acpBridge.getStorageStatus?.(target, { refresh: true })) ?? null;
+        if (status === null) {
+            await this.#telegram?.sendMessage(
+                chatId,
+                "Storage telemetry is not supported by this Plurnk daemon.",
+                { replyToMessageId },
+            );
+            return;
+        }
+        const quotaStr =
+            status.quotaBytes !== null
+                ? `${formatBytes(status.usedBytes)} / ${formatBytes(status.quotaBytes)}${status.percent !== null ? ` (${status.percent}%)` : ""}`
+                : `${formatBytes(status.usedBytes)} (unlimited)`;
+        const b = status.breakdown;
+        const lines = [
+            `Storage: ${quotaStr} [${status.state}]`,
+            `DB ${formatBytes(b.databaseBytes)} · WAL ${formatBytes(b.walBytes)} · State ${formatBytes(b.stateBytes)} · Files ${formatBytes(b.filesBytes)}`,
+        ];
+        if (status.reclaimableBytes > 0) {
+            lines.push(`Reclaimable: ${formatBytes(status.reclaimableBytes)} (run /storage reclaim)`);
+        }
+        await this.#telegram?.sendMessage(chatId, lines.join("\n"), { replyToMessageId });
     }
 
     #startTyping(key: string, chatId: string, threadId: number | null): void {

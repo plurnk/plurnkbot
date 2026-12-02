@@ -75,6 +75,7 @@ export {
     type RemoteWorkspaceSummary,
     type ServiceStorageBreakdown,
     type ServiceStorageQuotaState,
+    type ServiceStorageReclaimResult,
     type ServiceStorageStatus,
     type TranscriptReadRequest,
 } from "./telegram/PlurnkAcpBridge.ts";

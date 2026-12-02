@@ -16,4 +16,4 @@ Open-source (MIT) self-hosted Telegram bot and embeddable Telegram-to-Plurnk ACP
 npm test
 ```
 
-Runs `npm run build` (`sql:types` + `tsc -p tsconfig.build.json`), `npm run test:lint` (`plurnk-spec-check`, SQL boundary check, `tsc --noEmit`, `eslint`), and `npm run test:unit` with coverage.
+Runs `npm run build` (`sql:types` + `tsc -p tsconfig.build.json`), `npm run test:lint` (`plurnk-spec-check`, SQL boundary check, `deps:check`, `tsc --noEmit`, `eslint`), `npm run test:unit` with coverage, and `npm run test:e2e` (real `plurnk-service` contract E2E against a deterministic loopback OpenAI SSE server and loopback Fake Telegram Bot API). Run `npm run test:e2e:live` to verify real model inference end-to-end against a live local LLM (`PLURNKBOT_LIVE_LLM_BASE_URL`, default `http://127.0.0.1:11435`).

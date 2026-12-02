@@ -1205,6 +1205,28 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
                                     measuredAt: "2026-12-01T00:00:00.000Z",
                                 };
                             }
+                            if (params.kind === "service.storage.reclaim") {
+                                return {
+                                    bytesBefore: 85_000_000,
+                                    bytesAfter: 83_951_424,
+                                    reclaimedBytes: 1_048_576,
+                                    status: {
+                                        state: "normal",
+                                        quotaBytes: 104857600,
+                                        usedBytes: 83_951_424,
+                                        percent: 80.1,
+                                        reclaimableBytes: 0,
+                                        breakdown: {
+                                            databaseBytes: 38_951_424,
+                                            freelistBytes: 0,
+                                            walBytes: 2_000_000,
+                                            stateBytes: 3_000_000,
+                                            filesBytes: 40_000_000,
+                                        },
+                                        measuredAt: "2026-12-01T00:00:01.000Z",
+                                    },
+                                };
+                            }
                             return { results: [{ status: 200 }] };
                         },
                     ),
@@ -1702,7 +1724,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         assert.equal(recordedPromptMeta.at(-1)?.reply, false);
         assert.equal(recordedPromptMeta.at(-1)?.wake, false);
 
-        // 4. Native service.storage.status telemetry + connectOwner round-trip cleanly
+        // 4. Native service.storage.status / reclaim telemetry + DM /storage commands + connectOwner
         const target = { ownerTgid: "1001", origin: `http://127.0.0.1:${daemonPort}` };
         const storage = await acpBridge.getStorageStatus(target, { refresh: true });
         assert.ok(storage !== null);
@@ -1711,6 +1733,30 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         assert.equal(storage.reclaimableBytes, 1_048_576);
         assert.equal(storage.breakdown.filesBytes, 40_000_000);
         await acpBridge.connectOwner(target);
+
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            messageId: "71",
+            dateSec: 1_700_000_020,
+            text: "/storage",
+        });
+        assert.ok(
+            telegram.sent.some((m) => m.chatId === "1001" && m.text.includes("Storage:") && m.text.includes("[pressure]")),
+        );
+
+        await bridge.processEvent({
+            kind: "direct_message",
+            chatId: "1001",
+            sender: { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+            messageId: "72",
+            dateSec: 1_700_000_021,
+            text: "/storage reclaim",
+        });
+        assert.ok(
+            telegram.sent.some((m) => m.chatId === "1001" && m.text.includes("Reclaimed 1.0 MiB") && m.text.includes("state: normal")),
+        );
         assert.equal(bridgeErrors.length, 0);
     });
 });
