@@ -1188,6 +1188,23 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
                                     ],
                                 };
                             }
+                            if (params.kind === "service.storage.status") {
+                                return {
+                                    state: "pressure",
+                                    quotaBytes: 104857600,
+                                    usedBytes: 85_000_000,
+                                    percent: 81.1,
+                                    reclaimableBytes: 1_048_576,
+                                    breakdown: {
+                                        databaseBytes: 40_000_000,
+                                        freelistBytes: 1_048_576,
+                                        walBytes: 2_000_000,
+                                        stateBytes: 3_000_000,
+                                        filesBytes: 40_000_000,
+                                    },
+                                    measuredAt: "2026-12-01T00:00:00.000Z",
+                                };
+                            }
                             return { results: [{ status: 200 }] };
                         },
                     ),
@@ -1651,6 +1668,8 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
             () => telegram.sent.some((m) => m.chatId === "1001" && m.text.includes("database vacuum")),
             "boolean elicitation card",
         );
+        assert.equal(bridge.hasPendingInteraction("1001"), true);
+        assert.equal(bridge.hasPendingInteraction("9999"), false);
         const boolCard = telegram.sent.find(
             (m) => m.chatId === "1001" && m.text.includes("database vacuum"),
         )!;
@@ -1666,6 +1685,7 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
             data: yesBtn.callbackData,
         });
         assert.deepEqual(await boolPromise, { action: "accept", content: { confirm: true } });
+        assert.equal(bridge.hasPendingInteraction("1001"), false);
 
         // 3. Directed non-obligating prompt forwards reply / wake flags cleanly on _meta.plurnk
         await acpBridge.promptSession({
@@ -1681,6 +1701,16 @@ describe("{§plurnkbot-telegram-bridge} Telegram interactivity: HTML formatting,
         });
         assert.equal(recordedPromptMeta.at(-1)?.reply, false);
         assert.equal(recordedPromptMeta.at(-1)?.wake, false);
+
+        // 4. Native service.storage.status telemetry + connectOwner round-trip cleanly
+        const target = { ownerTgid: "1001", origin: `http://127.0.0.1:${daemonPort}` };
+        const storage = await acpBridge.getStorageStatus(target, { refresh: true });
+        assert.ok(storage !== null);
+        assert.equal(storage.state, "pressure");
+        assert.equal(storage.usedBytes, 85_000_000);
+        assert.equal(storage.reclaimableBytes, 1_048_576);
+        assert.equal(storage.breakdown.filesBytes, 40_000_000);
+        await acpBridge.connectOwner(target);
         assert.equal(bridgeErrors.length, 0);
     });
 });

@@ -439,6 +439,20 @@ export default class TelegramBridge {
         return { processed: events.length, duplicate: false };
     }
 
+    hasPendingInteraction(ownerTgid: string): boolean {
+        for (const record of this.#pendingProposals.values()) {
+            if (!record.settled && record.ownerTgid === ownerTgid) {
+                return true;
+            }
+        }
+        for (const record of this.#pendingElicitations.values()) {
+            if (!record.settled && record.ownerTgid === ownerTgid) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     async handleWebhook(req: IncomingMessage, res: ServerResponse): Promise<void> {
         if (this.#telegram === null) {
             throw new HttpError(
@@ -2806,10 +2820,15 @@ export default class TelegramBridge {
             (error.status === 429 ||
                 error.status === 502 ||
                 error.status === 503 ||
-                error.status === 504) &&
+                error.status === 504 ||
+                error.status === 507) &&
             error.message.trim().length > 0
         ) {
             return error.message.trim();
+        }
+        const text = error instanceof Error ? error.message : String(error);
+        if (/quota-exceeded|insufficient storage|\b507\b/iu.test(text)) {
+            return "Storage quota reached. Ask me to reclaim space or delete old sessions/workspaces, or open /storage in Web.";
         }
         return fallback;
     }

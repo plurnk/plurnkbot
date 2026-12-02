@@ -177,6 +177,26 @@ export interface AgentLoopStateEvent {
     readonly state: "started" | "terminated";
 }
 
+export type ServiceStorageQuotaState = "unlimited" | "normal" | "pressure" | "exceeded";
+
+export interface ServiceStorageBreakdown {
+    readonly databaseBytes: number;
+    readonly freelistBytes: number;
+    readonly walBytes: number;
+    readonly stateBytes: number;
+    readonly filesBytes: number;
+}
+
+export interface ServiceStorageStatus {
+    readonly state: ServiceStorageQuotaState;
+    readonly quotaBytes: number | null;
+    readonly usedBytes: number;
+    readonly percent: number | null;
+    readonly reclaimableBytes: number;
+    readonly breakdown: ServiceStorageBreakdown;
+    readonly measuredAt: string;
+}
+
 export interface AcpBridgePort {
     promptSession(request: PromptSessionRequest): Promise<PromptSessionReceipt>;
     appendSessionEntry(request: EntryAppendRequest): Promise<void>;
@@ -184,6 +204,11 @@ export interface AcpBridgePort {
     listWorkspaces?(target: PlurnkTargetCoords): Promise<readonly RemoteWorkspaceSummary[]>;
     createWorkspace?(request: CreateWorkspaceRequest): Promise<RemoteWorkspaceSummary>;
     listSessions?(request: ListSessionsRequest): Promise<readonly RemoteSessionSummary[]>;
+    getStorageStatus?(
+        target: PlurnkTargetCoords,
+        options?: { readonly refresh?: boolean },
+    ): Promise<ServiceStorageStatus | null>;
+    connectOwner?(target: PlurnkTargetCoords): Promise<void>;
     stopOwner(ownerTgid: string): Promise<void>;
     stopAll(): Promise<void>;
 }
@@ -661,6 +686,74 @@ class ServiceConnection {
             out.push({ id: item.id, name: item.name });
         }
         return out;
+    }
+
+    async getStorageStatus(refresh?: boolean): Promise<ServiceStorageStatus | null> {
+        const conn = await this.#getConnection();
+        let raw: unknown;
+        try {
+            raw = await conn.agent.request("_plurnk/action", {
+                kind: "service.storage.status",
+                params: refresh !== undefined ? { refresh } : {},
+            });
+        } catch {
+            return null;
+        }
+        if (!isRecord(raw) || !isRecord(raw.breakdown)) {
+            return null;
+        }
+        const state = raw.state;
+        if (
+            state !== "unlimited" &&
+            state !== "normal" &&
+            state !== "pressure" &&
+            state !== "exceeded"
+        ) {
+            return null;
+        }
+        const usedBytes = typeof raw.usedBytes === "number" ? raw.usedBytes : null;
+        const quotaBytes =
+            raw.quotaBytes === null
+                ? null
+                : typeof raw.quotaBytes === "number"
+                  ? raw.quotaBytes
+                  : undefined;
+        const percent =
+            raw.percent === null
+                ? null
+                : typeof raw.percent === "number"
+                  ? raw.percent
+                  : undefined;
+        const reclaimableBytes =
+            typeof raw.reclaimableBytes === "number" ? raw.reclaimableBytes : 0;
+        const measuredAt =
+            typeof raw.measuredAt === "string" && raw.measuredAt.length > 0
+                ? raw.measuredAt
+                : new Date().toISOString();
+        if (usedBytes === null || quotaBytes === undefined || percent === undefined) {
+            return null;
+        }
+        const b = raw.breakdown;
+        return {
+            state,
+            quotaBytes,
+            usedBytes,
+            percent,
+            reclaimableBytes,
+            breakdown: {
+                databaseBytes: typeof b.databaseBytes === "number" ? b.databaseBytes : 0,
+                freelistBytes: typeof b.freelistBytes === "number" ? b.freelistBytes : 0,
+                walBytes: typeof b.walBytes === "number" ? b.walBytes : 0,
+                stateBytes: typeof b.stateBytes === "number" ? b.stateBytes : 0,
+                filesBytes: typeof b.filesBytes === "number" ? b.filesBytes : 0,
+            },
+            measuredAt,
+        };
+    }
+
+    async connect(): Promise<void> {
+        await this.#notifications.waitUntilConnected(500);
+        await this.#getConnection();
     }
 
     async refreshCatalog(): Promise<void> {
@@ -1777,6 +1870,19 @@ export default class PlurnkAcpBridge implements AcpBridgePort {
     async listSessions(request: ListSessionsRequest): Promise<readonly RemoteSessionSummary[]> {
         const conn = await this.#getOrCreateConnection(request);
         return await conn.listSessions(request.workspaceId);
+    }
+
+    async getStorageStatus(
+        target: PlurnkTargetCoords,
+        options?: { readonly refresh?: boolean },
+    ): Promise<ServiceStorageStatus | null> {
+        const conn = await this.#getOrCreateConnection(target);
+        return await conn.getStorageStatus(options?.refresh);
+    }
+
+    async connectOwner(target: PlurnkTargetCoords): Promise<void> {
+        const conn = await this.#getOrCreateConnection(target);
+        await conn.connect();
     }
 
     async #getOrCreateConnection(target: PlurnkTargetCoords): Promise<ServiceConnection> {
