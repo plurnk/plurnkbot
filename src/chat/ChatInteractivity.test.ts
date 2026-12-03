@@ -35,11 +35,12 @@ import ChatBridge, {
 } from "./ChatBridge.ts";
 import { SqliteChatStateStore } from "./ChatStateStore.ts";
 import PlurnkAcpBridge, {
-    buildPromptMessageId,
     type AcpBridgePort,
-    type EntryAppendRequest,
+    type PassiveStreamAppendRequest,
+    type PassiveStreamResult,
     type PromptSessionReceipt,
     type PromptSessionRequest,
+    type SetSessionTitleRequest,
 } from "./PlurnkAcpBridge.ts";
 import { SingleServiceBackend } from "./PlurnkBackend.ts";
 
@@ -163,17 +164,33 @@ class InteractiveMockTelegram implements TelegramTransport {
 
 class RecordingBridge implements AcpBridgePort {
     readonly prompts: PromptSessionRequest[] = [];
-    readonly appends: EntryAppendRequest[] = [];
+    readonly appends: PassiveStreamAppendRequest[] = [];
+    readonly sessionTitles: SetSessionTitleRequest[] = [];
     async promptSession(request: PromptSessionRequest): Promise<PromptSessionReceipt> {
         this.prompts.push(request);
         return {
             messageId: request.messageId,
             loopId: this.prompts.length,
             acpSessionId: `1#${request.sessionName}`,
+            daemonWorkspaceId: 1,
         };
     }
-    async appendSessionEntry(request: EntryAppendRequest): Promise<void> {
+    async appendPassiveStream(request: PassiveStreamAppendRequest): Promise<PassiveStreamResult> {
         this.appends.push(request);
+        return {
+            entryId: this.appends.length,
+            target: request.target,
+            channel: "",
+            mimetype: request.mimetype ?? "application/jsonl",
+            state: "passive",
+            firstLine: 1,
+            lines: this.appends.length,
+            retainedBytes: Buffer.byteLength(request.content, "utf8"),
+            created: true,
+        };
+    }
+    async setSessionTitle(request: SetSessionTitleRequest): Promise<void> {
+        this.sessionTitles.push(request);
     }
     async stopOwner(): Promise<void> {}
     async stopAll(): Promise<void> {}
@@ -329,6 +346,12 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         assert.equal(acpBridge.prompts.length, 1);
         assert.equal(acpBridge.prompts[0].sessionName, sessionNameForThread("42"));
         assert.match(acpBridge.prompts[0].text, /Topic: Release 2\.0/u);
+        assert.ok(
+            acpBridge.sessionTitles.some(
+                (t) => t.sessionName === "topic-42" && t.title === "Release 2.0",
+            ),
+            "forum topic title must sync via session/set_title",
+        );
         assert.equal(telegram.actions[0].options?.threadId, 42);
         assert.equal(telegram.reactions[0].emoji, "👀");
 
@@ -426,19 +449,21 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                         "_plurnk/action",
                         (raw) => raw as Record<string, unknown>,
                         async ({ params }) => {
-                            if (params.kind === "entry.write") {
+                            if (params.kind === "stream.append") {
                                 const p = (params.params ?? {}) as {
                                     target?: string;
                                     content?: string;
                                 };
                                 return {
                                     entryId: 1,
-                                    target: p.target ?? "session://chat/chat/2026-12-01.jsonl",
-                                    channel: "body",
+                                    target: p.target ?? "telegram:///chat.jsonl",
+                                    channel: "",
                                     mimetype: "application/jsonl",
+                                    state: "passive",
+                                    firstLine: 1,
+                                    lines: 1,
+                                    retainedBytes: Buffer.byteLength(p.content ?? "", "utf8"),
                                     created: true,
-                                    changed: true,
-                                    bytes: Buffer.byteLength(p.content ?? "", "utf8"),
                                 };
                             }
                             return { results: [{ status: 200 }] };
@@ -827,19 +852,21 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                         "_plurnk/action",
                         (raw) => raw as Record<string, unknown>,
                         async ({ params }) => {
-                            if (params.kind === "entry.write") {
+                            if (params.kind === "stream.append") {
                                 const p = (params.params ?? {}) as {
                                     target?: string;
                                     content?: string;
                                 };
                                 return {
                                     entryId: 1,
-                                    target: p.target ?? "session://chat/chat/2026-12-01.jsonl",
-                                    channel: "body",
+                                    target: p.target ?? "telegram:///chat.jsonl",
+                                    channel: "",
                                     mimetype: "application/jsonl",
+                                    state: "passive",
+                                    firstLine: 1,
+                                    lines: 1,
+                                    retainedBytes: Buffer.byteLength(p.content ?? "", "utf8"),
                                     created: true,
-                                    changed: true,
-                                    bytes: Buffer.byteLength(p.content ?? "", "utf8"),
                                 };
                             }
                             if (params.kind === "entry.read") {
@@ -948,8 +975,7 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             sessionName: "chat",
             actor: { id: "1001", handle: "alice", name: "Alice" },
             text: "Status?",
-            messageId: "msg-1",
-            replyToMessageId: "77",
+            messageId: "77",
         });
 
         const { res: sse, url: sseUrl } = await sseReady;
@@ -1048,7 +1074,23 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         });
         assert.deepEqual(loopStates, [{ workspaceId: "beta", sessionName: "dm", state: "started" }]);
 
-        // 4. workspace/renamed re-keys cached workspace + loop reply targets cleanly
+        // 3b. loop/parked pauses typing cleanly via projectSessionStatus (no perpetual typing while parked!)
+        sse.write(
+            `id: ep-1:12b\nevent: loop/parked\ndata: ${JSON.stringify({
+                id: 120,
+                event: "loop/parked",
+                timestamp: Date.now(),
+                workspaceId: 2,
+                sessionId: 8,
+                data: { sessionId: 8, loopId: 50, loopSeq: 1, status: 202 },
+            })}\n\n`,
+        );
+        await waitFor(
+            () => loopStates.some((e) => e.workspaceId === "beta" && e.state === "terminated"),
+            "loop/parked pauses typing",
+        );
+
+        // 4. workspace/renamed re-keys cached workspace cleanly
         sse.write(
             `id: ep-1:13\nevent: workspace/renamed\ndata: ${JSON.stringify({
                 id: 13,
@@ -1060,7 +1102,7 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             })}\n\n`,
         );
 
-        // 5. Multi-line session/replied (continued: true) resolves full body via entry.read(uri) and preserves replyToMessageId
+        // 5. Multi-line session/replied (continued: true) resolves full body via entry.read(uri) and preserves originMessageId
         const longRepliedEnvelope = JSON.stringify({
             id: 14,
             event: "session/replied",
@@ -1075,7 +1117,8 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                 loopSeq: 2,
                 op: "done",
                 uri: "log:///2/1/3/done",
-                repliedToMessageIds: ["msg-1"],
+                originMessageId: "77",
+                repliedToMessageIds: ["77"],
                 reply: {
                     id: 202,
                     coordinate: "2/1/3",
@@ -1124,17 +1167,19 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         );
 
         await waitFor(
-            () => loopStates.some((e) => e.state === "terminated"),
+            () => loopStates.some((e) => e.workspaceId === "alpha-renamed" && e.state === "terminated"),
             "loop/terminated after continued session/replied",
         );
         assert.equal(replies.length, 2, "duplicate replay of reply id 202 must be ignored");
         assert.equal(logReadRequests.length, 1);
         assert.deepEqual(logReadRequests[0], {
             kind: "entry.read",
-            workspaceId: 1,
-            workspace: "alpha-renamed",
-            session: "chat",
-            params: { target: "log:///2/1/3/done" },
+            params: {
+                workspaceId: 1,
+                workspace: "alpha-renamed",
+                session: "chat",
+                target: "log:///2/1/3/done",
+            },
         });
         assert.deepEqual(replies[1], {
             workspaceId: "alpha-renamed",
@@ -1209,19 +1254,19 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             data: Buffer.from(pngBytes).toString("base64"),
             mimeType: "image/png",
             uri: "chat://media/10/photo.png",
+            _meta: { plurnk: { name: "photo.png", uri: "chat://media/10/photo.png" } },
         });
         assert.deepEqual(mediaPrompt[2], {
-            type: "resource",
-            resource: {
-                uri: "chat://media/11/voice.ogg",
-                mimeType: "audio/ogg",
-                blob: Buffer.from(oggBytes).toString("base64"),
-            },
+            type: "audio",
+            data: Buffer.from(oggBytes).toString("base64"),
+            mimeType: "audio/ogg",
+            _meta: { plurnk: { name: "voice.ogg", uri: "chat://media/11/voice.ogg" } },
         });
         assert.deepEqual(mediaPrompt[3], {
             type: "audio",
             data: Buffer.from(wavBytes).toString("base64"),
             mimeType: "audio/wav",
+            _meta: { plurnk: { name: "raw.wav" } },
         });
         assert.deepEqual(mediaPrompt[4], {
             type: "resource",
@@ -1245,6 +1290,7 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         let agentConn: AgentConnection | null = null;
         const activeSseResponses = new Set<ServerResponse>();
         const recordedPromptMeta: Array<Record<string, unknown>> = [];
+        const storageActionCalls: Array<Record<string, unknown>> = [];
         let logReadCount = 0;
 
         const acpServer = new AcpServer({
@@ -1304,19 +1350,21 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                         "_plurnk/action",
                         (raw) => raw as Record<string, unknown>,
                         async ({ params }) => {
-                            if (params.kind === "entry.write") {
+                            if (params.kind === "stream.append") {
                                 const p = (params.params ?? {}) as {
                                     target?: string;
                                     content?: string;
                                 };
                                 return {
                                     entryId: 1,
-                                    target: p.target ?? "session://chat/chat/2026-12-01.jsonl",
-                                    channel: "body",
+                                    target: p.target ?? "telegram:///chat.jsonl",
+                                    channel: "",
                                     mimetype: "application/jsonl",
+                                    state: "passive",
+                                    firstLine: 1,
+                                    lines: 1,
+                                    retainedBytes: Buffer.byteLength(p.content ?? "", "utf8"),
                                     created: true,
-                                    changed: true,
-                                    bytes: Buffer.byteLength(p.content ?? "", "utf8"),
                                 };
                             }
                             if (params.kind === "entry.read") {
@@ -1328,6 +1376,30 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                                         { id: 1, name: "telegram-100888" },
                                         { id: 2, name: "plurnkbot" },
                                     ],
+                                };
+                            }
+                            if (params.kind === "service.storage.status") {
+                                storageActionCalls.push(
+                                    (params.params ?? {}) as Record<string, unknown>,
+                                );
+                                return {
+                                    state: "pressure",
+                                    scope: "auto",
+                                    quotaBytes: 104857600,
+                                    pressureThreshold: 0.8,
+                                    headroomBytes: 8_388_608,
+                                    usedBytes: 85_000_000,
+                                    percent: 81,
+                                    reclaimableBytes: 1_048_576,
+                                    breakdown: {
+                                        filesBytes: 40_000_000,
+                                        extendedBytes: 15_000_000,
+                                        sessionsBytes: 25_000_000,
+                                        otherBytes: 5_000_000,
+                                    },
+                                    workspaces: [],
+                                    largest: [],
+                                    measuredAt: "2026-12-01T00:00:00.000Z",
                                 };
                             }
                             if (params.kind === "service.storage.reclaim") {
@@ -1567,8 +1639,6 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             },
         });
 
-        const alicePromptMsgId = buildPromptMessageId("chat", TELEGRAM_ENGINE, "-100888", "50");
-
         // Intermediate progress `send` targeting Alice's message #50 even though Bob's #51 came later!
         conn.client.notify(methods.client.session.update, {
             sessionId: "1#chat",
@@ -1583,8 +1653,9 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                         state: "resolved",
                         coordinate: "1/2/1",
                         loopId: 77,
-                        inReplyTo: alicePromptMsgId,
-                        repliedToMessageIds: [alicePromptMsgId],
+                        originMessageId: "50",
+                        inReplyTo: "50",
+                        repliedToMessageIds: ["50"],
                     },
                 },
             },
@@ -1613,7 +1684,8 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                         state: "resolved",
                         coordinate: "1/2/2",
                         loopId: 77,
-                        repliedToMessageIds: [alicePromptMsgId],
+                        originMessageId: "50",
+                        repliedToMessageIds: ["50"],
                     },
                 },
             },
@@ -1639,7 +1711,8 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                         loopSeq: 1,
                         op: "done",
                         uri: "log:///1/2/2/done",
-                        repliedToMessageIds: [alicePromptMsgId],
+                        originMessageId: "50",
+                        repliedToMessageIds: ["50"],
                         reply: {
                             id: 503,
                             coordinate: "1/2/2",
@@ -1922,14 +1995,14 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             sessionName: "dm",
             actor: { id: "1001", handle: "alice", name: "Alice" },
             text: "FYI: deployment window opens at 18:00 UTC",
-            messageId: buildPromptMessageId("dm", TELEGRAM_ENGINE, "1001", "99"),
+            messageId: "99",
             reply: false,
             wake: false,
         });
         assert.equal(recordedPromptMeta.at(-1)?.reply, false);
         assert.equal(recordedPromptMeta.at(-1)?.wake, false);
 
-        // 4. Direct HTTP GET /storage probe + service.storage.reclaim + DM /storage commands + connectOwner
+        // 4. Passive ACP service.storage.status + service.storage.reclaim + DM /storage commands + connectOwner
         const target = { ownerId: "1001", origin: `http://127.0.0.1:${daemonPort}` };
         const storage = await acpBridge.getStorageStatus(target, { refresh: true });
         assert.ok(storage !== null);
@@ -1940,7 +2013,8 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         assert.equal(storage.breakdown.extendedBytes, 15_000_000);
         assert.equal(storage.breakdown.sessionsBytes, 25_000_000);
         assert.equal(storage.breakdown.otherBytes, 5_000_000);
-        assert.ok(storageUrls.includes("/storage?refresh=1"), "getStorageStatus hits HTTP GET /storage?refresh=1");
+        assert.deepEqual(storageActionCalls, [{ refresh: true }]);
+        assert.equal(storageUrls.length, 0, "getStorageStatus must use ?passive=1 ACP service.storage.status instead of HTTP GET /storage");
         assert.ok(
             acpUrls.length > 0 && acpUrls.every((u) => u.includes("passive=1")),
             "PlurnkAcpBridge marks its ACP HTTP transport passive=1",

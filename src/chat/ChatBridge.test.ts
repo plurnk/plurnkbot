@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
+import {
+    buildNotificationsUrl,
+    parseSseByteStream,
+    Validator,
+    type SseFrame,
+} from "@plurnk/plurnk-contracts";
 import TelegramAdapter, { TELEGRAM_ENGINE } from "../adapters/telegram/TelegramAdapter.ts";
 import TelegramClient, {
     chunkTelegramMessage,
@@ -17,7 +27,6 @@ import TelegramClient, {
     type TelegramTransport,
 } from "../adapters/telegram/TelegramClient.ts";
 import { readConfig } from "../Config.ts";
-import { Validator } from "@plurnk/plurnk-contracts";
 import HttpError from "../HttpError.ts";
 import Plurnkbot from "../Plurnkbot.ts";
 import type { ChatParticipant } from "./ChatAdapter.ts";
@@ -33,23 +42,22 @@ import ChatBridge, {
 } from "./ChatBridge.ts";
 import { SqliteChatStateStore } from "./ChatStateStore.ts";
 import {
-    buildNotificationsUrl,
-    SseParser,
     SUBSCRIBED_NOTIFICATION_EVENTS,
-} from "./NotificationsClient.ts";
-import type {
-    AcpBridgePort,
-    CreateWorkspaceRequest,
-    EntryAppendRequest,
-    ListSessionsRequest,
-    PlurnkTargetCoords,
-    PromptSessionReceipt,
-    PromptSessionRequest,
-    RemoteSessionSummary,
-    RemoteWorkspaceSummary,
+    type AcpBridgePort,
+    type CreateWorkspaceRequest,
+    type ListSessionsRequest,
+    type PassiveStreamAppendRequest,
+    type PassiveStreamResult,
+    type PlurnkTargetCoords,
+    type PromptSessionReceipt,
+    type PromptSessionRequest,
+    type RemoteSessionSummary,
+    type RemoteWorkspaceSummary,
+    type SetSessionTitleRequest,
 } from "./PlurnkAcpBridge.ts";
 import { buildWebSessionUrl, SingleServiceBackend } from "./PlurnkBackend.ts";
-import { formatTranscriptRecord, transcriptEntryUri } from "./TranscriptStore.ts";
+import { formatTranscriptRecord, passiveStreamUri } from "./TranscriptRecord.ts";
+import { createUnixSocketFetch } from "./UnixSocketFetch.ts";
 
 class MockTelegramTransport implements TelegramTransport {
     readonly #parser: TelegramClient;
@@ -168,8 +176,10 @@ class MockTelegramTransport implements TelegramTransport {
 
 class RecordingAcpBridge implements AcpBridgePort {
     readonly prompts: PromptSessionRequest[] = [];
-    readonly appends: EntryAppendRequest[] = [];
+    readonly appends: PassiveStreamAppendRequest[] = [];
     readonly createdWorkspaces: CreateWorkspaceRequest[] = [];
+    readonly sessionTitles: SetSessionTitleRequest[] = [];
+    failCreateWorkspace: Error | null = null;
     remoteWorkspaces: RemoteWorkspaceSummary[] = [
         { id: 1, name: "plurnkbot", projectRoot: "/srv/plurnkbot", projectLabel: "plurnkbot" },
         { id: 2, name: "notes", projectRoot: "/srv/notes", projectLabel: "Notes" },
@@ -186,19 +196,38 @@ class RecordingAcpBridge implements AcpBridgePort {
 
     async promptSession(request: PromptSessionRequest): Promise<PromptSessionReceipt> {
         this.prompts.push(request);
+        const existingWs = this.remoteWorkspaces.find((w) => w.name === request.workspaceId);
         return {
             messageId: request.messageId,
             loopId: this.prompts.length,
-            acpSessionId: `1#${request.sessionName}`,
+            acpSessionId: `${existingWs?.id ?? 1}#${request.sessionName}`,
+            daemonWorkspaceId: existingWs?.id ?? 1,
         };
     }
-    async appendSessionEntry(request: EntryAppendRequest): Promise<void> {
+    async appendPassiveStream(request: PassiveStreamAppendRequest): Promise<PassiveStreamResult> {
         this.appends.push(request);
+        return {
+            entryId: this.appends.length,
+            target: request.target,
+            channel: "",
+            mimetype: request.mimetype ?? "application/jsonl",
+            state: "passive",
+            firstLine: 1,
+            lines: this.appends.length,
+            retainedBytes: Buffer.byteLength(request.content, "utf8"),
+            created: this.appends.length === 1,
+        };
+    }
+    async setSessionTitle(request: SetSessionTitleRequest): Promise<void> {
+        this.sessionTitles.push(request);
     }
     async listWorkspaces(_target: PlurnkTargetCoords): Promise<readonly RemoteWorkspaceSummary[]> {
         return this.remoteWorkspaces;
     }
     async createWorkspace(request: CreateWorkspaceRequest): Promise<RemoteWorkspaceSummary> {
+        if (this.failCreateWorkspace !== null) {
+            throw this.failCreateWorkspace;
+        }
         this.createdWorkspaces.push(request);
         const created: RemoteWorkspaceSummary = {
             id: this.remoteWorkspaces.length + 1,
@@ -310,17 +339,30 @@ describe("{§plurnkbot-chat-bridge} Telegram client, SSE parser, opaque thread m
         assert.ok(veryLongDisambiguated.endsWith("_2"));
     });
 
-    it("{§plurnkbot-chat-bridge} builds passive Watch-plane notifications URL and validates canonical snapshot/replied frames", () => {
-        const url = new URL(buildNotificationsUrl("http://127.0.0.1:1066"));
-        assert.equal(url.pathname, "/notifications");
-        assert.deepEqual(url.searchParams.getAll("event"), [...SUBSCRIBED_NOTIFICATION_EVENTS]);
-        assert.equal(url.searchParams.get("passive"), "1");
-        assert.ok(!url.searchParams.getAll("event").includes("log/entry"));
-
-        const parser = new SseParser();
-        const frames = parser.push(
-            'id: ep-1:42\nevent: session/replied\ndata: {"id":42,"event":"session/replied","timestamp":1,"workspaceId":7,"sessionId":3,"data":{"sessionId":3,"workspaceName":"plurnkbot","sessionName":"chat","loopId":4,"loopSeq":1,"op":"done","uri":"log:///1/1/2/done","reply":{"id":9,"coordinate":"1/1/2","completion":200,"at":1,"excerpt":"All set!","continued":false}}}\n\n',
+    it("{§plurnkbot-chat-bridge} builds passive Watch-plane notifications URL and validates canonical snapshot/replied frames", async () => {
+        const url = new URL(
+            buildNotificationsUrl("http://127.0.0.1:1066", {
+                passive: true,
+                events: SUBSCRIBED_NOTIFICATION_EVENTS,
+            }),
         );
+        assert.equal(url.pathname, "/notifications");
+        assert.equal(url.searchParams.get("event"), SUBSCRIBED_NOTIFICATION_EVENTS.join(","));
+        assert.equal(url.searchParams.get("passive"), "1");
+        assert.ok(!(url.searchParams.get("event") ?? "").includes("log/entry"));
+
+        const rawSse =
+            'id: ep-1:42\nevent: session/replied\ndata: {"id":42,"event":"session/replied","timestamp":1,"workspaceId":7,"sessionId":3,"data":{"sessionId":3,"workspaceName":"plurnkbot","sessionName":"chat","loopId":4,"loopSeq":1,"op":"done","uri":"log:///1/1/2/done","reply":{"id":9,"coordinate":"1/1/2","completion":200,"at":1,"excerpt":"All set!","continued":false}}}\n\n';
+        const frames: SseFrame[] = [];
+        const byteStream = new ReadableStream<Uint8Array>({
+            start(controller) {
+                controller.enqueue(new TextEncoder().encode(rawSse));
+                controller.close();
+            },
+        });
+        for await (const frame of parseSseByteStream(byteStream)) {
+            frames.push(frame);
+        }
         assert.equal(frames.length, 1);
         assert.equal(frames[0].id, "ep-1:42");
         assert.equal(frames[0].event, "session/replied");
@@ -401,8 +443,8 @@ describe("{§plurnkbot-chat-bridge} Telegram client, SSE parser, opaque thread m
         assert.equal(rec.actor, "1001");
         assert.equal(rec.handle, "alice");
         assert.equal(
-            transcriptEntryUri("2026-11-27", "topic-42"),
-            "session://topic-42/transcript/2026-11-27.jsonl",
+            passiveStreamUri(TELEGRAM_ENGINE, "topic-42"),
+            "telegram:///topic-42.jsonl",
         );
         const replyRec = JSON.parse(
             formatTranscriptRecord({
@@ -597,7 +639,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
         assert.equal(bound?.kind, "group");
         assert.equal(bound?.active, true);
 
-        // 6. Untagged chatter hoovers without wake; tagged message flushes transcript & wakes "notes"
+        // 6. Untagged chatter streams directly to Passive Stream without waking LLM; tagged message wakes "notes" cleanly
         await bridge.processEvent({
             kind: "room_message",
             room: notesRoom,
@@ -614,6 +656,9 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
             promptText: "Remember to pack cables",
         });
         assert.equal(acpBridge.prompts.length, 1);
+        assert.equal(acpBridge.appends.length, 1);
+        assert.equal(acpBridge.appends[0].target, "telegram:///chat.jsonl");
+        assert.match(acpBridge.appends[0].content, /"text":"Remember to pack cables"/u);
 
         await bridge.processEvent({
             kind: "room_message",
@@ -630,8 +675,6 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
             isCommand: false,
             promptText: "add that to checklist",
         });
-        assert.equal(acpBridge.appends.length, 1);
-        assert.match(acpBridge.appends[0].text, /"text":"Remember to pack cables"/u);
         assert.equal(acpBridge.prompts.length, 2);
         assert.equal(acpBridge.prompts[1].workspaceId, "notes");
         assert.equal(acpBridge.prompts[1].sessionName, GROUP_SESSION_NAME);
@@ -640,12 +683,26 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
             !acpBridge.prompts[1].text.includes("Remember to pack cables"),
             "waking prompt must not stuff untagged room chatter into the speaker's turn",
         );
-        assert.match(
-            acpBridge.prompts[1].text,
-            /Transcript: session:\/\/chat\/transcript\/\d{4}-\d{2}-\d{2}\.jsonl \(1 new message since last turn; read tail with range "-2,-1"\)/u,
+        assert.ok(
+            !acpBridge.prompts[1].text.includes("Transcript: session://"),
+            "waking prompt must not emit synthetic session:// transcript headers (Passive Streams surface via native Turn-0 FIND + env-delta)",
         );
 
-        // 7. /new creates workspace remotely via workspace.create and resets DM session to #dm
+        // 7. /new fails visibly when daemon workspace.create rejects (no silent shadow row!), then succeeds when daemon is healthy
+        acpBridge.failCreateWorkspace = new Error("quota exceeded on daemon");
+        await bridge.processEvent({
+            kind: "direct_message",
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
+            sender: alice,
+            messageId: "19",
+            dateSec: 1_700_000_039,
+            text: "/new broken_ws Broken",
+        });
+        assert.equal(await store.getWorkspaceByOwnerAndId("1001", "broken_ws"), null);
+        assert.match(telegram.sent.at(-1)!.text, /Could not create workspace/u);
+        acpBridge.failCreateWorkspace = null;
+
         await bridge.processEvent({
             kind: "direct_message",
             engine: TELEGRAM_ENGINE,
@@ -661,6 +718,20 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
         assert.equal(dmPref?.activeWorkspaceId, "scratchpad");
         assert.equal(dmPref?.activeSessionName, DM_SESSION_NAME);
 
+        // 7b. External workspace/renamed reconciles both room binding and active DM preference
+        assert.ok(bound !== null);
+        await store.setWorkspaceDaemonId(bound.id, 2);
+        await bridge.handleWorkspaceRenamed({
+            ownerId: "1001",
+            daemonWorkspaceId: 2,
+            previousName: "notes",
+            newName: "team/notes-v2",
+        });
+        assert.equal(
+            (await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100555"))?.workspaceId,
+            "team/notes-v2",
+        );
+
         // 8. Owner demotion pauses room delivery and room migration preserves binding
         await bridge.processEvent({
             kind: "room_migrated",
@@ -668,7 +739,10 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
             oldRoomId: "-100555",
             newRoomId: "-100999",
         });
-        assert.equal((await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100999"))?.workspaceId, "notes");
+        assert.equal(
+            (await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100999"))?.workspaceId,
+            "team/notes-v2",
+        );
 
         await bridge.processEvent({
             kind: "member_updated",
@@ -1485,17 +1559,17 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
         assert.equal(acpBridge.prompts[0].attachments?.[0].uri, "chat://media/50/voice.ogg");
         assert.deepEqual(acpBridge.prompts[0].attachments?.[0].bytes, voiceBytes);
         assert.match(acpBridge.prompts[0].text, /Replying to message 50 by Bob \(@bob\)/u);
-        assert.match(
-            acpBridge.prompts[0].text,
-            /Transcript: session:\/\/chat\/transcript\/\d{4}-\d{2}-\d{2}\.jsonl \(1 new message since last turn; read tail with range "-2,-1"\)/u,
+        assert.ok(
+            !acpBridge.prompts[0].text.includes("Transcript: session://"),
+            "waking prompt must rely on native Passive Stream discovery instead of synthetic session:// headers",
         );
         assert.ok(
             !acpBridge.prompts[0].text.includes("Recent group messages"),
             "waking prompt must not stuff third-party preview lines",
         );
-        const flushedJsonl = acpBridge.appends.map((a) => a.text).join("\n");
+        const streamedJsonl = acpBridge.appends.map((a) => a.content).join("\n");
         assert.match(
-            flushedJsonl,
+            streamedJsonl,
             /"uri":"plurnkbot:\/\/\/resources\/chat%3A%2F%2Fmedia%2F50%2Fvoice\.ogg"/u,
         );
 
@@ -1716,11 +1790,14 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
             !acpBridge.prompts[0].text.includes("delete everything"),
             "Bob's untrusted text must not be stuffed into Alice's prompt",
         );
-        assert.match(
-            acpBridge.prompts[0].text,
-            /Transcript: session:\/\/chat\/transcript\/\d{4}-\d{2}-\d{2}\.jsonl \(1 new message since last turn; read tail with range "-2,-1"\)/u,
+        assert.ok(
+            !acpBridge.prompts[0].text.includes("Transcript: session://"),
+            "waking prompt must not emit synthetic session:// headers",
         );
-        assert.match(acpBridge.appends.at(-1)?.text ?? "", /delete everything/u);
+        assert.match(
+            acpBridge.appends.map((a) => a.content).join("\n"),
+            /delete everything/u,
+        );
 
         // 3. Personal DM workspace inherits daemon policy (proposalPolicy=undefined); DM targeting the group workspace forces "review"
         await bridge.processEvent({
@@ -1837,5 +1914,55 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
         if (parsedCb[0].kind === "callback_query") {
             assert.equal(parsedCb[0].chatUsername, "open_room");
         }
+    });
+
+    it("{§plurnkbot-backend-seam} speaks HTTP JSON and SSE streaming over AF_UNIX via createUnixSocketFetch", async (t) => {
+        const sockDir = mkdtempSync(join(tmpdir(), "plurnkbot-uds-"));
+        const sockPath = join(sockDir, "daemon.sock");
+        t.after(() => {
+            rmSync(sockDir, { recursive: true, force: true });
+        });
+
+        const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+            if (req.url === "/health") {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ ok: true }));
+                return;
+            }
+            if (req.url === "/sse") {
+                res.writeHead(200, {
+                    "Content-Type": "text/event-stream",
+                    "Cache-Control": "no-store",
+                });
+                res.write("event: ping\ndata: hello-uds\n\n");
+                res.end();
+                return;
+            }
+            res.writeHead(404).end();
+        });
+        await new Promise<void>((resolve) => server.listen(sockPath, () => resolve()));
+        t.after(
+            () =>
+                new Promise<void>((resolve) => {
+                    server.close(() => resolve());
+                    server.closeAllConnections();
+                }),
+        );
+
+        const udsFetch = createUnixSocketFetch(sockPath);
+        const healthRes = await udsFetch("http://localhost/health");
+        assert.equal(healthRes.status, 200);
+        assert.deepEqual(await healthRes.json(), { ok: true });
+
+        const sseRes = await udsFetch("http://localhost/sse");
+        assert.equal(sseRes.status, 200);
+        assert.ok(sseRes.body !== null);
+        const frames: SseFrame[] = [];
+        for await (const frame of parseSseByteStream(sseRes.body)) {
+            frames.push(frame);
+        }
+        assert.equal(frames.length, 1);
+        assert.equal(frames[0].event, "ping");
+        assert.equal(frames[0].data, "hello-uds");
     });
 });

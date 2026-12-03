@@ -1,6 +1,7 @@
 // {§plurnkbot-configuration} {§plurnkbot-runner}
 // Configuration boundary: every non-secret default lives in .env.defaults and enters
 // exclusively through @plurnk/plurnk-meta Knob with zero reader-local defaults.
+import { isValidWorkspaceName } from "@plurnk/plurnk-contracts";
 import { ConfigurationError, Knob } from "@plurnk/plurnk-meta";
 
 export type Environment = Readonly<Record<string, string | undefined>>;
@@ -8,14 +9,17 @@ export type TelegramTransportMode = "polling" | "webhook";
 export type GroupWakePolicy = "all" | "owners";
 export type GroupProposalPolicy = "review" | "reject" | "inherit";
 
+const TRANSPORT_MODES: readonly TelegramTransportMode[] = ["polling", "webhook"];
+const GROUP_WAKE_POLICIES: readonly GroupWakePolicy[] = ["all", "owners"];
+const GROUP_PROPOSAL_POLICIES: readonly GroupProposalPolicy[] = ["review", "reject", "inherit"];
 const BOT_HANDLE_PATTERN = /^[A-Za-z][A-Za-z0-9_]{2,31}$/u;
 const MCP_ALIAS_PATTERN = /^[a-z][a-z0-9_-]{0,62}$/u;
 const TGID_PATTERN = /^[1-9][0-9]{0,19}$/u;
-const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/u;
 const MAX_TCP_PORT = 65535;
 const MIN_POLL_TIMEOUT_SEC = 1;
 const MAX_POLL_TIMEOUT_SEC = 50;
 const MAX_TELEGRAM_MEDIA_BYTES = 20 * 1024 * 1024;
+const MAX_WORKSPACE_NAME_LENGTH = 255;
 
 export interface PlurnkbotSecrets {
     readonly telegramBotToken: string | null;
@@ -49,10 +53,7 @@ export interface PlurnkbotConfig {
 
 export function isValidWorkspaceId(workspaceId: string): boolean {
     return (
-        WORKSPACE_ID_PATTERN.test(workspaceId) &&
-        workspaceId !== "." &&
-        workspaceId !== ".." &&
-        !workspaceId.includes("..")
+        workspaceId.length <= MAX_WORKSPACE_NAME_LENGTH && isValidWorkspaceName(workspaceId)
     );
 }
 
@@ -143,13 +144,10 @@ function readOptionalBotHandle(name: string, env: Environment): string | null {
 }
 
 function readOwnerTgids(name: string, env: Environment): readonly string[] {
-    const raw = readOptionalText(name, env);
-    if (raw === null) return Object.freeze([]);
+    const items = Knob.list(name, env);
     const seen = new Set<string>();
     const out: string[] = [];
-    for (const part of raw.split(",")) {
-        const tgid = part.trim();
-        if (tgid.length === 0) continue;
+    for (const tgid of items) {
         if (!TGID_PATTERN.test(tgid)) {
             throw new ConfigurationError(
                 name,
@@ -162,17 +160,6 @@ function readOwnerTgids(name: string, env: Environment): readonly string[] {
         }
     }
     return Object.freeze(out);
-}
-
-function readTransportMode(name: string, env: Environment): TelegramTransportMode {
-    const raw = readRequiredText(name, env).toLowerCase();
-    if (raw === "polling" || raw === "webhook") {
-        return raw;
-    }
-    throw new ConfigurationError(
-        name,
-        `${name} must be "polling" or "webhook"; got ${JSON.stringify(raw)}.`,
-    );
 }
 
 function readMcpAlias(name: string, env: Environment): string {
@@ -197,35 +184,13 @@ function readMaxMediaBytes(name: string, env: Environment): number {
     return value;
 }
 
-function readGroupWakePolicy(name: string, env: Environment): GroupWakePolicy {
-    const raw = readRequiredText(name, env).toLowerCase();
-    if (raw === "all" || raw === "owners") {
-        return raw;
-    }
-    throw new ConfigurationError(
-        name,
-        `${name} must be "all" or "owners"; got ${JSON.stringify(raw)}.`,
-    );
-}
-
-function readGroupProposalPolicy(name: string, env: Environment): GroupProposalPolicy {
-    const raw = readRequiredText(name, env).toLowerCase();
-    if (raw === "review" || raw === "reject" || raw === "inherit") {
-        return raw;
-    }
-    throw new ConfigurationError(
-        name,
-        `${name} must be "review", "reject", or "inherit"; got ${JSON.stringify(raw)}.`,
-    );
-}
-
 export function readConfig(env: Environment = process.env): PlurnkbotConfig {
     const plurnkUrl = readRequiredHttpOrigin("PLURNK_URL", env);
     const plurnkPublicUrl = readOptionalHttpOrigin("PLURNK_PUBLIC_URL", env);
     const ownerTgids = readOwnerTgids("PLURNKBOT_OWNER_TGIDS", env);
     const botHandle = readOptionalBotHandle("PLURNKBOT_BOT_HANDLE", env);
     const telegramApiOrigin = readRequiredHttpOrigin("PLURNKBOT_TELEGRAM_API_ORIGIN", env);
-    const transport = readTransportMode("PLURNKBOT_TRANSPORT", env);
+    const transport = Knob.choice("PLURNKBOT_TRANSPORT", TRANSPORT_MODES, env);
     const pollTimeoutSec = Knob.integer("PLURNKBOT_POLL_TIMEOUT_SEC", MIN_POLL_TIMEOUT_SEC, env);
     if (pollTimeoutSec > MAX_POLL_TIMEOUT_SEC) {
         throw new ConfigurationError(
@@ -242,8 +207,8 @@ export function readConfig(env: Environment = process.env): PlurnkbotConfig {
     const mcpAlias = readMcpAlias("PLURNKBOT_MCP_ALIAS", env);
     const maxMediaBytes = readMaxMediaBytes("PLURNKBOT_MAX_MEDIA_BYTES", env);
     const allowPublicGroups = Knob.flag("PLURNKBOT_ALLOW_PUBLIC_GROUPS", env);
-    const groupWake = readGroupWakePolicy("PLURNKBOT_GROUP_WAKE", env);
-    const groupProposals = readGroupProposalPolicy("PLURNKBOT_GROUP_PROPOSALS", env);
+    const groupWake = Knob.choice("PLURNKBOT_GROUP_WAKE", GROUP_WAKE_POLICIES, env);
+    const groupProposals = Knob.choice("PLURNKBOT_GROUP_PROPOSALS", GROUP_PROPOSAL_POLICIES, env);
     const stopTimeoutMs = Knob.integer("PLURNKBOT_STOP_TIMEOUT_MS", 1, env);
     const dbPath = readRequiredText("PLURNKBOT_DB_PATH", env);
 

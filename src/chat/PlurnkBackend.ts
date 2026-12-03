@@ -1,11 +1,13 @@
 // {§plurnkbot-backend-seam} {§plurnkbot-chat-bridge}
 // Runtime backend seam separating chat/ACP bridge mechanics from single-user vs. multi-tenant hosting.
 import { timingSafeEqual } from "node:crypto";
-import { isValidWorkspaceId } from "../Config.ts";
+import { validateWorkspaceName } from "@plurnk/plurnk-contracts";
 import type { ChatEngine, ChatParticipant } from "./ChatAdapter.ts";
 
 export interface ResolvedPlurnkService {
     readonly origin: string;
+    readonly socketPath?: string;
+    readonly fetchImpl?: typeof globalThis.fetch;
     readonly workspacePath?: string;
     readonly getAuthToken?: () => Promise<string | null>;
 }
@@ -86,6 +88,7 @@ export function buildWebSessionUrl(
 
 export interface SingleServiceBackendOptions {
     readonly plurnkUrl: string;
+    readonly socketPath?: string;
     readonly ownerIds: readonly string[];
     readonly authToken?: string | null;
     readonly publicUrl?: string | null;
@@ -95,6 +98,7 @@ export interface SingleServiceBackendOptions {
 
 export class SingleServiceBackend implements PlurnkBackend {
     readonly #plurnkUrl: string;
+    readonly #socketPath: string | undefined;
     readonly #ownerIds: ReadonlySet<string>;
     readonly #primaryOwnerId: string | null;
     readonly #authToken: string | null;
@@ -104,6 +108,7 @@ export class SingleServiceBackend implements PlurnkBackend {
 
     constructor(options: SingleServiceBackendOptions) {
         this.#plurnkUrl = options.plurnkUrl.replace(/\/+$/u, "");
+        this.#socketPath = options.socketPath;
         this.#ownerIds = new Set(options.ownerIds);
         this.#primaryOwnerId = options.ownerIds[0] ?? null;
         this.#authToken = options.authToken ?? null;
@@ -127,13 +132,18 @@ export class SingleServiceBackend implements PlurnkBackend {
         const token = this.#authToken;
         return {
             origin: this.#plurnkUrl,
+            ...(this.#socketPath !== undefined ? { socketPath: this.#socketPath } : {}),
             ...(token !== null ? { getAuthToken: async () => token } : {}),
         };
     }
 
     validateWorkspaceId(workspaceId: string): string | null {
-        if (!isValidWorkspaceId(workspaceId)) {
-            return "Workspace IDs must start with a letter/digit and use only letters, digits, '.', '_' or '-' (max 63 chars).";
+        const result = validateWorkspaceName(workspaceId, "workspace");
+        if (!result.ok) {
+            return `${result.detail} ${result.recovery}`;
+        }
+        if (workspaceId.length > 255) {
+            return "Workspace names must be at most 255 characters.";
         }
         return null;
     }

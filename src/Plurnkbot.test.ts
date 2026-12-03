@@ -7,7 +7,8 @@ import { readConfig } from "./Config.ts";
 import Plurnkbot from "./Plurnkbot.ts";
 import type {
     AcpBridgePort,
-    EntryAppendRequest,
+    PassiveStreamAppendRequest,
+    PassiveStreamResult,
     PromptSessionReceipt,
     PromptSessionRequest,
 } from "./chat/PlurnkAcpBridge.ts";
@@ -16,9 +17,26 @@ class StubAcpBridge implements AcpBridgePort {
     readonly prompts: PromptSessionRequest[] = [];
     async promptSession(request: PromptSessionRequest): Promise<PromptSessionReceipt> {
         this.prompts.push(request);
-        return { messageId: request.messageId, loopId: 1, acpSessionId: `1#${request.sessionName}` };
+        return {
+            messageId: request.messageId,
+            loopId: 1,
+            acpSessionId: `1#${request.sessionName}`,
+            daemonWorkspaceId: 1,
+        };
     }
-    async appendSessionEntry(_request: EntryAppendRequest): Promise<void> {}
+    async appendPassiveStream(request: PassiveStreamAppendRequest): Promise<PassiveStreamResult> {
+        return {
+            entryId: 1,
+            target: request.target,
+            channel: "",
+            mimetype: request.mimetype ?? "application/jsonl",
+            state: "passive",
+            firstLine: 1,
+            lines: 1,
+            retainedBytes: Buffer.byteLength(request.content, "utf8"),
+            created: true,
+        };
+    }
     async stopOwner(): Promise<void> {}
     async stopAll(): Promise<void> {}
 }

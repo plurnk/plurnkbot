@@ -341,13 +341,14 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} {§plurnkbot-runner} Engin
             scriptedTurns.push(
                 ({ text }) => {
                     assert.ok(!text.includes("west-2b"), "Bob's chatter must stay in transcript");
-                    const match =
-                        /Transcript:\s*(session:\/\/topic-u_[A-Za-z0-9_-]+\/transcript\/\d{4}-\d{2}-\d{2}\.jsonl)/u.exec(
-                            text,
-                        );
+                    assert.ok(
+                        !text.includes("Transcript: session://"),
+                        "waking prompt must not emit synthetic session:// transcript headers",
+                    );
+                    const match = /(matrix:\/\/\/topic-u_[A-Za-z0-9_-]+\.jsonl)/u.exec(text);
                     assert.ok(
                         match !== null,
-                        `expected opaque thread session transcript URI, got:\n${text}`,
+                        `expected opaque thread Passive Stream URI matrix:///topic-u_*.jsonl, got:\n${text}`,
                     );
                     return {
                         toolCalls: [
@@ -381,7 +382,6 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} {§plurnkbot-runner} Engin
                                 tool: "send_message",
                                 arguments: {
                                     text: "Confirmed failover to **west-2b**.",
-                                    threadId: opaqueThreadId,
                                 },
                             },
                         ],

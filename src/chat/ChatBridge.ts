@@ -1,8 +1,16 @@
 // {§plurnkbot-chat-bridge} {§plurnkbot-backend-seam}
 // Engine-neutral chat bridge coordinator: event deduplication and per-room/owner serialization,
 // admin-verified room workspace binding (/bind), owner-demotion detach, thread sessions
-// (#topic-<id>), inline owner-DM proposal approvals and elicitations, full-chat transcript
-// hoovering, DM workspace/session/storage commands, and ACP/Watch reply delivery.
+// (#topic-<id>), inline owner-DM proposal approvals and elicitations, Passive Stream room
+// transcripts (<engine>:///<session>.jsonl), DM workspace/session/storage commands, and ACP/Watch reply delivery.
+import {
+    formatProblemSummary,
+    Problems,
+    sanitizeActorDisplayName,
+    sanitizeActorHandle,
+    SESSION_NAME,
+    validateWorkspaceName,
+} from "@plurnk/plurnk-contracts";
 import {
     isValidWorkspaceId,
     type GroupProposalPolicy,
@@ -28,25 +36,26 @@ import {
     type ChatSendOptions,
 } from "./ChatAdapter.ts";
 import type { BoundWorkspace, ChatStateStore } from "./ChatStateStore.ts";
-import {
-    buildPromptMessageId,
-    type AcpBridgePort,
-    type AcpProposalPolicy,
-    type AgentElicitationRequest,
-    type AgentLoopStateEvent,
-    type AgentProposalRequest,
-    type AgentReplyEvent,
-    type ExteriorActorPayload,
-    type PromptAttachment,
-    type RemoteWorkspaceSummary,
-    type WorkspaceDeletedEvent,
+import type {
+    AcpBridgePort,
+    AcpProposalPolicy,
+    AgentElicitationRequest,
+    AgentLoopStateEvent,
+    AgentProposalRequest,
+    AgentReplyEvent,
+    ExteriorActorPayload,
+    PlurnkTargetCoords,
+    PromptAttachment,
+    RemoteWorkspaceSummary,
+    WorkspaceDeletedEvent,
+    WorkspaceRenamedEvent,
 } from "./PlurnkAcpBridge.ts";
-import type { PlurnkBackend } from "./PlurnkBackend.ts";
-import TranscriptStore, {
-    type HooverReceipt,
-    type TranscriptFlushSummary,
+import type { PlurnkBackend, ResolvedPlurnkService } from "./PlurnkBackend.ts";
+import {
+    formatTranscriptRecord,
+    passiveStreamUri,
     type TranscriptMediaEntry,
-} from "./TranscriptStore.ts";
+} from "./TranscriptRecord.ts";
 
 export const GROUP_SESSION_NAME = "chat";
 export const DM_SESSION_NAME = "dm";
@@ -67,8 +76,7 @@ export const DEFAULT_GROUP_BOT_COMMANDS: readonly ChatCommand[] = Object.freeze(
 
 const TOPIC_SESSION_PREFIX = "topic-";
 const TOPIC_ENCODED_PREFIX = "topic-u_";
-const SAFE_DIRECT_THREAD_PATTERN = /^[A-Za-z0-9._-]{1,58}$/u;
-const SESSION_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
+const SAFE_DIRECT_THREAD_PATTERN = /^[A-Za-z0-9_-]{1,57}$/u;
 const DEFAULT_TYPING_INTERVAL_MS = 4000;
 const MAX_TYPING_DURATION_MS = 5 * 60 * 1000;
 const MAX_DEDUP_EVENT_IDS = 10000;
@@ -76,7 +84,6 @@ const MAX_WORKSPACE_ID_LENGTH = 63;
 const DEFAULT_OWNER_ADMIN_CHECK_TTL_MS = 60_000;
 const MAX_ADMIN_CACHE_ENTRIES = 1024;
 const MAX_MEDIA_RECORDS_PER_WORKSPACE = 2000;
-const RESERVED_ACTORS = new Set(["_plurnk", ".", "..", "operator", "anonymous", "client", "owner"]);
 
 export interface ChatBridgeOptions {
     readonly botHandle: string;
@@ -85,7 +92,6 @@ export interface ChatBridgeOptions {
     readonly adapter?: ChatAdapter | null;
     readonly adapters?: readonly ChatAdapter[];
     readonly acpBridge: AcpBridgePort;
-    readonly transcripts?: TranscriptStore;
     readonly typingIntervalMs?: number;
     readonly ownerAdminCheckTtlMs?: number;
     readonly mcpAlias?: string | null;
@@ -176,7 +182,7 @@ export function sessionNameForThread(threadId: string | null): string {
     }
     const encoded = Buffer.from(trimmed, "utf8").toString("base64url");
     const candidate = `${TOPIC_ENCODED_PREFIX}${encoded}`;
-    if (candidate.length > 64) {
+    if (candidate.length > 63) {
         throw new RangeError(`Chat threadId exceeds session name ceiling: ${JSON.stringify(threadId)}.`);
     }
     return candidate;
@@ -204,16 +210,6 @@ export function isGroupSessionName(sessionName: string): boolean {
     return sessionName === GROUP_SESSION_NAME || threadIdFromSessionName(sessionName) !== null;
 }
 
-function sanitizeActorDisplayName(raw: string): string | undefined {
-    let cleaned = "";
-    for (let i = 0; i < raw.length; i += 1) {
-        const code = raw.charCodeAt(i);
-        cleaned += code <= 0x1f || code === 0x7f ? " " : raw[i];
-    }
-    const collapsed = cleaned.replace(/\s+/gu, " ").trim().slice(0, 256);
-    return collapsed.length > 0 ? collapsed : undefined;
-}
-
 function formatInlineCode(raw: string): string {
     const cleaned = raw.replace(/[\r\n`]+/gu, " ").trim();
     return `\`${cleaned.length > 0 ? cleaned : "(empty)"}\``;
@@ -225,18 +221,7 @@ function sanitizeMarkdownInline(raw: string): string {
 
 export function formatChatActor(participant: ChatParticipant): ExteriorActorPayload {
     const name = sanitizeActorDisplayName(participant.displayName);
-    let handle: string | undefined;
-    if (participant.username !== null) {
-        const cleaned = participant.username.trim().replace(/^@+/u, "");
-        if (
-            cleaned.length > 0 &&
-            cleaned.length <= 64 &&
-            !RESERVED_ACTORS.has(cleaned.toLowerCase()) &&
-            /^[A-Za-z0-9_.-]+$/u.test(cleaned)
-        ) {
-            handle = cleaned;
-        }
-    }
+    const handle = sanitizeActorHandle(participant.username);
     return {
         id: participant.userId,
         ...(handle !== undefined ? { handle } : {}),
@@ -332,7 +317,6 @@ export default class ChatBridge {
     readonly #adapters = new Map<ChatEngine, ChatAdapter>();
     readonly #defaultEngine: ChatEngine;
     readonly #acpBridge: AcpBridgePort;
-    readonly #transcripts: TranscriptStore;
     readonly #typingIntervalMs: number;
     readonly #ownerAdminCheckTtlMs: number;
     readonly #mcpAlias: string | null;
@@ -365,7 +349,6 @@ export default class ChatBridge {
         this.#defaultEngine =
             options.adapter?.engine ?? options.adapters?.[0]?.engine ?? "chat";
         this.#acpBridge = options.acpBridge;
-        this.#transcripts = options.transcripts ?? new TranscriptStore({ store: options.store });
         this.#typingIntervalMs = options.typingIntervalMs ?? DEFAULT_TYPING_INTERVAL_MS;
         this.#ownerAdminCheckTtlMs =
             options.ownerAdminCheckTtlMs ?? DEFAULT_OWNER_ADMIN_CHECK_TTL_MS;
@@ -544,6 +527,7 @@ export default class ChatBridge {
                 );
                 return;
             case "room_message": {
+                const sessionKey = sessionNameForThread(event.threadId);
                 const slash = parseSlashCommand(event.rawText, this.#botHandleLower);
                 if (
                     slash !== null &&
@@ -551,7 +535,6 @@ export default class ChatBridge {
                         slash.command === "status" ||
                         slash.command === "help")
                 ) {
-                    const sessionKey = sessionNameForThread(event.threadId);
                     this.#enqueue(
                         `room:${event.room.engine}:${event.room.roomId}:${sessionKey}`,
                         "room-command",
@@ -560,22 +543,10 @@ export default class ChatBridge {
                     return;
                 }
 
-                // Spool every room message synchronously with zero daemon wakes.
-                const spooled = await this.#hooverRoomMessage(event);
-                if (spooled === null) {
-                    return;
-                }
-                if (!event.isMention && !event.isReplyToBot && !event.isCommand) {
-                    return;
-                }
-                if (!(await this.#canWakeRoom(spooled.workspace, event.sender))) {
-                    return;
-                }
-                const sessionKey = sessionNameForThread(event.threadId);
                 this.#enqueue(
                     `room:${event.room.engine}:${event.room.roomId}:${sessionKey}`,
-                    "room-wake",
-                    () => this.#dispatchRoomWake(spooled.workspace, event, spooled.hoovered),
+                    "room-message",
+                    () => this.#onRoomMessage(event),
                 );
                 return;
             }
@@ -607,8 +578,12 @@ export default class ChatBridge {
         const deleted = await this.#store.deleteWorkspaceByOwnerAndId(
             event.ownerId,
             event.workspaceId,
+            event.daemonWorkspaceId,
         );
         await this.#store.clearDmPreferenceForWorkspace(event.ownerId, event.workspaceId);
+        if (deleted !== null && deleted.workspaceId !== event.workspaceId) {
+            await this.#store.clearDmPreferenceForWorkspace(event.ownerId, deleted.workspaceId);
+        }
         if (deleted !== null && deleted.kind === "group" && deleted.active && deleted.roomId !== null) {
             const adapter = this.#adapterFor(deleted.engine);
             await adapter
@@ -618,6 +593,23 @@ export default class ChatBridge {
                 )
                 .catch(() => undefined);
         }
+    }
+
+    async handleWorkspaceRenamed(event: WorkspaceRenamedEvent): Promise<void> {
+        if (event.previousName !== null) {
+            const typingPrefix = `${event.ownerId}:${event.previousName}:`;
+            for (const key of [...this.#typingHandles.keys()]) {
+                if (key.startsWith(typingPrefix)) {
+                    this.#stopTyping(key);
+                }
+            }
+        }
+        await this.#store.renameWorkspace?.(
+            event.ownerId,
+            event.daemonWorkspaceId,
+            event.previousName,
+            event.newName,
+        );
     }
 
     async deliverProposal(proposal: AgentProposalRequest): Promise<void> {
@@ -1000,33 +992,28 @@ export default class ChatBridge {
             return;
         }
         const resolvedSession = isGroupSessionName(sessionName) ? sessionName : GROUP_SESSION_NAME;
-        await this.#transcripts.recordOutbound(
-            workspace.id,
-            {
-                messageId,
-                replyToMessageId,
-                dateSec,
-                sender: {
-                    engine: workspace.engine,
-                    userId: "bot",
-                    username: this.#botHandle,
-                    displayName: `@${this.#botHandle}`,
-                    isBot: true,
-                },
-                text: trimmed,
+        const line = formatTranscriptRecord({
+            messageId,
+            replyToMessageId,
+            dateSec,
+            sender: {
+                engine: workspace.engine,
+                userId: "bot",
+                username: this.#botHandle,
+                displayName: `@${this.#botHandle}`,
+                isBot: true,
             },
-            resolvedSession,
-        );
-        await this.#store.touchWorkspaceHoovered(workspace.id, Date.now());
+            text: trimmed,
+        });
 
         try {
             const service = await this.#backend.ensureService(
                 workspace.ownerId,
                 workspace.workspaceId,
             );
-            await this.#flushWorkspaceTranscript(workspace, service, resolvedSession);
+            await this.#appendPassiveStreamLine(workspace, service, resolvedSession, line);
         } catch (error) {
-            this.#onError?.("transcript-flush", error);
+            this.#onError?.("passive-stream-append", error);
         }
     }
 
@@ -1157,7 +1144,7 @@ export default class ChatBridge {
                 : `wake when mentioned (@${this.#botHandle}) or replied to`;
         return (
             `@${this.#botHandle} is linked to Plurnk workspace "${workspaceId}". ` +
-            `I remember room messages in the session transcript and ${wakeClause}.${bindHint}${webNote}`
+            `I record room messages in the room stream and ${wakeClause}.${bindHint}${webNote}`
         );
     }
 
@@ -1222,6 +1209,28 @@ export default class ChatBridge {
         if (workspace === null) return;
         if (event.title !== undefined) {
             await this.#store.upsertTopic(workspace.id, event.threadId, event.title, event.closed);
+            if (workspace.active && this.#acpBridge.setSessionTitle !== undefined) {
+                try {
+                    const service = await this.#backend.ensureService(
+                        workspace.ownerId,
+                        workspace.workspaceId,
+                    );
+                    await this.#acpBridge.setSessionTitle({
+                        ...this.#serviceTarget(workspace.ownerId, service),
+                        ...(service.workspacePath !== undefined
+                            ? { workspacePath: service.workspacePath }
+                            : {}),
+                        workspaceId: workspace.workspaceId,
+                        ...(workspace.daemonWorkspaceId !== null
+                            ? { daemonWorkspaceId: workspace.daemonWorkspaceId }
+                            : {}),
+                        sessionName: sessionNameForThread(event.threadId),
+                        title: event.title,
+                    });
+                } catch (error) {
+                    this.#onError?.("session-title", error);
+                }
+            }
         } else if (event.closed !== undefined) {
             await this.#store.updateTopicClosed(workspace.id, event.threadId, event.closed);
         }
@@ -1414,9 +1423,13 @@ export default class ChatBridge {
             await this.#store.detachRoomFromWorkspace(engine, roomId);
         }
 
+        const remote = await this.#discoverRemoteWorkspaces(ownerId);
+        const matchedRemote = remote.find((ws) => ws.name === workspaceId);
+
         await this.#store.upsertWorkspace({
             ownerId,
             workspaceId,
+            ...(matchedRemote !== undefined ? { daemonWorkspaceId: matchedRemote.id } : {}),
             label: roomTitle,
             kind: "group",
             engine,
@@ -1561,17 +1574,26 @@ export default class ChatBridge {
         return { attachments, notes };
     }
 
-    async #hooverRoomMessage(
+    async #onRoomMessage(
         event: Extract<ChatInboundEvent, { readonly kind: "room_message" }>,
-    ): Promise<{ readonly workspace: BoundWorkspace; readonly hoovered: HooverReceipt } | null> {
+    ): Promise<void> {
+        const slash = parseSlashCommand(event.rawText, this.#botHandleLower);
+        if (
+            slash !== null &&
+            (slash.command === "bind" || slash.command === "status" || slash.command === "help")
+        ) {
+            await this.#onRoomCommand(event, slash.command, slash.args);
+            return;
+        }
+
         const workspace = await this.#store.getWorkspaceByRoom(
             event.room.engine,
             event.room.roomId,
         );
-        if (workspace === null || !workspace.active) return null;
+        if (workspace === null || !workspace.active) return;
         if (this.#isDisallowedPublicRoom(event.room)) {
             await this.#pauseRoomForPublicVisibility(event.room);
-            return null;
+            return;
         }
 
         const sessionName = sessionNameForThread(event.threadId);
@@ -1598,51 +1620,45 @@ export default class ChatBridge {
             ).catch(() => undefined);
         }
 
-        const hoovered = await this.#transcripts.hoover(
-            workspace.id,
-            {
-                messageId: event.messageId,
-                replyToMessageId: event.replyToMessageId,
-                dateSec: event.dateSec,
-                sender: event.sender,
-                text: event.rawText,
-                ...(transcriptMedia.length > 0 ? { media: transcriptMedia } : {}),
-            },
-            sessionName,
-        );
-        await this.#store.touchWorkspaceHoovered(workspace.id, Date.now());
-        return { workspace, hoovered };
-    }
+        const line = formatTranscriptRecord({
+            messageId: event.messageId,
+            replyToMessageId: event.replyToMessageId,
+            dateSec: event.dateSec,
+            sender: event.sender,
+            text: event.rawText,
+            ...(transcriptMedia.length > 0 ? { media: transcriptMedia } : {}),
+        });
 
-    async #onRoomMessage(
-        event: Extract<ChatInboundEvent, { readonly kind: "room_message" }>,
-    ): Promise<void> {
-        const slash = parseSlashCommand(event.rawText, this.#botHandleLower);
-        if (
-            slash !== null &&
-            (slash.command === "bind" || slash.command === "status" || slash.command === "help")
-        ) {
-            await this.#onRoomCommand(event, slash.command, slash.args);
-            return;
+        // Ordinary untagged chatter streams directly into plurnk-service Passive Streams over ?passive=1
+        // with zero LLM inference and without breaking daemon quiescence.
+        const shouldWake =
+            (event.isMention || event.isReplyToBot || event.isCommand) &&
+            (await this.#canWakeRoom(workspace, event.sender));
+
+        let cachedService: ResolvedPlurnkService | null = null;
+        try {
+            cachedService = await this.#backend.ensureService(
+                workspace.ownerId,
+                workspace.workspaceId,
+            );
+            await this.#appendPassiveStreamLine(workspace, cachedService, sessionName, line);
+        } catch (error) {
+            this.#onError?.("passive-stream-append", error);
+            if (!shouldWake) {
+                return;
+            }
         }
 
-        const spooled = await this.#hooverRoomMessage(event);
-        if (spooled === null) return;
-
-        // Ordinary untagged chatter is spooled with zero daemon wakes or LLM inference.
-        if (!event.isMention && !event.isReplyToBot && !event.isCommand) {
+        if (!shouldWake) {
             return;
         }
-        if (!(await this.#canWakeRoom(spooled.workspace, event.sender))) {
-            return;
-        }
-        await this.#dispatchRoomWake(spooled.workspace, event, spooled.hoovered);
+        await this.#dispatchRoomWake(workspace, event, cachedService);
     }
 
     async #dispatchRoomWake(
         initialWorkspace: BoundWorkspace,
         event: Extract<ChatInboundEvent, { readonly kind: "room_message" }>,
-        hoovered: HooverReceipt,
+        existingService: ResolvedPlurnkService | null = null,
     ): Promise<void> {
         const adapter = this.#adapterFor(event.room.engine);
         const latest = await this.#store.getWorkspaceByOwnerAndId(
@@ -1689,9 +1705,11 @@ export default class ChatBridge {
             void adapter.react(event.room.roomId, event.messageId, "👀").catch(() => undefined);
         }
 
-        let service;
+        let service: ResolvedPlurnkService;
         try {
-            service = await this.#backend.ensureService(workspace.ownerId, workspace.workspaceId);
+            service =
+                existingService ??
+                (await this.#backend.ensureService(workspace.ownerId, workspace.workspaceId));
         } catch (error) {
             this.#stopTyping(typingKey);
             this.#onError?.("room-service", error);
@@ -1706,13 +1724,6 @@ export default class ChatBridge {
                 )
                 .catch(() => undefined);
             return;
-        }
-
-        let flushSummary: TranscriptFlushSummary = { flushedCount: 0, days: [] };
-        try {
-            flushSummary = await this.#flushWorkspaceTranscript(workspace, service, sessionName);
-        } catch (error) {
-            this.#onError?.("transcript-flush", error);
         }
 
         let topicTitle = event.topicTitle;
@@ -1750,57 +1761,64 @@ export default class ChatBridge {
                 formatReplyProvenance(event.replyToMessageId, event.replyToSender ?? null),
             );
         }
-        const untaggedCount = Math.max(0, flushSummary.flushedCount - 1);
-        if (untaggedCount > 0 && flushSummary.days.length > 1) {
-            const noun = untaggedCount === 1 ? "message" : "messages";
-            const spans = flushSummary.days.map((d) => `${d.entryUri} (+${d.count})`).join(", ");
-            promptParts.push(
-                `Transcript: ${hoovered.entryUri} (${untaggedCount} new ${noun} since last turn across ${spans})`,
-            );
-        } else if (untaggedCount > 0) {
-            const noun = untaggedCount === 1 ? "message" : "messages";
-            promptParts.push(
-                `Transcript: ${hoovered.entryUri} (${untaggedCount} new ${noun} since last turn; read tail with range "-${flushSummary.flushedCount},-1")`,
-            );
-        } else {
-            promptParts.push(`Transcript: ${hoovered.entryUri}`);
-        }
         if (notes.length > 0) {
-            promptParts.push("", ...notes);
+            if (promptParts.length > 0) promptParts.push("");
+            promptParts.push(...notes);
         }
         const userBody = event.promptText.length > 0 ? event.promptText : event.rawText;
         if (userBody.length > 0) {
-            promptParts.push("", userBody);
+            if (promptParts.length > 0) promptParts.push("");
+            promptParts.push(userBody);
         } else if (attachments.length > 0 && notes.length === 0) {
-            promptParts.push("", `User attached ${attachments.map((a) => a.name).join(", ")}.`);
+            if (promptParts.length > 0) promptParts.push("");
+            promptParts.push(`User attached ${attachments.map((a) => a.name).join(", ")}.`);
         }
 
         const proposalPolicy = this.#resolveProposalPolicy(workspace);
         try {
-            await this.#acpBridge.promptSession({
-                ownerId: workspace.ownerId,
-                origin: service.origin,
-                ...(service.getAuthToken !== undefined
-                    ? { getAuthToken: service.getAuthToken }
-                    : {}),
+            const receipt = await this.#acpBridge.promptSession({
+                ...this.#serviceTarget(workspace.ownerId, service),
                 ...(service.workspacePath !== undefined
                     ? { workspacePath: service.workspacePath }
                     : {}),
                 workspaceId: workspace.workspaceId,
+                ...(workspace.daemonWorkspaceId !== null
+                    ? { daemonWorkspaceId: workspace.daemonWorkspaceId }
+                    : {}),
                 sessionName,
                 actor: formatChatActor(event.sender),
                 text: promptParts.join("\n"),
                 ...(attachments.length > 0 ? { attachments } : {}),
                 ...(proposalPolicy !== undefined ? { proposalPolicy } : {}),
                 interactive: false,
-                messageId: buildPromptMessageId(
-                    "chat",
-                    event.room.engine,
-                    event.room.roomId,
-                    event.messageId,
-                ),
-                replyToMessageId: event.messageId,
+                messageId: event.messageId,
             });
+            if (
+                receipt.daemonWorkspaceId > 0 &&
+                workspace.daemonWorkspaceId !== receipt.daemonWorkspaceId
+            ) {
+                await this.#store
+                    .setWorkspaceDaemonId?.(workspace.id, receipt.daemonWorkspaceId)
+                    .catch(() => undefined);
+            }
+            if (
+                event.threadId !== null &&
+                topicTitle !== null &&
+                this.#acpBridge.setSessionTitle !== undefined
+            ) {
+                await this.#acpBridge
+                    .setSessionTitle({
+                        ...this.#serviceTarget(workspace.ownerId, service),
+                        ...(service.workspacePath !== undefined
+                            ? { workspacePath: service.workspacePath }
+                            : {}),
+                        workspaceId: workspace.workspaceId,
+                        daemonWorkspaceId: receipt.daemonWorkspaceId,
+                        sessionName,
+                        title: topicTitle,
+                    })
+                    .catch(() => undefined);
+            }
         } catch (error) {
             this.#stopTyping(typingKey);
             this.#onError?.("room-prompt", error);
@@ -2152,7 +2170,7 @@ export default class ChatBridge {
                 });
                 return;
             }
-            if (!SESSION_NAME_PATTERN.test(sessionName)) {
+            if (!SESSION_NAME.test(sessionName)) {
                 await adapter.answerInteraction?.(event.interactionId, {
                     text: "Invalid session name.",
                     showAlert: true,
@@ -2277,10 +2295,10 @@ export default class ChatBridge {
 
         if (slash !== null && slash.command === "session") {
             const targetSession = slash.args.split(/\s+/u)[0] ?? "";
-            if (!SESSION_NAME_PATTERN.test(targetSession)) {
+            if (!SESSION_NAME.test(targetSession)) {
                 await adapter?.sendMessage(
                     event.roomId,
-                    "Usage: /session <name> (letters, digits, '.', '_' or '-', max 64 chars).",
+                    "Usage: /session <name> (starts with letter/digit; letters, digits, '_' or '-', max 63 chars).",
                     { replyToMessageId: event.messageId },
                 );
                 return;
@@ -2341,30 +2359,40 @@ export default class ChatBridge {
                 });
                 return;
             }
+            let createdDaemonWorkspaceId: number | null = null;
             if (
                 this.#backend.discoverRemoteWorkspaces === true &&
                 this.#acpBridge.createWorkspace !== undefined
             ) {
                 try {
                     const service = await this.#backend.ensureService(ownerId, rawId);
-                    await this.#acpBridge.createWorkspace({
-                        ownerId,
-                        origin: service.origin,
-                        ...(service.getAuthToken !== undefined
-                            ? { getAuthToken: service.getAuthToken }
-                            : {}),
+                    const remote = await this.#acpBridge.createWorkspace({
+                        ...this.#serviceTarget(ownerId, service),
                         name: rawId,
                         ...(service.workspacePath !== undefined
                             ? { projectRoot: service.workspacePath }
                             : {}),
                     });
+                    createdDaemonWorkspaceId = remote.id;
                 } catch (error) {
                     this.#onError?.("workspace-create", error);
+                    await adapter?.sendMessage(
+                        event.roomId,
+                        this.#formatUserFailure(
+                            error,
+                            `Could not create workspace "${rawId}" on Plurnk right now.`,
+                        ),
+                        { replyToMessageId: event.messageId },
+                    );
+                    return;
                 }
             }
             const created = await this.#store.upsertWorkspace({
                 ownerId,
                 workspaceId: rawId,
+                ...(createdDaemonWorkspaceId !== null
+                    ? { daemonWorkspaceId: createdDaemonWorkspaceId }
+                    : {}),
                 label: label.slice(0, 160),
                 kind: "personal",
                 engine: event.engine,
@@ -2517,25 +2545,31 @@ export default class ChatBridge {
 
         const proposalPolicy = this.#resolveProposalPolicy(active);
         try {
-            await this.#acpBridge.promptSession({
-                ownerId,
-                origin: service.origin,
-                ...(service.getAuthToken !== undefined
-                    ? { getAuthToken: service.getAuthToken }
-                    : {}),
+            const receipt = await this.#acpBridge.promptSession({
+                ...this.#serviceTarget(ownerId, service),
                 ...(service.workspacePath !== undefined
                     ? { workspacePath: service.workspacePath }
                     : {}),
                 workspaceId: active.workspaceId,
+                ...(active.daemonWorkspaceId !== null
+                    ? { daemonWorkspaceId: active.daemonWorkspaceId }
+                    : {}),
                 sessionName: activeSession,
                 actor: formatChatActor(event.sender),
                 text: dmPromptText,
                 ...(attachments.length > 0 ? { attachments } : {}),
                 ...(proposalPolicy !== undefined ? { proposalPolicy } : {}),
                 interactive: true,
-                messageId: buildPromptMessageId("dm", event.engine, event.roomId, event.messageId),
-                replyToMessageId: event.messageId,
+                messageId: event.messageId,
             });
+            if (
+                receipt.daemonWorkspaceId > 0 &&
+                active.daemonWorkspaceId !== receipt.daemonWorkspaceId
+            ) {
+                await this.#store
+                    .setWorkspaceDaemonId?.(active.id, receipt.daemonWorkspaceId)
+                    .catch(() => undefined);
+            }
         } catch (error) {
             this.#stopTyping(dmTypingKey);
             this.#onError?.("dm-prompt", error);
@@ -2552,12 +2586,26 @@ export default class ChatBridge {
         }
     }
 
+    #serviceTarget(ownerId: string, service: ResolvedPlurnkService): PlurnkTargetCoords {
+        return {
+            ownerId,
+            origin: service.origin,
+            ...(service.socketPath !== undefined ? { socketPath: service.socketPath } : {}),
+            ...(service.fetchImpl !== undefined ? { fetchImpl: service.fetchImpl } : {}),
+            ...(service.getAuthToken !== undefined ? { getAuthToken: service.getAuthToken } : {}),
+        };
+    }
+
     #validateWorkspaceId(workspaceId: string): string | null {
         if (this.#backend.validateWorkspaceId !== undefined) {
             return this.#backend.validateWorkspaceId(workspaceId);
         }
+        const validated = validateWorkspaceName(workspaceId, "workspace");
+        if (!validated.ok) {
+            return `${validated.detail} ${validated.recovery}`;
+        }
         if (!isValidWorkspaceId(workspaceId)) {
-            return "Workspace IDs must start with a letter/digit and use only letters, digits, '.', '_' or '-' (max 63 chars).";
+            return "Workspace names must be at most 255 characters.";
         }
         return null;
     }
@@ -2571,13 +2619,7 @@ export default class ChatBridge {
         }
         try {
             const service = await this.#backend.ensureService(ownerId);
-            return await this.#acpBridge.listWorkspaces({
-                ownerId,
-                origin: service.origin,
-                ...(service.getAuthToken !== undefined
-                    ? { getAuthToken: service.getAuthToken }
-                    : {}),
-            });
+            return await this.#acpBridge.listWorkspaces(this.#serviceTarget(ownerId, service));
         } catch (error) {
             this.#onError?.("workspace-list", error);
             return [];
@@ -2627,6 +2669,7 @@ export default class ChatBridge {
         const created = await this.#store.upsertWorkspace({
             ownerId,
             workspaceId: matched.name,
+            daemonWorkspaceId: matched.id,
             label: (matched.projectLabel ?? matched.name).slice(0, 160),
             kind: "personal",
             engine,
@@ -2661,6 +2704,7 @@ export default class ChatBridge {
             const bound = await this.#store.upsertWorkspace({
                 ownerId,
                 workspaceId: first.name,
+                daemonWorkspaceId: first.id,
                 label: (first.projectLabel ?? first.name).slice(0, 160),
                 kind: "personal",
                 engine,
@@ -2695,15 +2739,11 @@ export default class ChatBridge {
             try {
                 const service = await this.#backend.ensureService(ownerId, workspaceId);
                 const listed = await this.#acpBridge.listSessions({
-                    ownerId,
-                    origin: service.origin,
-                    ...(service.getAuthToken !== undefined
-                        ? { getAuthToken: service.getAuthToken }
-                        : {}),
+                    ...this.#serviceTarget(ownerId, service),
                     workspaceId,
                 });
                 for (const item of listed) {
-                    if (SESSION_NAME_PATTERN.test(item.name)) {
+                    if (SESSION_NAME.test(item.name)) {
                         names.add(item.name);
                     }
                 }
@@ -2714,35 +2754,26 @@ export default class ChatBridge {
         return [...names];
     }
 
-    async #flushWorkspaceTranscript(
+    async #appendPassiveStreamLine(
         workspace: BoundWorkspace,
-        service: {
-            readonly origin: string;
-            readonly workspacePath?: string;
-            readonly getAuthToken?: () => Promise<string | null>;
-        },
-        sessionName: string = GROUP_SESSION_NAME,
-    ): Promise<TranscriptFlushSummary> {
-        return await this.#transcripts.flush(
-            workspace.id,
-            async ({ entryUri, text }) => {
-                await this.#acpBridge.appendSessionEntry({
-                    ownerId: workspace.ownerId,
-                    origin: service.origin,
-                    ...(service.getAuthToken !== undefined
-                        ? { getAuthToken: service.getAuthToken }
-                        : {}),
-                    ...(service.workspacePath !== undefined
-                        ? { workspacePath: service.workspacePath }
-                        : {}),
-                    workspaceId: workspace.workspaceId,
-                    sessionName,
-                    entryUri,
-                    text,
-                });
-            },
-            sessionName,
-        );
+        service: ResolvedPlurnkService,
+        sessionName: string,
+        line: string,
+    ): Promise<void> {
+        await this.#acpBridge.appendPassiveStream({
+            ...this.#serviceTarget(workspace.ownerId, service),
+            ...(service.workspacePath !== undefined
+                ? { workspacePath: service.workspacePath }
+                : {}),
+            workspaceId: workspace.workspaceId,
+            ...(workspace.daemonWorkspaceId !== null
+                ? { daemonWorkspaceId: workspace.daemonWorkspaceId }
+                : {}),
+            target: passiveStreamUri(workspace.engine, sessionName),
+            content: `${line}\n`,
+            mimetype: "application/jsonl",
+            mode: "append",
+        });
     }
 
     async #resolveDeliveryTarget(
@@ -2967,6 +2998,16 @@ export default class ChatBridge {
         ) {
             return error.message.trim();
         }
+        const problem = Problems.fromError(error);
+        if (problem !== null) {
+            if (problem.status === 507) {
+                return "Storage quota reached. Run /storage reclaim in DM, ask me to clean up old sessions/workspaces, or open Settings in Web.";
+            }
+            const summary = formatProblemSummary(problem);
+            if (summary.length > 0) {
+                return summary;
+            }
+        }
         const text = error instanceof Error ? error.message : String(error);
         if (/quota-exceeded|insufficient storage|\b507\b/iu.test(text)) {
             return "Storage quota reached. Run /storage reclaim in DM, ask me to clean up old sessions/workspaces, or open Settings in Web.";
@@ -3011,11 +3052,7 @@ export default class ChatBridge {
             );
             return;
         }
-        const target = {
-            ownerId,
-            origin: service.origin,
-            ...(service.getAuthToken !== undefined ? { getAuthToken: service.getAuthToken } : {}),
-        };
+        const target = this.#serviceTarget(ownerId, service);
         if (sub === "reclaim") {
             if (this.#acpBridge.reclaimStorage === undefined) {
                 await adapter?.sendMessage(

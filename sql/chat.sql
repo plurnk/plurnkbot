@@ -2,6 +2,7 @@
 INSERT INTO workspaces (
     owner_id,
     workspace_id,
+    daemon_workspace_id,
     label,
     kind,
     engine,
@@ -11,6 +12,7 @@ INSERT INTO workspaces (
 VALUES (
     $ownerId,
     $workspaceId,
+    $daemonWorkspaceId,
     $label,
     $kind,
     $engine,
@@ -18,6 +20,7 @@ VALUES (
     $active
 )
 ON CONFLICT(owner_id, workspace_id) DO UPDATE SET
+    daemon_workspace_id = COALESCE(excluded.daemon_workspace_id, workspaces.daemon_workspace_id),
     label = excluded.label,
     kind = excluded.kind,
     engine = excluded.engine,
@@ -28,24 +31,24 @@ RETURNING
     id,
     owner_id,
     workspace_id,
+    daemon_workspace_id,
     label,
     kind,
     engine,
     room_id,
-    active,
-    last_hoovered_at;
+    active;
 
 -- PREP: getWorkspaceByRoom
 SELECT
     id,
     owner_id,
     workspace_id,
+    daemon_workspace_id,
     label,
     kind,
     engine,
     room_id,
-    active,
-    last_hoovered_at
+    active
 FROM workspaces
 WHERE engine = $engine
   AND room_id = $roomId;
@@ -55,30 +58,89 @@ SELECT
     id,
     owner_id,
     workspace_id,
+    daemon_workspace_id,
     label,
     kind,
     engine,
     room_id,
-    active,
-    last_hoovered_at
+    active
 FROM workspaces
 WHERE owner_id = $ownerId
   AND workspace_id = $workspaceId;
+
+-- PREP: getWorkspaceByOwnerAndDaemonId
+SELECT
+    id,
+    owner_id,
+    workspace_id,
+    daemon_workspace_id,
+    label,
+    kind,
+    engine,
+    room_id,
+    active
+FROM workspaces
+WHERE owner_id = $ownerId
+  AND daemon_workspace_id = $daemonWorkspaceId;
 
 -- PREP: listWorkspacesByOwner
 SELECT
     id,
     owner_id,
     workspace_id,
+    daemon_workspace_id,
     label,
     kind,
     engine,
     room_id,
-    active,
-    last_hoovered_at
+    active
 FROM workspaces
 WHERE owner_id = $ownerId
 ORDER BY active DESC, kind ASC, id ASC;
+
+-- PREP: setWorkspaceDaemonId
+UPDATE workspaces
+SET
+    daemon_workspace_id = $daemonWorkspaceId,
+    updated_at = datetime('now')
+WHERE id = $id;
+
+-- PREP: renameWorkspaceByDaemonId
+UPDATE workspaces
+SET
+    workspace_id = $newName,
+    updated_at = datetime('now')
+WHERE owner_id = $ownerId
+  AND daemon_workspace_id = $daemonWorkspaceId
+RETURNING
+    id,
+    owner_id,
+    workspace_id,
+    daemon_workspace_id,
+    label,
+    kind,
+    engine,
+    room_id,
+    active;
+
+-- PREP: renameWorkspaceByName
+UPDATE workspaces
+SET
+    workspace_id = $newName,
+    daemon_workspace_id = COALESCE($daemonWorkspaceId, daemon_workspace_id),
+    updated_at = datetime('now')
+WHERE owner_id = $ownerId
+  AND workspace_id = $oldName
+RETURNING
+    id,
+    owner_id,
+    workspace_id,
+    daemon_workspace_id,
+    label,
+    kind,
+    engine,
+    room_id,
+    active;
 
 -- PREP: deactivateWorkspaceByRoom
 UPDATE workspaces
@@ -91,12 +153,12 @@ RETURNING
     id,
     owner_id,
     workspace_id,
+    daemon_workspace_id,
     label,
     kind,
     engine,
     room_id,
-    active,
-    last_hoovered_at;
+    active;
 
 -- PREP: detachRoomFromWorkspace
 UPDATE workspaces
@@ -118,12 +180,12 @@ RETURNING
     id,
     owner_id,
     workspace_id,
+    daemon_workspace_id,
     label,
     kind,
     engine,
     room_id,
-    active,
-    last_hoovered_at;
+    active;
 
 -- PREP: deleteWorkspaceByOwnerAndId
 DELETE FROM workspaces
@@ -133,24 +195,48 @@ RETURNING
     id,
     owner_id,
     workspace_id,
+    daemon_workspace_id,
     label,
     kind,
     engine,
     room_id,
-    active,
-    last_hoovered_at;
+    active;
 
--- PREP: touchWorkspaceHoovered
-UPDATE workspaces
-SET
-    last_hoovered_at = $hooveredAt,
-    updated_at = datetime('now')
-WHERE id = $id;
+-- PREP: deleteWorkspaceByOwnerAndDaemonId
+DELETE FROM workspaces
+WHERE owner_id = $ownerId
+  AND daemon_workspace_id = $daemonWorkspaceId
+RETURNING
+    id,
+    owner_id,
+    workspace_id,
+    daemon_workspace_id,
+    label,
+    kind,
+    engine,
+    room_id,
+    active;
+
+-- PREP: deleteWorkspacesByOwner
+DELETE FROM workspaces
+WHERE owner_id = $ownerId;
 
 -- PREP: clearDmPreferenceForWorkspace
 DELETE FROM dm_preferences
 WHERE owner_id = $ownerId
   AND active_workspace_id = $workspaceId;
+
+-- PREP: renameDmPreferenceWorkspace
+UPDATE dm_preferences
+SET
+    active_workspace_id = $newName,
+    updated_at = datetime('now')
+WHERE owner_id = $ownerId
+  AND active_workspace_id = $oldName;
+
+-- PREP: deleteDmPreferenceByOwner
+DELETE FROM dm_preferences
+WHERE owner_id = $ownerId;
 
 -- PREP: setDmActiveWorkspace
 INSERT INTO dm_preferences (
@@ -194,66 +280,6 @@ SELECT
     active_session_name
 FROM dm_preferences
 WHERE owner_id = $ownerId;
-
--- PREP: insertTranscriptSpool
-INSERT INTO transcript_spool (
-    workspace_id,
-    session_name,
-    day,
-    line
-)
-VALUES (
-    $workspaceId,
-    $sessionName,
-    $day,
-    $line
-)
-RETURNING
-    id,
-    session_name,
-    day,
-    line;
-
--- PREP: listTranscriptSpool
-SELECT
-    id,
-    session_name,
-    day,
-    line
-FROM transcript_spool
-WHERE workspace_id = $workspaceId
-  AND session_name = $sessionName
-ORDER BY id ASC;
-
--- PREP: listAllTranscriptSpool
-SELECT
-    id,
-    session_name,
-    day,
-    line
-FROM transcript_spool
-WHERE workspace_id = $workspaceId
-ORDER BY id ASC;
-
--- PREP: deleteTranscriptSpoolUpTo
-DELETE FROM transcript_spool
-WHERE workspace_id = $workspaceId
-  AND session_name = $sessionName
-  AND day = $day
-  AND id <= $maxId;
-
--- PREP: trimTranscriptSpool
-DELETE FROM transcript_spool
-WHERE workspace_id = $workspaceId
-  AND session_name = $sessionName
-  AND id NOT IN (
-      SELECT id
-      FROM transcript_spool
-      WHERE workspace_id = $workspaceId
-        AND session_name = $sessionName
-      ORDER BY id DESC
-      LIMIT $maxRows
-  );
 
 -- PREP: upsertChatTopic
 INSERT INTO chat_topics (

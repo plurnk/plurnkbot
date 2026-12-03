@@ -1,6 +1,6 @@
 // {§plurnkbot-chat-bridge} {§plurnkbot-backend-seam}
 // Engine-neutral storage seam for workspace bindings, DM preferences, thread topics,
-// transcript spools, lazy media index, and event deduplication, plus the built-in SqlRite store.
+// lazy media index, and event deduplication, plus the built-in composable SqlRite store.
 import { mkdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,17 +13,18 @@ export interface BoundWorkspace {
     readonly id: number;
     readonly ownerId: string;
     readonly workspaceId: string;
+    readonly daemonWorkspaceId: number | null;
     readonly label: string;
     readonly kind: WorkspaceKind;
     readonly engine: ChatEngine;
     readonly roomId: string | null;
     readonly active: boolean;
-    readonly lastHooveredAt: number | null;
 }
 
 export interface UpsertBoundWorkspaceInput {
     readonly ownerId: string;
     readonly workspaceId: string;
+    readonly daemonWorkspaceId?: number | null;
     readonly label: string;
     readonly kind: WorkspaceKind;
     readonly engine: ChatEngine;
@@ -42,13 +43,6 @@ export interface ChatTopicRecord {
     readonly threadId: string;
     readonly title: string;
     readonly closed: boolean;
-}
-
-export interface TranscriptSpoolRow {
-    readonly id: number;
-    readonly sessionName: string;
-    readonly day: string;
-    readonly line: string;
 }
 
 export interface ChatMediaRecord {
@@ -79,6 +73,13 @@ export interface ChatStateStore {
     ): Promise<BoundWorkspace | null>;
     listWorkspacesByOwner(ownerId: string): Promise<readonly BoundWorkspace[]>;
     upsertWorkspace(input: UpsertBoundWorkspaceInput): Promise<BoundWorkspace>;
+    setWorkspaceDaemonId?(bindingId: number, daemonWorkspaceId: number): Promise<void>;
+    renameWorkspace?(
+        ownerId: string,
+        daemonWorkspaceId: number | null,
+        oldName: string | null,
+        newName: string,
+    ): Promise<BoundWorkspace | null>;
     deactivateWorkspaceByRoom(
         engine: ChatEngine,
         roomId: string,
@@ -92,8 +93,9 @@ export interface ChatStateStore {
     deleteWorkspaceByOwnerAndId(
         ownerId: string,
         workspaceId: string,
+        daemonWorkspaceId?: number,
     ): Promise<BoundWorkspace | null>;
-    touchWorkspaceHoovered(bindingId: number, hooveredAt: number): Promise<void>;
+    deleteOwnerState?(ownerId: string): Promise<void>;
 
     getDmPreference(ownerId: string): Promise<DmPreferenceRecord | null>;
     setDmActiveWorkspace(ownerId: string, workspaceId: string): Promise<void>;
@@ -113,25 +115,6 @@ export interface ChatStateStore {
     ): Promise<ChatTopicRecord | null>;
     getTopic(bindingId: number, threadId: string): Promise<ChatTopicRecord | null>;
 
-    appendTranscriptSpool(
-        bindingId: number,
-        sessionName: string,
-        day: string,
-        line: string,
-    ): Promise<TranscriptSpoolRow>;
-    listTranscriptSpool(
-        bindingId: number,
-        sessionName: string,
-    ): Promise<readonly TranscriptSpoolRow[]>;
-    listAllTranscriptSpool?(bindingId: number): Promise<readonly TranscriptSpoolRow[]>;
-    deleteTranscriptSpoolUpTo(
-        bindingId: number,
-        sessionName: string,
-        day: string,
-        maxId: number,
-    ): Promise<void>;
-    trimTranscriptSpool(bindingId: number, sessionName: string, maxRows: number): Promise<void>;
-
     upsertChatMedia?(record: ChatMediaRecord): Promise<ChatMediaRecord>;
     getChatMedia?(bindingId: number, messageId: string): Promise<ChatMediaRecord | null>;
     listChatMedia?(bindingId: number, limit?: number): Promise<readonly ChatMediaRecord[]>;
@@ -144,12 +127,12 @@ interface RawWorkspaceRow {
     readonly id: number;
     readonly owner_id: string;
     readonly workspace_id: string;
+    readonly daemon_workspace_id: number | null;
     readonly label: string;
     readonly kind: string;
     readonly engine: string;
     readonly room_id: string | null;
     readonly active: number;
-    readonly last_hoovered_at: number | null;
 }
 
 interface RawDmPreferenceRow {
@@ -163,13 +146,6 @@ interface RawTopicRow {
     readonly thread_id: string;
     readonly title: string;
     readonly closed: number;
-}
-
-interface RawSpoolRow {
-    readonly id: number;
-    readonly session_name: string;
-    readonly day: string;
-    readonly line: string;
 }
 
 interface RawMediaRow {
@@ -190,12 +166,12 @@ function mapWorkspaceRow(row: RawWorkspaceRow): BoundWorkspace {
         id: row.id,
         ownerId: row.owner_id,
         workspaceId: row.workspace_id,
+        daemonWorkspaceId: row.daemon_workspace_id,
         label: row.label,
         kind: row.kind as WorkspaceKind,
         engine: row.engine,
         roomId: row.room_id,
         active: row.active === 1,
-        lastHooveredAt: row.last_hoovered_at,
     };
 }
 
@@ -304,6 +280,7 @@ export class SqliteChatStateStore implements ChatStateStore {
         const row = await this.#db.upsertWorkspace.get<RawWorkspaceRow>({
             ownerId: input.ownerId,
             workspaceId: input.workspaceId,
+            daemonWorkspaceId: input.daemonWorkspaceId ?? null,
             label: input.label,
             kind: input.kind,
             engine: input.engine,
@@ -316,6 +293,49 @@ export class SqliteChatStateStore implements ChatStateStore {
             );
         }
         return mapWorkspaceRow(row);
+    }
+
+    async setWorkspaceDaemonId(bindingId: number, daemonWorkspaceId: number): Promise<void> {
+        await this.#db.setWorkspaceDaemonId.run({ id: bindingId, daemonWorkspaceId });
+    }
+
+    async renameWorkspace(
+        ownerId: string,
+        daemonWorkspaceId: number | null,
+        oldName: string | null,
+        newName: string,
+    ): Promise<BoundWorkspace | null> {
+        let existing: RawWorkspaceRow | undefined;
+        if (daemonWorkspaceId !== null) {
+            existing = await this.#db.getWorkspaceByOwnerAndDaemonId.get<RawWorkspaceRow>({
+                ownerId,
+                daemonWorkspaceId,
+            });
+        }
+        const effectiveOldName = existing?.workspace_id ?? oldName;
+        let updated: RawWorkspaceRow | undefined;
+        if (existing !== undefined && daemonWorkspaceId !== null) {
+            updated = await this.#db.renameWorkspaceByDaemonId.get<RawWorkspaceRow>({
+                ownerId,
+                daemonWorkspaceId,
+                newName,
+            });
+        } else if (effectiveOldName !== null) {
+            updated = await this.#db.renameWorkspaceByName.get<RawWorkspaceRow>({
+                ownerId,
+                oldName: effectiveOldName,
+                newName,
+                daemonWorkspaceId,
+            });
+        }
+        if (effectiveOldName !== null && effectiveOldName !== newName) {
+            await this.#db.renameDmPreferenceWorkspace.run({
+                ownerId,
+                oldName: effectiveOldName,
+                newName,
+            });
+        }
+        return updated ? mapWorkspaceRow(updated) : null;
     }
 
     async deactivateWorkspaceByRoom(
@@ -349,7 +369,18 @@ export class SqliteChatStateStore implements ChatStateStore {
     async deleteWorkspaceByOwnerAndId(
         ownerId: string,
         workspaceId: string,
+        daemonWorkspaceId?: number,
     ): Promise<BoundWorkspace | null> {
+        if (daemonWorkspaceId !== undefined) {
+            const byDaemonId =
+                await this.#db.deleteWorkspaceByOwnerAndDaemonId.get<RawWorkspaceRow>({
+                    ownerId,
+                    daemonWorkspaceId,
+                });
+            if (byDaemonId) {
+                return mapWorkspaceRow(byDaemonId);
+            }
+        }
         const row = await this.#db.deleteWorkspaceByOwnerAndId.get<RawWorkspaceRow>({
             ownerId,
             workspaceId,
@@ -357,8 +388,9 @@ export class SqliteChatStateStore implements ChatStateStore {
         return row ? mapWorkspaceRow(row) : null;
     }
 
-    async touchWorkspaceHoovered(bindingId: number, hooveredAt: number): Promise<void> {
-        await this.#db.touchWorkspaceHoovered.run({ id: bindingId, hooveredAt });
+    async deleteOwnerState(ownerId: string): Promise<void> {
+        await this.#db.deleteDmPreferenceByOwner.run({ ownerId });
+        await this.#db.deleteWorkspacesByOwner.run({ ownerId });
     }
 
     async getDmPreference(ownerId: string): Promise<DmPreferenceRecord | null> {
@@ -434,83 +466,6 @@ export class SqliteChatStateStore implements ChatStateStore {
             threadId,
         });
         return row ? mapTopicRow(row) : null;
-    }
-
-    async appendTranscriptSpool(
-        bindingId: number,
-        sessionName: string,
-        day: string,
-        line: string,
-    ): Promise<TranscriptSpoolRow> {
-        const row = await this.#db.insertTranscriptSpool.get<RawSpoolRow>({
-            workspaceId: bindingId,
-            sessionName,
-            day,
-            line,
-        });
-        if (!row) {
-            throw new Error(`Failed to insert transcript spool row for workspace ${bindingId}.`);
-        }
-        return {
-            id: row.id,
-            sessionName: row.session_name,
-            day: row.day,
-            line: row.line,
-        };
-    }
-
-    async listTranscriptSpool(
-        bindingId: number,
-        sessionName: string,
-    ): Promise<readonly TranscriptSpoolRow[]> {
-        const rows = await this.#db.listTranscriptSpool.all<RawSpoolRow>({
-            workspaceId: bindingId,
-            sessionName,
-        });
-        return rows.map((row) => ({
-            id: row.id,
-            sessionName: row.session_name,
-            day: row.day,
-            line: row.line,
-        }));
-    }
-
-    async listAllTranscriptSpool(bindingId: number): Promise<readonly TranscriptSpoolRow[]> {
-        const rows = await this.#db.listAllTranscriptSpool.all<RawSpoolRow>({
-            workspaceId: bindingId,
-        });
-        return rows.map((row) => ({
-            id: row.id,
-            sessionName: row.session_name,
-            day: row.day,
-            line: row.line,
-        }));
-    }
-
-    async deleteTranscriptSpoolUpTo(
-        bindingId: number,
-        sessionName: string,
-        day: string,
-        maxId: number,
-    ): Promise<void> {
-        await this.#db.deleteTranscriptSpoolUpTo.run({
-            workspaceId: bindingId,
-            sessionName,
-            day,
-            maxId,
-        });
-    }
-
-    async trimTranscriptSpool(
-        bindingId: number,
-        sessionName: string,
-        maxRows: number,
-    ): Promise<void> {
-        await this.#db.trimTranscriptSpool.run({
-            workspaceId: bindingId,
-            sessionName,
-            maxRows,
-        });
     }
 
     async upsertChatMedia(record: ChatMediaRecord): Promise<ChatMediaRecord> {

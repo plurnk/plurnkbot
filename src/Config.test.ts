@@ -148,13 +148,16 @@ describe("{§plurnkbot-configuration} Configuration boundary", () => {
         assert.equal(inherited.groupProposals, "inherit");
     });
 
-    it("{§plurnkbot-configuration} validates workspace identifiers safely", () => {
+    it("{§plurnkbot-configuration} validates workspace identifiers safely using canonical plurnk-contracts rules", () => {
         assert.equal(isValidWorkspaceId("plurnkbot"), true);
         assert.equal(isValidWorkspaceId("plurnk.web"), true);
         assert.equal(isValidWorkspaceId("tg-100123"), true);
+        assert.equal(isValidWorkspaceId("team/backend"), true);
+        assert.equal(isValidWorkspaceId("foo..bar"), true);
         assert.equal(isValidWorkspaceId(""), false);
+        assert.equal(isValidWorkspaceId("12345"), false);
+        assert.equal(isValidWorkspaceId("."), false);
         assert.equal(isValidWorkspaceId(".."), false);
-        assert.equal(isValidWorkspaceId("foo..bar"), false);
-        assert.equal(isValidWorkspaceId("bad/path"), false);
+        assert.equal(isValidWorkspaceId("a/../b"), false);
     });
 });

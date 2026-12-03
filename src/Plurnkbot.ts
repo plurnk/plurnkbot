@@ -4,6 +4,7 @@
 // (long-polling default or HKDF-verified webhook ingress).
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { InFlightTracker, writeHttpProblem } from "@plurnk/plurnk-contracts/port";
 import { ConfigurationError } from "@plurnk/plurnk-meta";
 import TelegramAdapter from "./adapters/telegram/TelegramAdapter.ts";
 import TelegramClient, {
@@ -20,7 +21,6 @@ import ChatBridge, {
 import { SqliteChatStateStore, type ChatStateStore } from "./chat/ChatStateStore.ts";
 import PlurnkAcpBridge, { type AcpBridgePort } from "./chat/PlurnkAcpBridge.ts";
 import { SingleServiceBackend, type PlurnkBackend } from "./chat/PlurnkBackend.ts";
-import TranscriptStore from "./chat/TranscriptStore.ts";
 import type { PlurnkbotConfig } from "./Config.ts";
 import HttpError from "./HttpError.ts";
 import PlurnkbotMcpServer, { MCP_ENDPOINT_PATH } from "./mcp/PlurnkbotMcpServer.ts";
@@ -46,21 +46,15 @@ export interface PlurnkbotOptions {
     readonly adapter?: ChatAdapter;
     readonly telegram?: TelegramTransport;
     readonly acpBridge?: AcpBridgePort;
-    readonly transcripts?: TranscriptStore;
     readonly fetchImpl?: typeof globalThis.fetch;
     readonly onDiagnostic?: (event: DiagnosticEvent) => void;
 }
 
 function writeProblem(res: ServerResponse, error: HttpError): void {
-    const body = `${JSON.stringify(error.toProblem())}\n`;
-    res.writeHead(error.status, {
+    writeHttpProblem(res, error.toProblem(), {
+        "x-content-type-options": "nosniff",
         ...error.headers,
-        "Cache-Control": "no-store",
-        "Content-Length": String(Buffer.byteLength(body, "utf8")),
-        "Content-Type": "application/problem+json; charset=utf-8",
-        "X-Content-Type-Options": "nosniff",
     });
-    res.end(body);
 }
 
 function writeHealth(res: ServerResponse, ok: boolean): void {
@@ -82,7 +76,6 @@ export default class Plurnkbot {
     readonly #providedAdapter: ChatAdapter | undefined;
     readonly #providedTelegram: TelegramTransport | undefined;
     readonly #providedAcpBridge: AcpBridgePort | undefined;
-    readonly #providedTranscripts: TranscriptStore | undefined;
     readonly #fetchImpl: typeof globalThis.fetch | undefined;
     readonly #onDiagnostic: ((event: DiagnosticEvent) => void) | undefined;
 
@@ -98,7 +91,7 @@ export default class Plurnkbot {
     #httpUrl: string | null = null;
     #botHandle: string | null = null;
     #stopping = false;
-    #inFlightRequests = new Set<Promise<void>>();
+    readonly #inFlight = new InFlightTracker();
 
     constructor(options: PlurnkbotOptions) {
         this.#config = options.config;
@@ -107,7 +100,6 @@ export default class Plurnkbot {
         this.#providedAdapter = options.adapter;
         this.#providedTelegram = options.telegram;
         this.#providedAcpBridge = options.acpBridge;
-        this.#providedTranscripts = options.transcripts;
         this.#fetchImpl = options.fetchImpl;
         this.#onDiagnostic = options.onDiagnostic;
     }
@@ -224,6 +216,9 @@ export default class Plurnkbot {
                     onWorkspaceDeleted: async (event) => {
                         await this.#chatBridge?.handleWorkspaceDeleted(event);
                     },
+                    onWorkspaceRenamed: async (event) => {
+                        await this.#chatBridge?.handleWorkspaceRenamed(event);
+                    },
                     onError: (ownerId, stage, error) => {
                         this.#onDiagnostic?.({
                             level: "warn",
@@ -234,15 +229,12 @@ export default class Plurnkbot {
                 });
             this.#acpBridge = acpBridge;
 
-            const transcripts =
-                this.#providedTranscripts ?? new TranscriptStore({ store: this.#store });
             const chatBridge = new ChatBridge({
                 botHandle,
                 store: this.#store,
                 backend,
                 adapter,
                 acpBridge,
-                transcripts,
                 mcpAlias: this.#config.mcpEnabled ? this.#config.mcpAlias : null,
                 maxMediaBytes: this.#config.maxMediaBytes,
                 allowPublicGroups: this.#config.allowPublicGroups,
@@ -364,6 +356,10 @@ export default class Plurnkbot {
             if (this.#server !== null) {
                 await this.#closeHttpServer().catch(() => undefined);
             }
+            if (this.#mcpServer !== null) {
+                await this.#mcpServer.close().catch(() => undefined);
+                this.#mcpServer = null;
+            }
             if (this.#acpBridge !== null) {
                 await this.#acpBridge.stopAll().catch(() => undefined);
                 this.#acpBridge = null;
@@ -376,7 +372,6 @@ export default class Plurnkbot {
             this.#chatBridge = null;
             this.#adapter = null;
             this.#telegramAdapter = null;
-            this.#mcpServer = null;
             this.#botHandle = null;
             throw error;
         }
@@ -387,6 +382,10 @@ export default class Plurnkbot {
         if (this.#poller !== null) {
             await this.#poller.stop();
             this.#poller = null;
+        }
+        if (this.#mcpServer !== null) {
+            await this.#mcpServer.close();
+            this.#mcpServer = null;
         }
         if (this.#server !== null) {
             await this.#closeHttpServer();
@@ -406,7 +405,6 @@ export default class Plurnkbot {
         }
         this.#adapter = null;
         this.#telegramAdapter = null;
-        this.#mcpServer = null;
         this.#httpUrl = null;
         this.#botHandle = null;
         this.#stopping = false;
@@ -506,10 +504,7 @@ export default class Plurnkbot {
 
     async #startHttpServer(): Promise<string> {
         const server = createServer((req, res) => {
-            const task = this.#handleHttpRequest(req, res).finally(() => {
-                this.#inFlightRequests.delete(task);
-            });
-            this.#inFlightRequests.add(task);
+            void this.#inFlight.track(this.#handleHttpRequest(req, res));
         });
         this.#server = server;
 
@@ -534,7 +529,7 @@ export default class Plurnkbot {
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
             await Promise.race([
-                Promise.allSettled([...this.#inFlightRequests]),
+                this.#inFlight.drain(),
                 new Promise<void>((resolve) => {
                     timer = setTimeout(resolve, this.#config.stopTimeoutMs);
                     timer.unref();

@@ -1,15 +1,10 @@
 // {§plurnkbot-runner}
-// Structured HTTP boundary error mapping cleanly to RFC 9457 Problem Details.
+// Structured HTTP boundary error backed by canonical @plurnk/plurnk-contracts RFC 9457 Problem Details.
+import { Problems, type ProblemDetails } from "@plurnk/plurnk-contracts";
 
-export const PROBLEM_TYPE_PREFIX = "https://problems.plurnk.dev/plurnkbot";
+export const PROBLEM_TYPE_PREFIX = "https://problems.plurnk.xyz/plurnkbot";
 
-export interface ProblemDetails {
-    readonly type: string;
-    readonly title: string;
-    readonly status: number;
-    readonly detail?: string;
-    readonly retryable?: boolean;
-}
+export type { ProblemDetails };
 
 export interface HttpErrorOptions extends ErrorOptions {
     readonly retryable?: boolean;
@@ -40,14 +35,14 @@ export default class HttpError extends Error {
         this.headers = headers;
     }
 
-    toProblem(typePrefix: string = PROBLEM_TYPE_PREFIX): ProblemDetails {
-        const normalizedPrefix = typePrefix.replace(/\/+$/u, "");
-        return {
-            type: `${normalizedPrefix}/${this.problemSlug}`,
-            title: this.title,
-            status: this.status,
-            detail: this.message,
-            ...(this.retryable === undefined ? {} : { retryable: this.retryable }),
-        };
+    toProblem(owner: string = "plurnkbot"): ProblemDetails {
+        return Problems.create(
+            owner,
+            this.problemSlug,
+            this.status,
+            this.message,
+            this.retryable === undefined ? {} : { retryable: this.retryable },
+            { title: this.title },
+        );
     }
 }

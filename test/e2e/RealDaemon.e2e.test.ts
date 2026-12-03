@@ -165,7 +165,8 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
         assert.equal(fakeTg.downloadedFiles.length, 0, "untagged group media must never download eagerly");
 
         // Script Scenario 1 LLM turns:
-        // Turn 0: extract transcript URI from Alice's waking prompt and call plurnk.read with tail range "-5,-1"
+        // Turn 0: discover Passive Stream URI (telegram:///chat.jsonl) surfaced natively by plurnk-service
+        //         (Turn-0 FIND + coalesced env-delta) and call plurnk.read with tail range "-5,-1"
         //         AND assert Bob's chatter text was NOT stuffed into Alice's waking prompt!
         // Turn 1: verify Bob's JSONL transcript lines + lazy MCP URI arrived in tool receipt,
         //         then call plurnk.send (progress) + plurnk.done (final answer).
@@ -177,8 +178,15 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
                     !text.includes("9f3c2a1"),
                     "third-party untrusted group chatter must NOT be stuffed into Alice's waking prompt",
                 );
-                const match = /Transcript:\s*(session:\/\/chat\/transcript\/\d{4}-\d{2}-\d{2}\.jsonl)/u.exec(text);
-                assert.ok(match !== null, `expected session:// transcript URI in prompt, got:\n${text}`);
+                assert.ok(
+                    !text.includes("Transcript: session://"),
+                    "waking prompt must not emit synthetic session:// transcript headers",
+                );
+                const match = /(telegram:\/\/\/chat\.jsonl)/u.exec(text);
+                assert.ok(
+                    match !== null,
+                    `expected native Passive Stream URI telegram:///chat.jsonl in context, got:\n${text}`,
+                );
                 discoveredTranscriptUri = match[1];
                 return {
                     toolCalls: [
@@ -565,7 +573,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
             "Scenario 5 real /storage domain breakdown",
         );
 
-        // Verify passive ACP + passive /notifications + GET /storage probe leave daemon quiescent
+        // Verify passive ACP + passive /notifications + passive ACP service.storage.status leave daemon quiescent
         const quiescenceDeadline = Date.now() + 5_000;
         let lastQuiescence: { idle?: boolean; blockers?: unknown[] } | null = null;
         while (Date.now() < quiescenceDeadline) {
@@ -585,7 +593,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
         assert.deepEqual(
             { idle: lastQuiescence?.idle, blockers: lastQuiescence?.blockers },
             { idle: true, blockers: [] },
-            "passive bridge + GET /storage leaves real plurnk-service quiescent",
+            "passive bridge + passive ACP service.storage.status leaves real plurnk-service quiescent",
         );
 
         const fatalDiagnostics = diagnostics.filter((d) => d.event.includes("error"));

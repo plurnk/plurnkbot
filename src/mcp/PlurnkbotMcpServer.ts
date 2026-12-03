@@ -1,8 +1,25 @@
 // {§plurnkbot-chat-bridge} {§plurnkbot-mcp}
-// Loopback-only, workspace-scoped Streamable HTTP MCP server (/mcp) authenticating Plurnk
-// via PlurnkBackend and strictly binding every chat action to X-Plurnk-Workspace / X-Plurnk-Session.
+// Loopback-only, workspace-scoped Streamable HTTP MCP server (/mcp) built on
+// @modelcontextprotocol/server (createMcpHandler + McpServer + ResourceTemplate),
+// authenticating Plurnk via PlurnkBackend and strictly binding every chat action to
+// unforgeable _meta.plurnkWorkspace / _meta.plurnkSession (with X-Plurnk-Workspace / X-Plurnk-Session fallback).
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { isRecord } from "@plurnk/plurnk-contracts";
+import {
+    createMcpHandler,
+    fromJsonSchema,
+    isLegacyRequest,
+    McpServer,
+    ProtocolError,
+    ProtocolErrorCode,
+    ResourceNotFoundError,
+    ResourceTemplate,
+    WebStandardStreamableHTTPServerTransport,
+    type CallToolResult,
+    type McpHttpHandler,
+    type Resource,
+} from "@modelcontextprotocol/server";
+import { isLoopbackHost, isRecord } from "@plurnk/plurnk-contracts";
 import {
     DEFAULT_MAX_MEDIA_BYTES,
     isTextMediaMimeType,
@@ -21,20 +38,8 @@ import HttpError from "../HttpError.ts";
 export const MCP_ENDPOINT_PATH = "/mcp";
 export const DEFAULT_MCP_ALIAS = "plurnkbot";
 export const CHAT_MEDIA_URI_TEMPLATE = "chat://media/{messageId}";
-const MCP_PROTOCOL_VERSION = "2025-03-26";
 const MAX_MCP_BODY_BYTES = 128 * 1024;
 const MAX_LISTED_MEDIA_RESOURCES = 50;
-const LOOPBACK_REMOTE_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
-
-const RESOURCE_TEMPLATES = Object.freeze([
-    {
-        uriTemplate: CHAT_MEDIA_URI_TEMPLATE,
-        name: "chat-media",
-        title: "Chat media attachment",
-        description:
-            "Lazily fetch a photo, voice note, audio clip, PDF, or document from the chat bound to this workspace by message ID.",
-    },
-]);
 
 export function buildChatMediaResourceUri(messageId: string, fileName?: string): string {
     const encodedId = encodeURIComponent(messageId.trim());
@@ -99,74 +104,47 @@ export function parseChatMediaResourceUri(
     return { messageId, fileName };
 }
 
-const TOOL_DEFINITIONS = Object.freeze([
-    {
-        name: "send_message",
-        description:
-            "Send an unsolicited or proactive message to the group room or private chat bound to this Plurnk workspace (ordinary turn replies already deliver automatically via plurnk.done).",
-        annotations: {
-            readOnlyHint: false,
-            destructiveHint: false,
-            idempotentHint: false,
-            openWorldHint: true,
-        },
-        inputSchema: {
-            type: "object",
-            additionalProperties: false,
-            required: ["text"],
-            properties: {
-                text: { type: "string", minLength: 1, description: "Message text to send." },
-                replyToMessageId: {
-                    type: "string",
-                    minLength: 1,
-                    maxLength: 128,
-                    description: "Optional chat message ID to reply to.",
-                },
-            },
+const SEND_MESSAGE_SCHEMA = fromJsonSchema<{
+    readonly text: string;
+    readonly replyToMessageId?: string;
+}>({
+    type: "object",
+    additionalProperties: false,
+    required: ["text"],
+    properties: {
+        text: { type: "string", minLength: 1, description: "Message text to send." },
+        replyToMessageId: {
+            type: "string",
+            minLength: 1,
+            maxLength: 128,
+            description: "Optional chat message ID to reply to.",
         },
     },
-    {
-        name: "react",
-        description:
-            "Set an emoji reaction on a message in the chat room bound to this workspace.",
-        annotations: {
-            readOnlyHint: false,
-            destructiveHint: false,
-            idempotentHint: true,
-            openWorldHint: true,
+});
+
+const REACT_SCHEMA = fromJsonSchema<{
+    readonly messageId: string;
+    readonly emoji: string;
+}>({
+    type: "object",
+    additionalProperties: false,
+    required: ["messageId", "emoji"],
+    properties: {
+        messageId: {
+            type: "string",
+            minLength: 1,
+            maxLength: 128,
+            description: "Chat message ID to react to.",
         },
-        inputSchema: {
-            type: "object",
-            additionalProperties: false,
-            required: ["messageId", "emoji"],
-            properties: {
-                messageId: {
-                    type: "string",
-                    minLength: 1,
-                    maxLength: 128,
-                    description: "Chat message ID to react to.",
-                },
-                emoji: { type: "string", minLength: 1, description: "Emoji reaction." },
-            },
-        },
+        emoji: { type: "string", minLength: 1, description: "Emoji reaction." },
     },
-    {
-        name: "room_info",
-        description:
-            "Inspect metadata and active administrators for the chat room bound to this workspace.",
-        annotations: {
-            readOnlyHint: true,
-            destructiveHint: false,
-            idempotentHint: true,
-            openWorldHint: false,
-        },
-        inputSchema: {
-            type: "object",
-            additionalProperties: false,
-            properties: {},
-        },
-    },
-]);
+});
+
+const ROOM_INFO_SCHEMA = fromJsonSchema<Record<string, never>>({
+    type: "object",
+    additionalProperties: false,
+    properties: {},
+});
 
 export interface PlurnkbotMcpServerOptions {
     readonly store: ChatStateStore;
@@ -188,11 +166,10 @@ export interface PlurnkbotMcpServerOptions {
     ) => Promise<void> | void;
 }
 
-interface JsonRpcRequest {
-    readonly jsonrpc?: unknown;
-    readonly id?: string | number | null;
-    readonly method?: unknown;
-    readonly params?: unknown;
+interface McpCallContext {
+    readonly ownerId: string;
+    readonly headerWorkspaceId: string | null;
+    readonly headerSessionName: string | null;
 }
 
 function isDirectLoopback(req: Pick<IncomingMessage, "headers" | "socket">): boolean {
@@ -204,8 +181,9 @@ function isDirectLoopback(req: Pick<IncomingMessage, "headers" | "socket">): boo
     ) {
         return false;
     }
-    const remote = req.socket?.remoteAddress ?? "";
-    return LOOPBACK_REMOTE_ADDRESSES.has(remote);
+    const rawRemote = req.socket?.remoteAddress ?? "";
+    const normalized = rawRemote.startsWith("::ffff:") ? rawRemote.slice("::ffff:".length) : rawRemote;
+    return isLoopbackHost(normalized);
 }
 
 function parseBearer(header: string | string[] | undefined): string | null {
@@ -214,7 +192,7 @@ function parseBearer(header: string | string[] | undefined): string | null {
     return match ? match[1] : null;
 }
 
-async function readJsonPayload(req: IncomingMessage): Promise<unknown> {
+async function readBodyBuffer(req: IncomingMessage): Promise<Buffer> {
     const chunks: Buffer[] = [];
     let total = 0;
     for await (const chunk of req) {
@@ -225,31 +203,72 @@ async function readJsonPayload(req: IncomingMessage): Promise<unknown> {
         }
         chunks.push(buf);
     }
-    try {
-        return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
-    } catch (cause) {
-        throw new HttpError(400, "invalid-json", "Bad Request", "MCP body must be valid JSON.", {
-            cause,
-        });
-    }
+    return Buffer.concat(chunks);
 }
 
-function writeJson(res: ServerResponse, status: number, payload: unknown): void {
-    const body = `${JSON.stringify(payload)}\n`;
-    res.writeHead(status, {
-        "Cache-Control": "no-store",
-        "Content-Length": String(Buffer.byteLength(body, "utf8")),
-        "Content-Type": "application/json; charset=utf-8",
-        "X-Content-Type-Options": "nosniff",
+async function writeWebResponse(response: Response, res: ServerResponse): Promise<void> {
+    const headers: Record<string, string | string[]> = {};
+    response.headers.forEach((value, key) => {
+        headers[key] = value;
     });
-    res.end(body);
+    if (headers["cache-control"] === undefined) {
+        headers["cache-control"] = "no-store";
+    }
+    if (headers["x-content-type-options"] === undefined) {
+        headers["x-content-type-options"] = "nosniff";
+    }
+    if (response.body === null) {
+        res.writeHead(response.status, headers);
+        res.end();
+        return;
+    }
+    const contentType = String(headers["content-type"] ?? "").toLowerCase();
+    if (contentType.includes("text/event-stream")) {
+        delete headers["content-length"];
+        headers["x-accel-buffering"] = "no";
+        res.writeHead(response.status, headers);
+        res.flushHeaders();
+        const reader = response.body.getReader();
+        const onClose = (): void => {
+            void reader.cancel().catch(() => undefined);
+        };
+        res.once("close", onClose);
+        try {
+            while (!res.destroyed && !res.writableEnded) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value.byteLength > 0 && !res.destroyed && !res.writableEnded) {
+                    res.write(value);
+                }
+            }
+        } catch {
+            // Stream closed/aborted by client or server shutdown.
+        } finally {
+            res.off("close", onClose);
+            reader.releaseLock();
+            if (!res.writableEnded && !res.destroyed) {
+                res.end();
+            }
+        }
+        return;
+    }
+    const bytes = Buffer.from(await response.arrayBuffer());
+    headers["content-length"] = String(bytes.byteLength);
+    res.writeHead(response.status, headers);
+    res.end(bytes);
 }
 
-function toolResult(payload: unknown, isError = false): Record<string, unknown> {
+function toolResult(payload: unknown, isError = false): CallToolResult {
     return {
         content: [{ type: "text", text: JSON.stringify(payload) }],
         ...(isError ? { isError: true } : {}),
     };
+}
+
+function extractMetaString(meta: unknown, key: string): string | null {
+    if (!isRecord(meta)) return null;
+    const value = meta[key];
+    return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
 export default class PlurnkbotMcpServer {
@@ -260,6 +279,8 @@ export default class PlurnkbotMcpServer {
     readonly #resolveOwnerChatUserId: PlurnkbotMcpServerOptions["resolveOwnerChatUserId"];
     readonly #maxMediaBytes: number;
     readonly #onGroupMessageSent: PlurnkbotMcpServerOptions["onGroupMessageSent"];
+    readonly #callContext = new AsyncLocalStorage<McpCallContext>();
+    readonly #handler: McpHttpHandler;
 
     constructor(options: PlurnkbotMcpServerOptions) {
         this.#store = options.store;
@@ -270,15 +291,169 @@ export default class PlurnkbotMcpServer {
         for (const candidate of options.adapters ?? []) {
             this.#adapters.set(candidate.engine, candidate);
         }
-        this.#defaultAdapter =
-            options.adapter ?? options.adapters?.[0] ?? null;
+        this.#defaultAdapter = options.adapter ?? options.adapters?.[0] ?? null;
         this.#resolveOwnerChatUserId = options.resolveOwnerChatUserId;
         this.#maxMediaBytes = options.maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
         this.#onGroupMessageSent = options.onGroupMessageSent;
+        this.#handler = createMcpHandler(() => this.#buildServer(), {
+            legacy: "reject",
+            keepAliveMs: 0,
+            maxRequestBodySize: MAX_MCP_BODY_BYTES,
+        });
+    }
+
+    async close(): Promise<void> {
+        await this.#handler.close();
     }
 
     #adapterFor(engine: ChatEngine): ChatAdapter | null {
         return this.#adapters.get(engine) ?? this.#defaultAdapter;
+    }
+
+    #requireContext(): McpCallContext {
+        const ctx = this.#callContext.getStore();
+        if (ctx === undefined) {
+            throw new ProtocolError(ProtocolErrorCode.InternalError, "Missing MCP request context.");
+        }
+        return ctx;
+    }
+
+    #resolveWorkspaceId(meta: unknown): string {
+        const ctx = this.#requireContext();
+        const resolved = extractMetaString(meta, "plurnkWorkspace") ?? ctx.headerWorkspaceId;
+        if (resolved === null) {
+            throw new ProtocolError(
+                ProtocolErrorCode.InvalidParams,
+                "Missing workspace binding (_meta.plurnkWorkspace or X-Plurnk-Workspace).",
+            );
+        }
+        return resolved;
+    }
+
+    #resolveSessionName(workspace: BoundWorkspace, meta: unknown): string {
+        const ctx = this.#requireContext();
+        const requested = extractMetaString(meta, "plurnkSession") ?? ctx.headerSessionName;
+        if (workspace.kind === "group") {
+            return requested !== null && isGroupSessionName(requested)
+                ? requested
+                : GROUP_SESSION_NAME;
+        }
+        return requested ?? DM_SESSION_NAME;
+    }
+
+    #buildServer(): McpServer {
+        const server = new McpServer(
+            { name: "plurnkbot", version: "0.1.0" },
+            { capabilities: { tools: {}, resources: {} } },
+        );
+
+        server.registerTool(
+            "send_message",
+            {
+                description:
+                    "Send an unsolicited or proactive message to the group room or private chat bound to this Plurnk workspace (ordinary turn replies already deliver automatically via plurnk.done).",
+                annotations: {
+                    readOnlyHint: false,
+                    destructiveHint: false,
+                    idempotentHint: false,
+                    openWorldHint: true,
+                },
+                inputSchema: SEND_MESSAGE_SCHEMA,
+            },
+            async (args, extra) =>
+                await this.#invokeTool("send_message", args, extra.mcpReq._meta),
+        );
+
+        server.registerTool(
+            "react",
+            {
+                description:
+                    "Set an emoji reaction on a message in the chat room bound to this workspace.",
+                annotations: {
+                    readOnlyHint: false,
+                    destructiveHint: false,
+                    idempotentHint: true,
+                    openWorldHint: true,
+                },
+                inputSchema: REACT_SCHEMA,
+            },
+            async (args, extra) => await this.#invokeTool("react", args, extra.mcpReq._meta),
+        );
+
+        server.registerTool(
+            "room_info",
+            {
+                description:
+                    "Inspect metadata and active administrators for the chat room bound to this workspace.",
+                annotations: {
+                    readOnlyHint: true,
+                    destructiveHint: false,
+                    idempotentHint: true,
+                    openWorldHint: false,
+                },
+                inputSchema: ROOM_INFO_SCHEMA,
+            },
+            async (args, extra) => await this.#invokeTool("room_info", args, extra.mcpReq._meta),
+        );
+
+        // Support both chat://media/{messageId} and chat://media/{messageId}/{fileName}
+        const readMediaResource = async (
+            uri: URL,
+            extra: { readonly mcpReq: { readonly _meta?: unknown } },
+        ) => {
+            const ctx = this.#requireContext();
+            const workspaceId = this.#resolveWorkspaceId(extra.mcpReq._meta);
+            return await this.#readResource(ctx.ownerId, workspaceId, uri.href);
+        };
+
+        server.registerResource(
+            "chat-media",
+            new ResourceTemplate(CHAT_MEDIA_URI_TEMPLATE, {
+                list: async (extra) => {
+                    const ctx = this.#requireContext();
+                    const workspaceId =
+                        extractMetaString(extra.mcpReq._meta, "plurnkWorkspace") ??
+                        ctx.headerWorkspaceId;
+                    if (workspaceId === null) {
+                        return { resources: [] };
+                    }
+                    const resources = await this.#listResources(ctx.ownerId, workspaceId);
+                    return { resources: [...resources] };
+                },
+            }),
+            {
+                title: "Chat media attachment",
+                description:
+                    "Lazily fetch a photo, voice note, audio clip, PDF, or document from the chat bound to this workspace by message ID.",
+            },
+            async (uri, _variables, extra) => await readMediaResource(uri, extra),
+        );
+
+        server.registerResource(
+            "chat-media-named",
+            new ResourceTemplate("chat://media/{messageId}/{fileName}", { list: undefined }),
+            {
+                title: "Named chat media attachment",
+                description:
+                    "Lazily fetch a named chat media attachment from the chat bound to this workspace.",
+            },
+            async (uri, _variables, extra) => await readMediaResource(uri, extra),
+        );
+
+        // Preserve exact template advertising (single canonical template) and strict error mapping for malformed URIs.
+        server.server.setRequestHandler("resources/templates/list", () => ({
+            resourceTemplates: [
+                {
+                    uriTemplate: CHAT_MEDIA_URI_TEMPLATE,
+                    name: "chat-media",
+                    title: "Chat media attachment",
+                    description:
+                        "Lazily fetch a photo, voice note, audio clip, PDF, or document from the chat bound to this workspace by message ID.",
+                },
+            ],
+        }));
+
+        return server;
     }
 
     async handleRoute(
@@ -311,133 +486,103 @@ export default class PlurnkbotMcpServer {
 
         const ownerId = await this.#authenticateRequest(req);
         const rawWorkspace = req.headers["x-plurnk-workspace"];
-        const workspaceId = typeof rawWorkspace === "string" ? rawWorkspace.trim() : "";
-        if (workspaceId.length === 0) {
+        const headerWorkspaceId =
+            typeof rawWorkspace === "string" && rawWorkspace.trim().length > 0
+                ? rawWorkspace.trim()
+                : null;
+        const rawSession = req.headers["x-plurnk-session"];
+        const headerSessionName =
+            typeof rawSession === "string" && rawSession.trim().length > 0
+                ? rawSession.trim()
+                : null;
+
+        const bodyBuf = await readBodyBuffer(req);
+        let parsedBody: unknown;
+        try {
+            parsedBody = JSON.parse(bodyBuf.toString("utf8")) as unknown;
+        } catch (cause) {
+            throw new HttpError(400, "invalid-json", "Bad Request", "MCP body must be valid JSON.", {
+                cause,
+            });
+        }
+        if (!isRecord(parsedBody)) {
+            throw new HttpError(400, "invalid-rpc", "Bad Request", "MCP request must be a JSON object.");
+        }
+        const metaWorkspace =
+            isRecord(parsedBody.params) && isRecord(parsedBody.params._meta)
+                ? extractMetaString(parsedBody.params._meta, "plurnkWorkspace")
+                : null;
+        if (headerWorkspaceId === null && metaWorkspace === null) {
             throw new HttpError(
                 400,
                 "workspace-header-required",
                 "Bad Request",
-                "Missing X-Plurnk-Workspace header.",
+                "Missing X-Plurnk-Workspace header or _meta.plurnkWorkspace.",
             );
         }
 
-        const rawBody = await readJsonPayload(req);
-        if (!isRecord(rawBody)) {
-            throw new HttpError(400, "invalid-rpc", "Bad Request", "MCP request must be a JSON object.");
-        }
-        const rpc = rawBody as JsonRpcRequest;
-        const rpcMethod = typeof rpc.method === "string" ? rpc.method : "";
-        const hasId = rpc.id !== undefined && rpc.id !== null;
-
-        if (!hasId) {
-            res.writeHead(202, { "Cache-Control": "no-store" });
-            res.end();
-            return true;
-        }
-
-        const id = rpc.id;
-        if (rpcMethod === "initialize") {
-            writeJson(res, 200, {
-                jsonrpc: "2.0",
-                id,
-                result: {
-                    protocolVersion: MCP_PROTOCOL_VERSION,
-                    capabilities: { tools: {}, resources: {} },
-                    serverInfo: { name: "plurnkbot", version: "0.1.0" },
-                },
-            });
-            return true;
-        }
-
-        if (rpcMethod === "ping") {
-            writeJson(res, 200, { jsonrpc: "2.0", id, result: {} });
-            return true;
-        }
-
-        if (rpcMethod === "tools/list") {
-            writeJson(res, 200, {
-                jsonrpc: "2.0",
-                id,
-                result: { tools: TOOL_DEFINITIONS },
-            });
-            return true;
-        }
-
-        if (rpcMethod === "resources/templates/list") {
-            writeJson(res, 200, {
-                jsonrpc: "2.0",
-                id,
-                result: { resourceTemplates: RESOURCE_TEMPLATES },
-            });
-            return true;
-        }
-
-        if (rpcMethod === "resources/list") {
-            const resources = await this.#listResources(ownerId, workspaceId);
-            writeJson(res, 200, {
-                jsonrpc: "2.0",
-                id,
-                result: { resources },
-            });
-            return true;
-        }
-
-        if (rpcMethod === "resources/read") {
-            const outcome = await this.#readResource(ownerId, workspaceId, rpc.params);
-            writeJson(
-                res,
-                200,
-                "error" in outcome
-                    ? { jsonrpc: "2.0", id, error: outcome.error }
-                    : { jsonrpc: "2.0", id, result: outcome.result },
-            );
-            return true;
-        }
-
-        if (rpcMethod === "tools/call") {
-            const workspace = await this.#store.getWorkspaceByOwnerAndId(ownerId, workspaceId);
-            if (workspace === null) {
-                writeJson(res, 200, {
-                    jsonrpc: "2.0",
-                    id,
-                    result: toolResult(
-                        {
-                            error: "workspace-not-bound",
-                            detail: `Workspace '${workspaceId}' is not bound to this owner.`,
-                        },
-                        true,
-                    ),
-                });
-                return true;
+        const headers = new Headers();
+        for (const [key, value] of Object.entries(req.headers)) {
+            if (value === undefined) continue;
+            if (Array.isArray(value)) {
+                for (const item of value) headers.append(key, item);
+            } else {
+                headers.set(key, value);
             }
-            const rawSessionHeader = req.headers["x-plurnk-session"];
-            const meta =
-                isRecord(rpc.params) && isRecord(rpc.params._meta) ? rpc.params._meta : null;
-            const metaSession =
-                typeof meta?.plurnkSession === "string" && meta.plurnkSession.trim().length > 0
-                    ? meta.plurnkSession.trim()
-                    : null;
-            const headerSession =
-                typeof rawSessionHeader === "string" && rawSessionHeader.trim().length > 0
-                    ? rawSessionHeader.trim()
-                    : null;
-            const requestedSession = metaSession ?? headerSession;
-            const sessionName =
-                workspace.kind === "group"
-                    ? requestedSession !== null && isGroupSessionName(requestedSession)
-                        ? requestedSession
-                        : GROUP_SESSION_NAME
-                    : (requestedSession ?? DM_SESSION_NAME);
-            const result = await this.#invokeTool(ownerId, workspace, sessionName, rpc.params);
-            writeJson(res, 200, { jsonrpc: "2.0", id, result });
-            return true;
+        }
+        // Ensure stateless legacy Streamable HTTP clients without explicit Accept header negotiate JSON cleanly.
+        const accept = headers.get("accept") ?? "";
+        if (!accept.includes("application/json") || !accept.includes("text/event-stream")) {
+            headers.set("accept", "application/json, text/event-stream");
+        }
+        if (!headers.has("content-type")) {
+            headers.set("content-type", "application/json");
         }
 
-        writeJson(res, 200, {
-            jsonrpc: "2.0",
-            id,
-            error: { code: -32601, message: `Method not found: ${rpcMethod}` },
+        const controller = new AbortController();
+        const abort = (): void => {
+            if (!controller.signal.aborted) controller.abort();
+        };
+        req.once("aborted", abort);
+        res.once("close", () => {
+            if (!res.writableEnded) abort();
         });
+
+        const webRequest = new Request(
+            new URL(req.url ?? MCP_ENDPOINT_PATH, `http://${req.headers.host ?? "127.0.0.1"}`).href,
+            {
+                method: "POST",
+                headers,
+                body: bodyBuf.toString("utf8"),
+                signal: controller.signal,
+            },
+        );
+
+        const response = await this.#callContext.run(
+            { ownerId, headerWorkspaceId, headerSessionName },
+            async () => {
+                if (
+                    await isLegacyRequest(webRequest, parsedBody, {
+                        maxRequestBodySize: MAX_MCP_BODY_BYTES,
+                    })
+                ) {
+                    const server = this.#buildServer();
+                    const transport = new WebStandardStreamableHTTPServerTransport({
+                        sessionIdGenerator: undefined,
+                        enableJsonResponse: true,
+                    });
+                    try {
+                        await server.connect(transport);
+                        return await transport.handleRequest(webRequest, { parsedBody });
+                    } finally {
+                        await transport.close().catch(() => undefined);
+                        await server.close().catch(() => undefined);
+                    }
+                }
+                return await this.#handler.fetch(webRequest, { parsedBody });
+            },
+        );
+        await writeWebResponse(response, res);
         return true;
     }
 
@@ -454,21 +599,29 @@ export default class PlurnkbotMcpServer {
     }
 
     async #invokeTool(
-        ownerId: string,
-        workspace: BoundWorkspace,
-        sessionName: string,
-        rawParams: unknown,
-    ): Promise<Record<string, unknown>> {
-        if (!isRecord(rawParams) || typeof rawParams.name !== "string") {
-            return toolResult({ error: "invalid-params", detail: "Tool name is required." }, true);
+        name: "send_message" | "react" | "room_info",
+        args: Readonly<Record<string, unknown>>,
+        meta: unknown,
+    ): Promise<CallToolResult> {
+        const ctx = this.#requireContext();
+        const workspaceId = this.#resolveWorkspaceId(meta);
+        const workspace = await this.#store.getWorkspaceByOwnerAndId(ctx.ownerId, workspaceId);
+        if (workspace === null) {
+            return toolResult(
+                {
+                    error: "workspace-not-bound",
+                    detail: `Workspace '${workspaceId}' is not bound to this owner.`,
+                },
+                true,
+            );
         }
-        const args = isRecord(rawParams.arguments) ? rawParams.arguments : {};
+        const sessionName = this.#resolveSessionName(workspace, meta);
         const adapter = this.#adapterFor(workspace.engine);
         const targetRoomId =
             workspace.kind === "group" ? (workspace.active ? workspace.roomId : null) : null;
         const threadId = workspace.kind === "group" ? threadIdFromSessionName(sessionName) : null;
 
-        if (rawParams.name === "room_info") {
+        if (name === "room_info") {
             const admins =
                 workspace.kind === "group" &&
                 workspace.active &&
@@ -518,7 +671,7 @@ export default class PlurnkbotMcpServer {
             );
         }
 
-        if (rawParams.name === "send_message") {
+        if (name === "send_message") {
             const text = typeof args.text === "string" ? args.text.trim() : "";
             if (text.length === 0) {
                 return toolResult({ error: "invalid-params", detail: "text must be non-empty." }, true);
@@ -542,8 +695,8 @@ export default class PlurnkbotMcpServer {
             } else {
                 const ownerUserId =
                     this.#resolveOwnerChatUserId !== undefined
-                        ? await this.#resolveOwnerChatUserId(ownerId, adapter.engine)
-                        : ownerId;
+                        ? await this.#resolveOwnerChatUserId(ctx.ownerId, adapter.engine)
+                        : ctx.ownerId;
                 if (ownerUserId === null) {
                     return toolResult(
                         {
@@ -572,7 +725,7 @@ export default class PlurnkbotMcpServer {
                         sessionName,
                     );
                 } catch {
-                    // Best-effort transcript capture; chat delivery already succeeded.
+                    // Best-effort passive stream capture; chat delivery already succeeded.
                 }
             }
             return toolResult({
@@ -586,60 +739,52 @@ export default class PlurnkbotMcpServer {
             });
         }
 
-        if (rawParams.name === "react") {
-            if (adapter.react === undefined) {
-                return toolResult(
-                    {
-                        error: "unsupported-capability",
-                        detail: `Chat adapter '${adapter.engine}' does not support message reactions.`,
-                    },
-                    true,
-                );
-            }
-            const messageId = typeof args.messageId === "string" ? args.messageId.trim() : "";
-            const emoji = typeof args.emoji === "string" ? args.emoji.trim() : "";
-            if (
-                messageId.length === 0 ||
-                emoji.length === 0 ||
-                (adapter.isValidMessageId !== undefined && !adapter.isValidMessageId(messageId))
-            ) {
-                return toolResult(
-                    { error: "invalid-params", detail: "Valid messageId and emoji are required." },
-                    true,
-                );
-            }
-            let reactRoomId = targetRoomId;
-            if (reactRoomId === null) {
-                const ownerUserId =
-                    this.#resolveOwnerChatUserId !== undefined
-                        ? await this.#resolveOwnerChatUserId(ownerId, adapter.engine)
-                        : ownerId;
-                reactRoomId = ownerUserId;
-            }
-            if (reactRoomId === null) {
-                return toolResult(
-                    { error: "chat-inactive", detail: "No active chat target for reaction." },
-                    true,
-                );
-            }
-            await adapter.react(reactRoomId, messageId, emoji);
-            return toolResult({
-                ok: true,
-                workspaceId: workspace.workspaceId,
-                engine: workspace.engine,
-                roomId: reactRoomId,
-                messageId,
-                emoji,
-            });
+        if (adapter.react === undefined) {
+            return toolResult(
+                {
+                    error: "unsupported-capability",
+                    detail: `Chat adapter '${adapter.engine}' does not support message reactions.`,
+                },
+                true,
+            );
         }
-
-        return toolResult({ error: "unknown-tool", detail: `Unknown tool '${rawParams.name}'.` }, true);
+        const messageId = typeof args.messageId === "string" ? args.messageId.trim() : "";
+        const emoji = typeof args.emoji === "string" ? args.emoji.trim() : "";
+        if (
+            messageId.length === 0 ||
+            emoji.length === 0 ||
+            (adapter.isValidMessageId !== undefined && !adapter.isValidMessageId(messageId))
+        ) {
+            return toolResult(
+                { error: "invalid-params", detail: "Valid messageId and emoji are required." },
+                true,
+            );
+        }
+        let reactRoomId = targetRoomId;
+        if (reactRoomId === null) {
+            reactRoomId =
+                this.#resolveOwnerChatUserId !== undefined
+                    ? await this.#resolveOwnerChatUserId(ctx.ownerId, adapter.engine)
+                    : ctx.ownerId;
+        }
+        if (reactRoomId === null) {
+            return toolResult(
+                { error: "chat-inactive", detail: "No active chat target for reaction." },
+                true,
+            );
+        }
+        await adapter.react(reactRoomId, messageId, emoji);
+        return toolResult({
+            ok: true,
+            workspaceId: workspace.workspaceId,
+            engine: workspace.engine,
+            roomId: reactRoomId,
+            messageId,
+            emoji,
+        });
     }
 
-    async #listResources(
-        ownerId: string,
-        workspaceId: string,
-    ): Promise<readonly Record<string, unknown>[]> {
+    async #listResources(ownerId: string, workspaceId: string): Promise<readonly Resource[]> {
         if (this.#store.listChatMedia === undefined) {
             return [];
         }
@@ -651,7 +796,7 @@ export default class PlurnkbotMcpServer {
         return records.map((record) => this.#formatResourceMetadata(record));
     }
 
-    #formatResourceMetadata(record: ChatMediaRecord): Record<string, unknown> {
+    #formatResourceMetadata(record: ChatMediaRecord): Resource {
         const uri = buildChatMediaResourceUri(record.messageId, record.fileName);
         const parts: string[] = [record.kind];
         if (record.durationSec !== null) {
@@ -670,79 +815,55 @@ export default class PlurnkbotMcpServer {
         };
     }
 
-    async #readResource(
-        ownerId: string,
-        workspaceId: string,
-        rawParams: unknown,
-    ): Promise<
-        | { readonly result: Record<string, unknown> }
-        | { readonly error: { readonly code: number; readonly message: string } }
-    > {
-        if (!isRecord(rawParams) || typeof rawParams.uri !== "string") {
-            return { error: { code: -32602, message: "Resource 'uri' string is required." } };
-        }
-        const uri = rawParams.uri.trim();
+    async #readResource(ownerId: string, workspaceId: string, rawUri: string) {
+        const uri = rawUri.trim();
         const parsed = parseChatMediaResourceUri(uri);
         if (parsed === null) {
-            return {
-                error: {
-                    code: -32602,
-                    message: `Unsupported chat media resource URI '${uri}'.`,
-                },
-            };
+            throw new ProtocolError(
+                ProtocolErrorCode.InvalidParams,
+                `Unsupported chat media resource URI '${uri}'.`,
+            );
         }
 
         const workspace = await this.#store.getWorkspaceByOwnerAndId(ownerId, workspaceId);
         if (workspace === null) {
-            return {
-                error: {
-                    code: -32002,
-                    message: `Workspace '${workspaceId}' is not bound to this owner.`,
-                },
-            };
+            throw new ResourceNotFoundError(
+                uri,
+                `Workspace '${workspaceId}' is not bound to this owner.`,
+            );
         }
         if (workspace.kind === "group" && !workspace.active) {
-            return {
-                error: {
-                    code: -32002,
-                    message: `Workspace '${workspaceId}' is not linked to an active chat room.`,
-                },
-            };
+            throw new ResourceNotFoundError(
+                uri,
+                `Workspace '${workspaceId}' is not linked to an active chat room.`,
+            );
         }
         if (this.#store.getChatMedia === undefined) {
-            return {
-                error: {
-                    code: -32002,
-                    message: "Chat media indexing is not enabled on this state store.",
-                },
-            };
+            throw new ResourceNotFoundError(
+                uri,
+                "Chat media indexing is not enabled on this state store.",
+            );
         }
 
         const record = await this.#store.getChatMedia(workspace.id, parsed.messageId);
         if (record === null) {
-            return {
-                error: {
-                    code: -32002,
-                    message: `No chat media recorded for message #${parsed.messageId} in workspace '${workspaceId}'.`,
-                },
-            };
+            throw new ResourceNotFoundError(
+                uri,
+                `No chat media recorded for message #${parsed.messageId} in workspace '${workspaceId}'.`,
+            );
         }
         if (record.sizeBytes !== null && record.sizeBytes > this.#maxMediaBytes) {
-            return {
-                error: {
-                    code: -32000,
-                    message: `Chat media #${record.messageId} (${record.sizeBytes} bytes) exceeds limit of ${this.#maxMediaBytes} bytes.`,
-                },
-            };
+            throw new ProtocolError(
+                ProtocolErrorCode.InternalError,
+                `Chat media #${record.messageId} (${record.sizeBytes} bytes) exceeds limit of ${this.#maxMediaBytes} bytes.`,
+            );
         }
         const adapter = this.#adapterFor(workspace.engine);
         if (adapter === null || adapter.downloadMedia === undefined) {
-            return {
-                error: {
-                    code: -32000,
-                    message: "Media download is unavailable on this chat adapter.",
-                },
-            };
+            throw new ProtocolError(
+                ProtocolErrorCode.InternalError,
+                "Media download is unavailable on this chat adapter.",
+            );
         }
 
         try {
@@ -760,10 +881,10 @@ export default class PlurnkbotMcpServer {
                       mimeType: record.mimeType,
                       blob: Buffer.from(downloaded.bytes).toString("base64"),
                   };
-            return { result: { contents: [content] } };
+            return { contents: [content] };
         } catch (error) {
             const detail = error instanceof Error ? error.message : "Chat media download failed.";
-            return { error: { code: -32000, message: detail } };
+            throw new ProtocolError(ProtocolErrorCode.InternalError, detail);
         }
     }
 }

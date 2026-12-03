@@ -98,9 +98,26 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
         const telegram = new MockTelegramForMcp();
         const stubAcpBridge: AcpBridgePort = {
             async promptSession(req) {
-                return { messageId: req.messageId, loopId: 1, acpSessionId: `1#${req.sessionName}` };
+                return {
+                    messageId: req.messageId,
+                    loopId: 1,
+                    acpSessionId: `1#${req.sessionName}`,
+                    daemonWorkspaceId: 1,
+                };
             },
-            async appendSessionEntry() {},
+            async appendPassiveStream(req) {
+                return {
+                    entryId: 1,
+                    target: req.target,
+                    channel: "",
+                    mimetype: req.mimetype ?? "application/jsonl",
+                    state: "passive",
+                    firstLine: 1,
+                    lines: 1,
+                    retainedBytes: Buffer.byteLength(req.content, "utf8"),
+                    created: true,
+                };
+            },
             async stopOwner() {},
             async stopAll() {},
         };
@@ -204,11 +221,18 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
             400,
         );
 
+        const initParams = {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "test-client", version: "1.0.0" },
+        };
+
         // 4. initialize + tools/list + notification + DELETE
         const initRes = await callMcp(mcpToken, "tg-111", {
             jsonrpc: "2.0",
             id: 1,
             method: "initialize",
+            params: initParams,
         });
         assert.equal(initRes.status, 200);
         const initJson = (await initRes.json()) as {
@@ -291,7 +315,8 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
         assert.equal(sendPayload.roomId, "-100111");
         assert.equal(sendPayload.engine, "telegram");
 
-        const topicRes = await callMcp(mcpToken, "tg-111", {
+        // _meta.plurnkWorkspace + _meta.plurnkSession authorize even without X-Plurnk-Workspace header
+        const topicRes = await callMcp(mcpToken, null, {
             jsonrpc: "2.0",
             id: 6,
             method: "tools/call",
@@ -381,6 +406,7 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
             jsonrpc: "2.0",
             id: 10,
             method: "initialize",
+            params: initParams,
         });
         const initCaps = (await initCapsRes.json()) as {
             result: { capabilities: { tools?: unknown; resources?: unknown } };
@@ -489,10 +515,11 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
             params: { uri: "chat://media/44/huge.mp3" },
         });
         const oversizedJson = (await oversizedRes.json()) as { error?: { code: number } };
-        assert.equal(oversizedJson.error?.code, -32000);
+        assert.equal(oversizedJson.error?.code, -32603);
         assert.equal(telegram.downloads.length, 2);
 
         // Cross-workspace isolation: personal workspace cannot read tg-111's media #42
+        // (MCP 2026-07-28 maps ResourceNotFoundError -> -32602 Invalid Params)
         const crossMediaRes = await callMcp(mcpToken, "personal", {
             jsonrpc: "2.0",
             id: 16,
@@ -500,9 +527,9 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
             params: { uri: "chat://media/42/voice.ogg" },
         });
         const crossMediaJson = (await crossMediaRes.json()) as { error?: { code: number } };
-        assert.equal(crossMediaJson.error?.code, -32002);
+        assert.equal(crossMediaJson.error?.code, -32602);
 
-        // Inactive group rejects resource reads, and malformed URIs return -32602
+        // Inactive group rejects resource reads, unregistered scheme and traversal both return -32602
         const pausedMediaRes = await callMcp(mcpToken, "tg-222", {
             jsonrpc: "2.0",
             id: 17,
@@ -511,17 +538,28 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
         });
         assert.equal(
             ((await pausedMediaRes.json()) as { error?: { code: number } }).error?.code,
-            -32002,
+            -32602,
         );
 
-        const badUriRes = await callMcp(mcpToken, "tg-111", {
+        const badSchemeRes = await callMcp(mcpToken, "tg-111", {
             jsonrpc: "2.0",
             id: 18,
             method: "resources/read",
             params: { uri: "telegram://media/42/voice.ogg" },
         });
         assert.equal(
-            ((await badUriRes.json()) as { error?: { code: number } }).error?.code,
+            ((await badSchemeRes.json()) as { error?: { code: number } }).error?.code,
+            -32602,
+        );
+
+        const traversalUriRes = await callMcp(mcpToken, "tg-111", {
+            jsonrpc: "2.0",
+            id: 19,
+            method: "resources/read",
+            params: { uri: "chat://media/42/.." },
+        });
+        assert.equal(
+            ((await traversalUriRes.json()) as { error?: { code: number } }).error?.code,
             -32602,
         );
     });
