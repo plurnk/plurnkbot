@@ -54,7 +54,7 @@
         "prepack": "npm run build"
     },
     "dependencies": {
-        "@agentclientprotocol/sdk": "^2.12.0",
+        "@agentclientprotocol/sdk": "^2.12.1",
         "@plurnk/plurnk-contracts": "file:../plurnk-service/plurnk-contracts",
         "@plurnk/plurnk-meta": "^4.1.1",
         "@possumtech/sqlrite": "^7.0.0"

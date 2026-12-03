@@ -25,11 +25,7 @@ import {
     type StorageBreakdown,
 } from "@plurnk/plurnk-contracts";
 import type { PlurnkActionMap, PlurnkActionName } from "@plurnk/plurnk-acp/client";
-import NotificationsClient, {
-    extractLogEntryReply,
-    parseLogCoordinate,
-    type DaemonEventEnvelope,
-} from "./NotificationsClient.ts";
+import NotificationsClient, { type DaemonEventEnvelope } from "./NotificationsClient.ts";
 import { isTextMediaMimeType } from "./ChatAdapter.ts";
 
 export type { ServiceStorageReclaimResult, ServiceStorageStatus, StorageBreakdown };
@@ -533,28 +529,21 @@ class ServiceConnection {
             request.sessionName,
         );
         const conn = await this.#getConnection();
-        const statement = `await plurnk.edit(${JSON.stringify({
-            path: request.entryUri,
-            range: "-1",
-            text: request.text,
-        })});\n`;
-        const outcome = await this.#action(
+        const rawWrite = await this.#action(
             conn,
-            "op.exec",
-            { text: statement },
+            "entry.write",
+            {
+                target: request.entryUri,
+                content: request.text,
+                mode: "append",
+            },
             {
                 workspaceId: bound.workspaceId,
                 workspace: bound.workspaceName,
                 session: bound.sessionName,
             },
         );
-        const first = outcome.results[0];
-        const status = first?.status ?? 0;
-        if (status !== 200 && status !== 201 && status !== 304) {
-            const detail =
-                first?.problem?.detail ?? `status ${status || "unknown"}`;
-            throw new Error(`Failed to append ${request.entryUri}: ${detail}`);
-        }
+        Validator.assertClientEntryWriteResult(rawWrite);
     }
 
     async readSessionTranscripts(
@@ -566,35 +555,21 @@ class ServiceConnection {
             request.sessionName,
         );
         const conn = await this.#getConnection();
-        const found = await this.#action(
+        const rawFound = await this.#action(
             conn,
-            "op.exec",
-            {
-                text: `await plurnk.find(${JSON.stringify({ path: request.glob })});\n`,
-            },
+            "entry.find",
+            { path: request.glob },
             {
                 workspaceId: bound.workspaceId,
                 workspace: bound.workspaceName,
                 session: bound.sessionName,
             },
         );
-        const first = found.results[0];
-        if (first?.status !== 200 || !Array.isArray(first.results)) {
-            return {};
-        }
-
-        const paths: string[] = [];
-        for (const item of first.results) {
-            const candidate = Array.isArray(item) ? item[0] : item;
-            if (
-                isRecord(candidate) &&
-                typeof candidate.path === "string" &&
-                candidate.path.endsWith(".jsonl")
-            ) {
-                paths.push(candidate.path);
-            }
-        }
-        paths.sort();
+        const found = Validator.assertClientEntryFindResult(rawFound);
+        const paths = found.items
+            .map((item) => item.uri)
+            .filter((p) => p.endsWith(".jsonl"))
+            .toSorted();
 
         const out: Record<string, string> = {};
         let remainingBytes = request.maxBytes;
@@ -676,13 +651,27 @@ class ServiceConnection {
     }
 
     async getStorageStatus(refresh?: boolean): Promise<ServiceStorageStatus> {
-        const conn = await this.#getConnection();
-        const raw = await this.#action(
-            conn,
-            "service.storage.status",
-            refresh !== undefined ? { refresh } : {},
-        );
-        return Validator.assertServiceStorageStatus(raw);
+        const bearerToken =
+            this.#getAuthToken !== undefined ? await this.#getAuthToken() : null;
+        const headers: Record<string, string> = {
+            Accept: "application/json",
+            ...(bearerToken !== null && bearerToken.length > 0
+                ? { Authorization: `Bearer ${bearerToken}` }
+                : {}),
+        };
+        const url = new URL("/storage", this.#origin);
+        if (refresh === true) {
+            url.searchParams.set("refresh", "1");
+        }
+        const res = await this.#fetchImpl(url.toString(), {
+            method: "GET",
+            headers,
+            signal: this.#stopController.signal,
+        });
+        if (!res.ok) {
+            throw new Error(`Plurnk storage probe returned HTTP ${res.status}.`);
+        }
+        return Validator.assertServiceStorageStatus((await res.json()) as unknown);
     }
 
     async reclaimStorage(): Promise<ServiceStorageReclaimResult> {
@@ -874,7 +863,7 @@ class ServiceConnection {
             return await this.#fetchImpl(input, { ...init, headers });
         };
 
-        const stream = createHttpStream(`${this.#origin}/acp`, {
+        const stream = createHttpStream(`${this.#origin}/acp?passive=1`, {
             fetch: authenticatedFetch,
             cookies: "omit",
         });
@@ -1397,12 +1386,12 @@ class ServiceConnection {
         }
 
         if (envelope.event === "workspace/deleted") {
-            const workspaceName = this.#evictWorkspace(envelope.data.id);
-            if (workspaceName !== null && this.#onWorkspaceDeleted !== undefined) {
+            this.#evictWorkspace(envelope.data.id);
+            if (this.#onWorkspaceDeleted !== undefined) {
                 try {
                     await this.#onWorkspaceDeleted({
                         ownerId: this.#ownerId,
-                        workspaceId: workspaceName,
+                        workspaceId: envelope.data.name,
                         deletedFiles: envelope.data.deletedFiles,
                         reclaimedBytes: envelope.data.reclaimedBytes,
                     });
@@ -1434,14 +1423,10 @@ class ServiceConnection {
 
         if (envelope.event === "session/replied") {
             const replied = envelope.data;
-            let workspaceName = this.#workspaceIdToName.get(envelope.workspaceId);
-            let sessionName = this.#sessionIdToName.get(replied.sessionId);
-            if (workspaceName === undefined || sessionName === undefined) {
-                await this.refreshCatalog().catch(() => undefined);
-                workspaceName = this.#workspaceIdToName.get(envelope.workspaceId);
-                sessionName = this.#sessionIdToName.get(replied.sessionId);
-            }
-            if (workspaceName === undefined || sessionName === undefined) return;
+            const workspaceName = replied.workspaceName;
+            const sessionName = replied.sessionName;
+            this.#workspaceIdToName.set(envelope.workspaceId, workspaceName);
+            this.#sessionIdToName.set(replied.sessionId, sessionName);
 
             const coordKey =
                 replied.reply.coordinate.length > 0
@@ -1450,7 +1435,6 @@ class ServiceConnection {
             if (this.#hasDeliveredReply(replied.reply.id, coordKey)) return;
 
             let text = replied.reply.excerpt;
-            let op: "send" | "done" | "fail" = replied.reply.completion === 499 ? "fail" : "done";
             if (replied.reply.continued) {
                 const full = await this.#readFullReply(
                     envelope.workspaceId,
@@ -1459,23 +1443,26 @@ class ServiceConnection {
                     replied,
                 );
                 if (full !== null) {
-                    text = full.text;
-                    op = full.op;
+                    text = full;
                 }
             }
             if (text.trim().length === 0) return;
             if (this.#hasDeliveredReply(replied.reply.id, coordKey)) return;
             this.#rememberDeliveredReply(replied.reply.id, coordKey);
 
-            const replyKey = `${workspaceName}#${sessionName}:${replied.loopId}`;
-            const replyToMessageId = this.#loopReplyTargets.get(replyKey);
+            const replyToMessageId = this.#resolveReplyTarget(
+                workspaceName,
+                sessionName,
+                replied.loopId,
+                replied.repliedToMessageIds,
+            );
             try {
                 await this.#onReply({
                     ownerId: this.#ownerId,
                     workspaceId: workspaceName,
                     sessionName,
                     text,
-                    op,
+                    op: replied.op,
                     ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
                 });
             } catch (error) {
@@ -1524,30 +1511,27 @@ class ServiceConnection {
         workspaceName: string,
         sessionName: string,
         replied: SessionReplied,
-    ): Promise<{ readonly op: "send" | "done" | "fail"; readonly text: string } | null> {
+    ): Promise<string | null> {
         try {
             const conn = await this.#getConnection();
-            const coord = parseLogCoordinate(replied.reply.coordinate);
-            const params =
-                coord !== null
-                    ? {
-                          loopSeq: coord.loopSeq,
-                          turnSeq: coord.turnSeq,
-                          sequence: coord.sequence,
-                          limit: 1,
-                      }
-                    : {
-                          loopId: replied.loopId,
-                          limit: 50,
-                      };
-            const res = await this.#action(conn, "log.read", params, {
-                workspaceId,
-                workspace: workspaceName,
-                session: sessionName,
-            });
-            const exact = res.entries.find((item) => item.id === replied.reply.id);
-            const chosen = exact ?? (coord !== null ? res.entries[0] : undefined);
-            return extractLogEntryReply(chosen);
+            const rawRead = await this.#action(
+                conn,
+                "entry.read",
+                { target: replied.uri },
+                {
+                    workspaceId,
+                    workspace: workspaceName,
+                    session: sessionName,
+                },
+            );
+            const readRes = Validator.assertEntryReadResult(rawRead);
+            if (readRes.status !== 200 || readRes.entry === null) {
+                return null;
+            }
+            const channel = readRes.entry.channels[""] ?? readRes.entry.channels.body;
+            return typeof channel?.content === "string" && channel.content.trim().length > 0
+                ? channel.content
+                : null;
         } catch (error) {
             this.#onError?.(this.#ownerId, "reply-read", error);
             return null;
@@ -1575,19 +1559,8 @@ class ServiceConnection {
         if (plurnkMeta !== null && plurnkMeta.state === "proposed") {
             return;
         }
-        // SessionTranslator also emits agent_message_chunk for bodied `wait` rows;
-        // deliver only explicit speech operations (send / done / fail).
-        let op: "send" | "done" | "fail" = "done";
-        if (plurnkMeta !== null && plurnkMeta.op !== undefined) {
-            if (
-                plurnkMeta.op !== "send" &&
-                plurnkMeta.op !== "done" &&
-                plurnkMeta.op !== "fail"
-            ) {
-                return;
-            }
-            op = plurnkMeta.op;
-        }
+        const op: "send" | "done" | "fail" =
+            plurnkMeta?.op === "send" || plurnkMeta?.op === "fail" ? plurnkMeta.op : "done";
 
         const resolvedSession = await this.#resolveSessionFromAcpId(params.sessionId);
         if (resolvedSession === null) {
@@ -1621,11 +1594,24 @@ class ServiceConnection {
             Number.isSafeInteger(plurnkMeta.loopId)
                 ? plurnkMeta.loopId
                 : null;
+        const repliedToIds: string[] = [];
+        if (plurnkMeta !== null) {
+            if (Array.isArray(plurnkMeta.repliedToMessageIds)) {
+                for (const item of plurnkMeta.repliedToMessageIds) {
+                    if (typeof item === "string" && item.length > 0) {
+                        repliedToIds.push(item);
+                    }
+                }
+            }
+            if (typeof plurnkMeta.inReplyTo === "string" && plurnkMeta.inReplyTo.length > 0) {
+                repliedToIds.push(plurnkMeta.inReplyTo);
+            }
+        }
         const replyToMessageId = this.#resolveReplyTarget(
             workspaceName,
             sessionName,
             loopId,
-            plurnkMeta,
+            repliedToIds,
         );
         try {
             await this.#onReply({
@@ -1645,22 +1631,9 @@ class ServiceConnection {
         workspaceName: string,
         sessionName: string,
         loopId: number | null,
-        plurnkMeta: Record<string, unknown> | null,
+        repliedToMessageIds?: readonly string[],
     ): string | undefined {
-        const candidates: string[] = [];
-        if (plurnkMeta !== null) {
-            if (Array.isArray(plurnkMeta.repliedToMessageIds)) {
-                for (const item of plurnkMeta.repliedToMessageIds) {
-                    if (typeof item === "string" && item.length > 0) {
-                        candidates.push(item);
-                    }
-                }
-            }
-            if (typeof plurnkMeta.inReplyTo === "string" && plurnkMeta.inReplyTo.length > 0) {
-                candidates.push(plurnkMeta.inReplyTo);
-            }
-        }
-        for (const msgId of candidates) {
+        for (const msgId of repliedToMessageIds ?? []) {
             const mapped = this.#promptReplyTargets.get(msgId);
             if (mapped !== undefined) {
                 return mapped;

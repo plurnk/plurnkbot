@@ -1,8 +1,7 @@
 // {§plurnkbot-chat-bridge}
-// SSE Watch client for plurnk-service GET /notifications validated directly against
-// @plurnk/plurnk-contracts (DaemonNotificationEnvelope + Validator.assertDaemonNotification).
+// Passive SSE Watch client for plurnk-service GET /notifications?passive=1 validated directly
+// against @plurnk/plurnk-contracts (DaemonNotificationEnvelope + Validator.assertDaemonNotification).
 import {
-    isRecord,
     Validator,
     type DaemonNotificationEnvelope,
     type DaemonNotificationEvent,
@@ -36,17 +35,6 @@ export type DaemonEventEnvelope = Exclude<
     { readonly event: "notifications/snapshot" | "notifications/resync" }
 >;
 
-export interface LogCoordinate {
-    readonly loopSeq: number;
-    readonly turnSeq: number;
-    readonly sequence: number;
-}
-
-export interface ExtractedLogReply {
-    readonly op: "send" | "done" | "fail";
-    readonly text: string;
-}
-
 export interface SseFrame {
     readonly event: string;
     readonly data: string;
@@ -56,6 +44,7 @@ export interface SseFrame {
 
 export interface NotificationsClientOptions {
     readonly daemonOrigin: string;
+    readonly passive?: boolean;
     readonly getBearerToken?: () => Promise<string | null>;
     readonly fetchImpl?: typeof globalThis.fetch;
     readonly initialReconnectMs?: number;
@@ -65,103 +54,6 @@ export interface NotificationsClientOptions {
     readonly onResync?: (resync: NotificationsResync) => void | Promise<void>;
     readonly onConnect?: () => void | Promise<void>;
     readonly onError?: (error: unknown) => void;
-}
-
-function parseJsonOrValue(raw: unknown): unknown {
-    if (typeof raw !== "string") return raw;
-    const trimmed = raw.trim();
-    if (trimmed.length === 0) return raw;
-    if (
-        (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
-        (trimmed.startsWith("[") && trimmed.endsWith("]"))
-    ) {
-        try {
-            return JSON.parse(trimmed) as unknown;
-        } catch {
-            return raw;
-        }
-    }
-    return raw;
-}
-
-function asAttrRecord(raw: unknown): Record<string, unknown> {
-    const parsed = parseJsonOrValue(raw);
-    return isRecord(parsed) ? parsed : {};
-}
-
-function extractEntryText(
-    parsedTx: unknown,
-    attrs: Readonly<Record<string, unknown>>,
-    parsedRx: unknown,
-): string {
-    if (typeof parsedTx === "string" && parsedTx.length > 0) {
-        return parsedTx;
-    }
-    if (isRecord(parsedTx)) {
-        if (typeof parsedTx.body === "string" && parsedTx.body.length > 0) {
-            return parsedTx.body;
-        }
-        if (isRecord(parsedTx.body)) {
-            if (typeof parsedTx.body.raw === "string" && parsedTx.body.raw.length > 0) {
-                return parsedTx.body.raw;
-            }
-            if (parsedTx.body.json !== undefined && parsedTx.body.json !== null) {
-                return typeof parsedTx.body.json === "string"
-                    ? parsedTx.body.json
-                    : JSON.stringify(parsedTx.body.json);
-            }
-        }
-        for (const key of ["text", "message"]) {
-            if (typeof parsedTx[key] === "string" && parsedTx[key].length > 0) {
-                return parsedTx[key];
-            }
-        }
-    }
-    for (const key of ["body", "content", "text", "message"]) {
-        if (typeof attrs[key] === "string" && attrs[key].length > 0) {
-            return attrs[key];
-        }
-    }
-    if (isRecord(parsedRx)) {
-        for (const key of ["content", "text", "message", "body"]) {
-            if (typeof parsedRx[key] === "string" && parsedRx[key].length > 0) {
-                return parsedRx[key];
-            }
-        }
-    }
-    return "";
-}
-
-export function extractLogEntryReply(rawEntry: unknown): ExtractedLogReply | null {
-    if (!isRecord(rawEntry)) return null;
-    const op = rawEntry.op;
-    if (op !== "send" && op !== "done" && op !== "fail") {
-        return null;
-    }
-    const attrs = asAttrRecord(rawEntry.attrs);
-    const parsedTx = parseJsonOrValue(rawEntry.tx);
-    const parsedRx = parseJsonOrValue(rawEntry.rx);
-    const text = extractEntryText(parsedTx, attrs, parsedRx);
-    if (text.trim().length === 0) {
-        return null;
-    }
-    return { op, text };
-}
-
-export function parseLogCoordinate(coordinate: string): LogCoordinate | null {
-    const match = /^([1-9]\d*)\/([1-9]\d*)\/([1-9]\d*)$/u.exec(coordinate.trim());
-    if (match === null) return null;
-    const loopSeq = Number(match[1]);
-    const turnSeq = Number(match[2]);
-    const sequence = Number(match[3]);
-    if (
-        !Number.isSafeInteger(loopSeq) ||
-        !Number.isSafeInteger(turnSeq) ||
-        !Number.isSafeInteger(sequence)
-    ) {
-        return null;
-    }
-    return { loopSeq, turnSeq, sequence };
 }
 
 export class SseParser {
@@ -254,10 +146,16 @@ export class SseParser {
     }
 }
 
-export function buildNotificationsUrl(daemonOrigin: string): string {
+export function buildNotificationsUrl(
+    daemonOrigin: string,
+    options: { readonly passive?: boolean } = {},
+): string {
     const url = new URL("/notifications", daemonOrigin);
     for (const eventName of SUBSCRIBED_NOTIFICATION_EVENTS) {
         url.searchParams.append("event", eventName);
+    }
+    if (options.passive !== false) {
+        url.searchParams.set("passive", "1");
     }
     return url.toString();
 }
@@ -287,7 +185,9 @@ export default class NotificationsClient {
     #connectedWaiters = new Set<() => void>();
 
     constructor(options: NotificationsClientOptions) {
-        this.#url = buildNotificationsUrl(options.daemonOrigin);
+        this.#url = buildNotificationsUrl(options.daemonOrigin, {
+            ...(options.passive !== undefined ? { passive: options.passive } : {}),
+        });
         this.#getBearerToken = options.getBearerToken;
         this.#fetchImpl = options.fetchImpl ?? globalThis.fetch;
         this.#initialReconnectMs = options.initialReconnectMs ?? DEFAULT_INITIAL_RECONNECT_MS;

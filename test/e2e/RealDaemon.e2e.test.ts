@@ -312,7 +312,11 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
 
         // Wait for the real session/requestPermission card to arrive in Alice's private DM!
         await waitFor(
-            () => fakeTg.sentMessages.slice(sentBeforeScenario2).some((m) => m.chatId === "1001" && m.inlineKeyboard !== null),
+            () =>
+                fakeTg.sentMessages
+                    .slice(sentBeforeScenario2)
+                    .some((m) => m.chatId === "1001" && m.inlineKeyboard !== null) &&
+                bot.chatBridge.hasPendingInteraction("1001"),
             "owner DM proposal card for gated plurnkbot.send_message",
         );
         // Verify lazy media was actually downloaded via HTTP getFile + /file/bot...
@@ -320,7 +324,6 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
             fakeTg.downloadedFiles.includes("photos/bob-board.png"),
             "lazy MCP resource read must download Bob's photo on demand over HTTP",
         );
-        assert.equal(bot.chatBridge.hasPendingInteraction("1001"), true);
 
         // Verify group received ONLY a neutral button-free placeholder (no Approve buttons in group!)
         await waitFor(
@@ -445,10 +448,14 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
             () =>
                 fakeTg.sentMessages
                     .slice(sentBeforeScenario3)
-                    .some((m) => m.chatId === "1001" && m.text.includes("Which environment") && m.inlineKeyboard !== null),
+                    .some(
+                        (m) =>
+                            m.chatId === "1001" &&
+                            m.text.includes("Which environment") &&
+                            m.inlineKeyboard !== null,
+                    ) && bot.chatBridge.hasPendingInteraction("1001"),
             "real DM elicitation card from plurnk.question",
         );
-        assert.equal(bot.chatBridge.hasPendingInteraction("1001"), true);
 
         const elicCard = fakeTg.sentMessages
             .slice(sentBeforeScenario3)
@@ -556,6 +563,29 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
                             m.text.includes("Other "),
                     ),
             "Scenario 5 real /storage domain breakdown",
+        );
+
+        // Verify passive ACP + passive /notifications + GET /storage probe leave daemon quiescent
+        const quiescenceDeadline = Date.now() + 5_000;
+        let lastQuiescence: { idle?: boolean; blockers?: unknown[] } | null = null;
+        while (Date.now() < quiescenceDeadline) {
+            const qRes = await fetch(`${svc.origin}/quiescence`);
+            if (qRes.ok) {
+                lastQuiescence = (await qRes.json()) as { idle?: boolean; blockers?: unknown[] };
+                if (
+                    lastQuiescence.idle === true &&
+                    Array.isArray(lastQuiescence.blockers) &&
+                    lastQuiescence.blockers.length === 0
+                ) {
+                    break;
+                }
+            }
+            await new Promise((r) => setTimeout(r, 25));
+        }
+        assert.deepEqual(
+            { idle: lastQuiescence?.idle, blockers: lastQuiescence?.blockers },
+            { idle: true, blockers: [] },
+            "passive bridge + GET /storage leaves real plurnk-service quiescent",
         );
 
         const fatalDiagnostics = diagnostics.filter((d) => d.event.includes("error"));

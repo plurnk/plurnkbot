@@ -34,8 +34,6 @@ import ChatBridge, {
 import { SqliteChatStateStore } from "./ChatStateStore.ts";
 import {
     buildNotificationsUrl,
-    extractLogEntryReply,
-    parseLogCoordinate,
     SseParser,
     SUBSCRIBED_NOTIFICATION_EVENTS,
 } from "./NotificationsClient.ts";
@@ -312,15 +310,16 @@ describe("{§plurnkbot-chat-bridge} Telegram client, SSE parser, opaque thread m
         assert.ok(veryLongDisambiguated.endsWith("_2"));
     });
 
-    it("{§plurnkbot-chat-bridge} builds Watch-plane notifications URL, parses snapshot/replied frames, and extracts full log replies", () => {
+    it("{§plurnkbot-chat-bridge} builds passive Watch-plane notifications URL and validates canonical snapshot/replied frames", () => {
         const url = new URL(buildNotificationsUrl("http://127.0.0.1:1066"));
         assert.equal(url.pathname, "/notifications");
         assert.deepEqual(url.searchParams.getAll("event"), [...SUBSCRIBED_NOTIFICATION_EVENTS]);
+        assert.equal(url.searchParams.get("passive"), "1");
         assert.ok(!url.searchParams.getAll("event").includes("log/entry"));
 
         const parser = new SseParser();
         const frames = parser.push(
-            'id: ep-1:42\nevent: session/replied\ndata: {"id":42,"event":"session/replied","timestamp":1,"workspaceId":7,"sessionId":3,"data":{"sessionId":3,"loopId":4,"loopSeq":1,"reply":{"id":9,"coordinate":"1/1/2","completion":200,"at":1,"excerpt":"All set!","continued":false}}}\n\n',
+            'id: ep-1:42\nevent: session/replied\ndata: {"id":42,"event":"session/replied","timestamp":1,"workspaceId":7,"sessionId":3,"data":{"sessionId":3,"workspaceName":"plurnkbot","sessionName":"chat","loopId":4,"loopSeq":1,"op":"done","uri":"log:///1/1/2/done","reply":{"id":9,"coordinate":"1/1/2","completion":200,"at":1,"excerpt":"All set!","continued":false}}}\n\n',
         );
         assert.equal(frames.length, 1);
         assert.equal(frames[0].id, "ep-1:42");
@@ -368,8 +367,12 @@ describe("{§plurnkbot-chat-bridge} Telegram client, SSE parser, opaque thread m
         assert.equal(repliedEnvelope.event, "session/replied");
         assert.deepEqual(repliedEnvelope.data, {
             sessionId: 3,
+            workspaceName: "plurnkbot",
+            sessionName: "chat",
             loopId: 4,
             loopSeq: 1,
+            op: "done",
+            uri: "log:///1/1/2/done",
             reply: {
                 id: 9,
                 coordinate: "1/1/2",
@@ -379,18 +382,6 @@ describe("{§plurnkbot-chat-bridge} Telegram client, SSE parser, opaque thread m
                 continued: false,
             },
         });
-        assert.deepEqual(parseLogCoordinate("1/2/3"), { loopSeq: 1, turnSeq: 2, sequence: 3 });
-        assert.equal(parseLogCoordinate("1/2/0"), null);
-        assert.equal(parseLogCoordinate("bad"), null);
-
-        assert.deepEqual(
-            extractLogEntryReply({
-                id: 9,
-                op: "done",
-                tx: { body: { raw: "Line 1\nLine 2" } },
-            }),
-            { op: "done", text: "Line 1\nLine 2" },
-        );
 
         const rec = JSON.parse(
             formatTranscriptRecord({

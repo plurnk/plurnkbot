@@ -425,7 +425,24 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                     .onRequest(
                         "_plurnk/action",
                         (raw) => raw as Record<string, unknown>,
-                        async () => ({ results: [{ status: 200 }] }),
+                        async ({ params }) => {
+                            if (params.kind === "entry.write") {
+                                const p = (params.params ?? {}) as {
+                                    target?: string;
+                                    content?: string;
+                                };
+                                return {
+                                    entryId: 1,
+                                    target: p.target ?? "session://chat/chat/2026-12-01.jsonl",
+                                    channel: "body",
+                                    mimetype: "application/jsonl",
+                                    created: true,
+                                    changed: true,
+                                    bytes: Buffer.byteLength(p.content ?? "", "utf8"),
+                                };
+                            }
+                            return { results: [{ status: 200 }] };
+                        },
                     ),
         });
         const acpHandler = createNodeHttpHandler(acpServer);
@@ -754,7 +771,7 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         await thirdPerm;
     });
 
-    it("{§plurnkbot-chat-bridge} hydrates Watch snapshot, delivers session/replied directly or via log.read when continued, handles workspace/renamed, and deduplicates replays", async (t) => {
+    it("{§plurnkbot-chat-bridge} hydrates Watch snapshot, delivers session/replied directly or via entry.read when continued, handles workspace/renamed, and deduplicates replays", async (t) => {
         const logReadRequests: Array<Record<string, unknown>> = [];
         const promptPayloads: Array<readonly Record<string, unknown>[]> = [];
         const activeSseResponses = new Set<ServerResponse>();
@@ -810,20 +827,42 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                         "_plurnk/action",
                         (raw) => raw as Record<string, unknown>,
                         async ({ params }) => {
-                            if (params.kind === "log.read") {
-                                logReadRequests.push(params);
+                            if (params.kind === "entry.write") {
+                                const p = (params.params ?? {}) as {
+                                    target?: string;
+                                    content?: string;
+                                };
                                 return {
-                                    entries: [
-                                        {
-                                            id: 202,
-                                            op: "done",
-                                            tx: {
-                                                body: {
-                                                    raw: "First line of report\nSecond line with **bold** detail",
-                                                },
+                                    entryId: 1,
+                                    target: p.target ?? "session://chat/chat/2026-12-01.jsonl",
+                                    channel: "body",
+                                    mimetype: "application/jsonl",
+                                    created: true,
+                                    changed: true,
+                                    bytes: Buffer.byteLength(p.content ?? "", "utf8"),
+                                };
+                            }
+                            if (params.kind === "entry.read") {
+                                logReadRequests.push(params);
+                                const content =
+                                    "First line of report\nSecond line with **bold** detail";
+                                const len = Array.from(content).length;
+                                return {
+                                    status: 200,
+                                    entry: {
+                                        entryId: 202,
+                                        target: "log:///2/1/3/done",
+                                        channels: {
+                                            "": {
+                                                content,
+                                                contentOffset: 0,
+                                                contentLength: len,
+                                                mimetype: "text/markdown",
+                                                weight: len,
+                                                state: "static",
                                             },
                                         },
-                                    ],
+                                    },
                                 };
                             }
                             return { results: [{ status: 200 }] };
@@ -971,7 +1010,7 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             })}\n\n`,
         );
 
-        // 3. Short single-line session/replied (continued: false) delivers directly with zero log.read RPC
+        // 3. Short single-line session/replied (continued: false) delivers directly with zero entry.read RPC
         sse.write(
             `id: ep-1:12\nevent: session/replied\ndata: ${JSON.stringify({
                 id: 12,
@@ -981,8 +1020,12 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                 sessionId: 8,
                 data: {
                     sessionId: 8,
+                    workspaceName: "beta",
+                    sessionName: "dm",
                     loopId: 50,
                     loopSeq: 1,
+                    op: "done",
+                    uri: "log:///1/1/1/done",
                     reply: {
                         id: 201,
                         coordinate: "1/1/1",
@@ -1017,7 +1060,7 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             })}\n\n`,
         );
 
-        // 5. Multi-line session/replied (continued: true) resolves full body via log.read and preserves replyToMessageId
+        // 5. Multi-line session/replied (continued: true) resolves full body via entry.read(uri) and preserves replyToMessageId
         const longRepliedEnvelope = JSON.stringify({
             id: 14,
             event: "session/replied",
@@ -1026,8 +1069,13 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             sessionId: 7,
             data: {
                 sessionId: 7,
+                workspaceName: "alpha-renamed",
+                sessionName: "chat",
                 loopId: 44,
                 loopSeq: 2,
+                op: "done",
+                uri: "log:///2/1/3/done",
+                repliedToMessageIds: ["msg-1"],
                 reply: {
                     id: 202,
                     coordinate: "2/1/3",
@@ -1082,11 +1130,11 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         assert.equal(replies.length, 2, "duplicate replay of reply id 202 must be ignored");
         assert.equal(logReadRequests.length, 1);
         assert.deepEqual(logReadRequests[0], {
-            kind: "log.read",
+            kind: "entry.read",
             workspaceId: 1,
             workspace: "alpha-renamed",
             session: "chat",
-            params: { loopSeq: 2, turnSeq: 1, sequence: 3, limit: 1 },
+            params: { target: "log:///2/1/3/done" },
         });
         assert.deepEqual(replies[1], {
             workspaceId: "alpha-renamed",
@@ -1193,7 +1241,7 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         });
     });
 
-    it("{§plurnkbot-chat-bridge} delivers ACP session/update speech with 1:1 reply threading, skips bodied waits, deduplicates Watch session/replied, and handles owner-DM elicitation/create (form + url) and /storage", async (t) => {
+    it("{§plurnkbot-chat-bridge} delivers ACP session/update speech with 1:1 reply threading, deduplicates Watch session/replied, and handles owner-DM elicitation/create (form + url) and /storage", async (t) => {
         let agentConn: AgentConnection | null = null;
         const activeSseResponses = new Set<ServerResponse>();
         const recordedPromptMeta: Array<Record<string, unknown>> = [];
@@ -1256,7 +1304,22 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                         "_plurnk/action",
                         (raw) => raw as Record<string, unknown>,
                         async ({ params }) => {
-                            if (params.kind === "log.read") {
+                            if (params.kind === "entry.write") {
+                                const p = (params.params ?? {}) as {
+                                    target?: string;
+                                    content?: string;
+                                };
+                                return {
+                                    entryId: 1,
+                                    target: p.target ?? "session://chat/chat/2026-12-01.jsonl",
+                                    channel: "body",
+                                    mimetype: "application/jsonl",
+                                    created: true,
+                                    changed: true,
+                                    bytes: Buffer.byteLength(p.content ?? "", "utf8"),
+                                };
+                            }
+                            if (params.kind === "entry.read") {
                                 logReadCount += 1;
                             }
                             if (params.kind === "workspace.list") {
@@ -1265,27 +1328,6 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                                         { id: 1, name: "telegram-100888" },
                                         { id: 2, name: "plurnkbot" },
                                     ],
-                                };
-                            }
-                            if (params.kind === "service.storage.status") {
-                                return {
-                                    state: "pressure",
-                                    scope: "auto",
-                                    quotaBytes: 104857600,
-                                    pressureThreshold: 0.8,
-                                    headroomBytes: 8_388_608,
-                                    usedBytes: 85_000_000,
-                                    percent: 81,
-                                    reclaimableBytes: 1_048_576,
-                                    breakdown: {
-                                        filesBytes: 40_000_000,
-                                        extendedBytes: 15_000_000,
-                                        sessionsBytes: 25_000_000,
-                                        otherBytes: 5_000_000,
-                                    },
-                                    workspaces: [],
-                                    largest: [],
-                                    measuredAt: "2026-12-01T00:00:00.000Z",
                                 };
                             }
                             if (params.kind === "service.storage.reclaim") {
@@ -1325,9 +1367,38 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                     ),
         });
         const acpHandler = createNodeHttpHandler(acpServer);
+        const acpUrls: string[] = [];
+        const storageUrls: string[] = [];
         const mockDaemon = createServer((req: IncomingMessage, res: ServerResponse) => {
             if (req.url?.startsWith("/acp")) {
+                acpUrls.push(req.url);
                 void acpHandler(req, res);
+                return;
+            }
+            if (req.url?.startsWith("/storage")) {
+                storageUrls.push(req.url);
+                res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+                res.end(
+                    JSON.stringify({
+                        state: "pressure",
+                        scope: "auto",
+                        quotaBytes: 104857600,
+                        pressureThreshold: 0.8,
+                        headroomBytes: 8_388_608,
+                        usedBytes: 85_000_000,
+                        percent: 81,
+                        reclaimableBytes: 1_048_576,
+                        breakdown: {
+                            filesBytes: 40_000_000,
+                            extendedBytes: 15_000_000,
+                            sessionsBytes: 25_000_000,
+                            otherBytes: 5_000_000,
+                        },
+                        workspaces: [],
+                        largest: [],
+                        measuredAt: "2026-12-01T00:00:00.000Z",
+                    }),
+                );
                 return;
             }
             if (req.url?.startsWith("/notifications")) {
@@ -1483,16 +1554,7 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         const conn = agentConn as AgentConnection | null;
         assert.ok(conn !== null);
 
-        // Bodied wait & proposed speech must be ignored
-        conn.client.notify(methods.client.session.update, {
-            sessionId: "1#chat",
-            update: {
-                sessionUpdate: "agent_message_chunk",
-                messageId: "1/1/1",
-                content: { type: "text", text: "waiting on background stream..." },
-                _meta: { plurnk: { id: 500, op: "wait", coordinate: "1/1/1", loopId: 77 } },
-            },
-        });
+        // Proposed speech must be ignored
         conn.client.notify(methods.client.session.update, {
             sessionId: "1#chat",
             update: {
@@ -1571,8 +1633,13 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                     sessionId: 11,
                     data: {
                         sessionId: 11,
+                        workspaceName: "telegram-100888",
+                        sessionName: "chat",
                         loopId: 77,
                         loopSeq: 1,
+                        op: "done",
+                        uri: "log:///1/2/2/done",
+                        repliedToMessageIds: [alicePromptMsgId],
                         reply: {
                             id: 503,
                             coordinate: "1/2/2",
@@ -1862,7 +1929,7 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         assert.equal(recordedPromptMeta.at(-1)?.reply, false);
         assert.equal(recordedPromptMeta.at(-1)?.wake, false);
 
-        // 4. Native service.storage.status / reclaim telemetry + DM /storage commands + connectOwner
+        // 4. Direct HTTP GET /storage probe + service.storage.reclaim + DM /storage commands + connectOwner
         const target = { ownerId: "1001", origin: `http://127.0.0.1:${daemonPort}` };
         const storage = await acpBridge.getStorageStatus(target, { refresh: true });
         assert.ok(storage !== null);
@@ -1873,6 +1940,11 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         assert.equal(storage.breakdown.extendedBytes, 15_000_000);
         assert.equal(storage.breakdown.sessionsBytes, 25_000_000);
         assert.equal(storage.breakdown.otherBytes, 5_000_000);
+        assert.ok(storageUrls.includes("/storage?refresh=1"), "getStorageStatus hits HTTP GET /storage?refresh=1");
+        assert.ok(
+            acpUrls.length > 0 && acpUrls.every((u) => u.includes("passive=1")),
+            "PlurnkAcpBridge marks its ACP HTTP transport passive=1",
+        );
         await acpBridge.connectOwner(target);
 
         await bridge.processEvent({
@@ -1924,7 +1996,7 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             timestamp: Date.now(),
             workspaceId: 1,
             sessionId: null,
-            data: { id: 1, deletedFiles: true, reclaimedBytes: 4096 },
+            data: { id: 1, name: "telegram-100888", deletedFiles: true, reclaimedBytes: 4096 },
         });
         for (const sseRes of activeSseResponses) {
             sseRes.write(`id: ep-1:50\nevent: workspace/deleted\ndata: ${deletedEnvelope}\n\n`);
