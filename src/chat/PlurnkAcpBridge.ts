@@ -15,15 +15,25 @@ import {
     type RequestPermissionResponse,
     type UpdateSessionNotification,
 } from "@agentclientprotocol/sdk/experimental/v2/unstable";
+import {
+    isRecord,
+    Validator,
+    type NotificationsSnapshot,
+    type ServiceStorageReclaimResult,
+    type ServiceStorageStatus,
+    type SessionReplied,
+    type StorageBreakdown,
+} from "@plurnk/plurnk-contracts";
+import type { PlurnkActionMap, PlurnkActionName } from "@plurnk/plurnk-acp/client";
 import NotificationsClient, {
     extractLogEntryReply,
     parseLogCoordinate,
-    parseSessionReplied,
-    type DaemonNotificationEnvelope,
-    type NotificationsSnapshotPayload,
-    type SessionRepliedPayload,
+    type DaemonEventEnvelope,
 } from "./NotificationsClient.ts";
 import { isTextMediaMimeType } from "./ChatAdapter.ts";
+
+export type { ServiceStorageReclaimResult, ServiceStorageStatus, StorageBreakdown };
+export type ServiceStorageQuotaState = ServiceStorageStatus["state"];
 
 const MAX_TRACKED_LOOPS_PER_TARGET = 256;
 const MAX_DELIVERED_REPLIES_PER_TARGET = 512;
@@ -184,32 +194,6 @@ export interface WorkspaceDeletedEvent {
     readonly reclaimedBytes: number;
 }
 
-export type ServiceStorageQuotaState = "unlimited" | "normal" | "pressure" | "exceeded";
-
-export interface ServiceStorageBreakdown {
-    readonly filesBytes: number;
-    readonly extendedBytes: number;
-    readonly sessionsBytes: number;
-    readonly otherBytes: number;
-}
-
-export interface ServiceStorageStatus {
-    readonly state: ServiceStorageQuotaState;
-    readonly quotaBytes: number | null;
-    readonly usedBytes: number;
-    readonly percent: number | null;
-    readonly reclaimableBytes: number;
-    readonly breakdown: ServiceStorageBreakdown;
-    readonly measuredAt: string;
-}
-
-export interface ServiceStorageReclaimResult {
-    readonly bytesBefore: number;
-    readonly bytesAfter: number;
-    readonly reclaimedBytes: number;
-    readonly status: ServiceStorageStatus | null;
-}
-
 export interface AcpBridgePort {
     promptSession(request: PromptSessionRequest): Promise<PromptSessionReceipt>;
     appendSessionEntry(request: EntryAppendRequest): Promise<void>;
@@ -220,8 +204,8 @@ export interface AcpBridgePort {
     getStorageStatus?(
         target: PlurnkTargetCoords,
         options?: { readonly refresh?: boolean },
-    ): Promise<ServiceStorageStatus | null>;
-    reclaimStorage?(target: PlurnkTargetCoords): Promise<ServiceStorageReclaimResult | null>;
+    ): Promise<ServiceStorageStatus>;
+    reclaimStorage?(target: PlurnkTargetCoords): Promise<ServiceStorageReclaimResult>;
     connectOwner?(target: PlurnkTargetCoords): Promise<void>;
     stopOwner(ownerId: string): Promise<void>;
     stopAll(): Promise<void>;
@@ -246,10 +230,6 @@ interface BoundSession {
     readonly sessionId: number;
     readonly sessionName: string;
     readonly acpSessionId: string;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 const CHAT_PROMPT_MESSAGE_ID_PATTERN = /^(?:chat|dm):[^:]+:[^:]+:([^:]+)$/u;
@@ -350,66 +330,6 @@ function parseSingleFieldFormSchema(
         return { fieldName, valueType: "string", choices };
     }
     return { fieldName, valueType: "string" };
-}
-
-function parseServiceStorageStatus(raw: unknown): ServiceStorageStatus | null {
-    if (!isRecord(raw) || !isRecord(raw.breakdown)) {
-        return null;
-    }
-    const state = raw.state;
-    if (
-        state !== "unlimited" &&
-        state !== "normal" &&
-        state !== "pressure" &&
-        state !== "exceeded"
-    ) {
-        return null;
-    }
-    const usedBytes = typeof raw.usedBytes === "number" ? raw.usedBytes : null;
-    const quotaBytes =
-        raw.quotaBytes === null
-            ? null
-            : typeof raw.quotaBytes === "number"
-              ? raw.quotaBytes
-              : undefined;
-    const percent =
-        raw.percent === null
-            ? null
-            : typeof raw.percent === "number"
-              ? raw.percent
-              : undefined;
-    const reclaimableBytes =
-        typeof raw.reclaimableBytes === "number" ? raw.reclaimableBytes : 0;
-    const measuredAt =
-        typeof raw.measuredAt === "string" && raw.measuredAt.length > 0
-            ? raw.measuredAt
-            : new Date().toISOString();
-    if (usedBytes === null || quotaBytes === undefined || percent === undefined) {
-        return null;
-    }
-    const b = raw.breakdown;
-    if (
-        typeof b.filesBytes !== "number" ||
-        typeof b.extendedBytes !== "number" ||
-        typeof b.sessionsBytes !== "number" ||
-        typeof b.otherBytes !== "number"
-    ) {
-        return null;
-    }
-    return {
-        state,
-        quotaBytes,
-        usedBytes,
-        percent,
-        reclaimableBytes,
-        breakdown: {
-            filesBytes: b.filesBytes,
-            extendedBytes: b.extendedBytes,
-            sessionsBytes: b.sessionsBytes,
-            otherBytes: b.otherBytes,
-        },
-        measuredAt,
-    };
 }
 
 class ServiceConnection {
@@ -587,6 +507,25 @@ class ServiceConnection {
         };
     }
 
+    async #action<K extends PlurnkActionName>(
+        conn: ClientConnection,
+        kind: K,
+        params: PlurnkActionMap[K]["params"],
+        target?: {
+            readonly workspaceId?: number;
+            readonly workspace?: string;
+            readonly session?: string;
+        },
+    ): Promise<PlurnkActionMap[K]["result"]> {
+        return await conn.agent.request<PlurnkActionMap[K]["result"]>("_plurnk/action", {
+            kind,
+            ...(target?.workspaceId !== undefined ? { workspaceId: target.workspaceId } : {}),
+            ...(target?.workspace !== undefined ? { workspace: target.workspace } : {}),
+            ...(target?.session !== undefined ? { session: target.session } : {}),
+            params,
+        });
+    }
+
     async appendSessionEntry(request: EntryAppendRequest): Promise<void> {
         const bound = await this.#ensureSession(
             request.workspaceId,
@@ -599,25 +538,21 @@ class ServiceConnection {
             range: "-1",
             text: request.text,
         })});\n`;
-        const outcome = await conn.agent.request<{
-            readonly results?: ReadonlyArray<{
-                readonly status?: unknown;
-                readonly problem?: { readonly detail?: unknown };
-            }>;
-        }>("_plurnk/action", {
-            kind: "op.exec",
-            workspaceId: bound.workspaceId,
-            workspace: bound.workspaceName,
-            session: bound.sessionName,
-            params: { text: statement },
-        });
-        const first = Array.isArray(outcome?.results) ? outcome.results[0] : undefined;
-        const status = typeof first?.status === "number" ? first.status : 0;
+        const outcome = await this.#action(
+            conn,
+            "op.exec",
+            { text: statement },
+            {
+                workspaceId: bound.workspaceId,
+                workspace: bound.workspaceName,
+                session: bound.sessionName,
+            },
+        );
+        const first = outcome.results[0];
+        const status = first?.status ?? 0;
         if (status !== 200 && status !== 201 && status !== 304) {
             const detail =
-                typeof first?.problem?.detail === "string"
-                    ? first.problem.detail
-                    : `status ${status || "unknown"}`;
+                first?.problem?.detail ?? `status ${status || "unknown"}`;
             throw new Error(`Failed to append ${request.entryUri}: ${detail}`);
         }
     }
@@ -631,21 +566,19 @@ class ServiceConnection {
             request.sessionName,
         );
         const conn = await this.#getConnection();
-        const found = await conn.agent.request<{
-            readonly results?: ReadonlyArray<{
-                readonly status?: unknown;
-                readonly results?: unknown;
-            }>;
-        }>("_plurnk/action", {
-            kind: "op.exec",
-            workspaceId: bound.workspaceId,
-            workspace: bound.workspaceName,
-            session: bound.sessionName,
-            params: {
+        const found = await this.#action(
+            conn,
+            "op.exec",
+            {
                 text: `await plurnk.find(${JSON.stringify({ path: request.glob })});\n`,
             },
-        });
-        const first = Array.isArray(found?.results) ? found.results[0] : undefined;
+            {
+                workspaceId: bound.workspaceId,
+                workspace: bound.workspaceName,
+                session: bound.sessionName,
+            },
+        );
+        const first = found.results[0];
         if (first?.status !== 200 || !Array.isArray(first.results)) {
             return {};
         }
@@ -667,28 +600,21 @@ class ServiceConnection {
         let remainingBytes = request.maxBytes;
         for (const target of paths) {
             if (remainingBytes <= 0) break;
-            const readRes = await conn.agent.request<{
-                readonly status?: unknown;
-                readonly entry?: {
-                    readonly channels?: Readonly<Record<string, { readonly content?: unknown }>>;
-                } | null;
-            }>("_plurnk/action", {
-                kind: "entry.read",
-                workspaceId: bound.workspaceId,
-                workspace: bound.workspaceName,
-                session: bound.sessionName,
-                params: { target },
-            });
-            if (readRes?.status !== 200 || !isRecord(readRes.entry)) {
+            const rawRead = await this.#action(
+                conn,
+                "entry.read",
+                { target },
+                {
+                    workspaceId: bound.workspaceId,
+                    workspace: bound.workspaceName,
+                    session: bound.sessionName,
+                },
+            );
+            const readRes = Validator.assertEntryReadResult(rawRead);
+            if (readRes.status !== 200 || readRes.entry === null) {
                 continue;
             }
-            const channels = isRecord(readRes.entry.channels) ? readRes.entry.channels : null;
-            const bodyChannel =
-                channels !== null && isRecord(channels.body)
-                    ? channels.body
-                    : channels !== null && isRecord(channels[""])
-                      ? channels[""]
-                      : null;
+            const bodyChannel = readRes.entry.channels.body ?? readRes.entry.channels[""];
             const content = typeof bodyChannel?.content === "string" ? bodyChannel.content : null;
             if (content === null) continue;
 
@@ -706,25 +632,15 @@ class ServiceConnection {
 
     async listWorkspaces(): Promise<readonly RemoteWorkspaceSummary[]> {
         const conn = await this.#getConnection();
-        const res = await conn.agent.request<{ readonly workspaces?: unknown }>("_plurnk/action", {
-            kind: "workspace.list",
-            params: { archived: false },
-        });
-        if (!Array.isArray(res?.workspaces)) {
-            return [];
-        }
+        const res = await this.#action(conn, "workspace.list", { archived: false });
         const out: RemoteWorkspaceSummary[] = [];
         for (const item of res.workspaces) {
-            if (!isRecord(item)) continue;
-            if (typeof item.id !== "number" || typeof item.name !== "string" || item.name.length === 0) {
-                continue;
-            }
             this.#workspaceIdToName.set(item.id, item.name);
             out.push({
                 id: item.id,
                 name: item.name,
-                projectRoot: typeof item.projectRoot === "string" ? item.projectRoot : null,
-                projectLabel: typeof item.projectLabel === "string" ? item.projectLabel : null,
+                projectRoot: item.projectRoot ?? null,
+                projectLabel: item.projectLabel ?? null,
             });
         }
         return out;
@@ -735,90 +651,44 @@ class ServiceConnection {
         projectRoot?: string,
     ): Promise<RemoteWorkspaceSummary> {
         const conn = await this.#getConnection();
-        const res = await conn.agent.request<{
-            readonly workspaceId?: unknown;
-            readonly workspaceName?: unknown;
-            readonly projectRoot?: unknown;
-            readonly projectLabel?: unknown;
-        }>("_plurnk/action", {
-            kind: "workspace.create",
-            params: {
-                name,
-                ...(projectRoot !== undefined ? { projectRoot } : {}),
-            },
+        const res = await this.#action(conn, "workspace.create", {
+            name,
+            ...(projectRoot !== undefined ? { projectRoot } : {}),
         });
-        if (typeof res?.workspaceId !== "number" || typeof res?.workspaceName !== "string") {
-            throw new Error(`Plurnk workspace.create for ${name} returned incomplete metadata.`);
-        }
         this.#workspaceIdToName.set(res.workspaceId, res.workspaceName);
         return {
             id: res.workspaceId,
             name: res.workspaceName,
-            projectRoot: typeof res.projectRoot === "string" ? res.projectRoot : null,
-            projectLabel: typeof res.projectLabel === "string" ? res.projectLabel : null,
+            projectRoot: res.projectRoot ?? null,
+            projectLabel: res.projectLabel ?? null,
         };
     }
 
     async listSessions(workspaceName: string): Promise<readonly RemoteSessionSummary[]> {
         const conn = await this.#getConnection();
-        const res = await conn.agent.request<{ readonly sessions?: unknown }>("_plurnk/action", {
-            kind: "workspace.sessions",
-            workspace: workspaceName,
-            params: { archived: false },
-        });
-        if (!Array.isArray(res?.sessions)) {
-            return [];
-        }
-        const out: RemoteSessionSummary[] = [];
-        for (const item of res.sessions) {
-            if (!isRecord(item)) continue;
-            if (typeof item.id !== "number" || typeof item.name !== "string" || item.name.length === 0) {
-                continue;
-            }
-            out.push({ id: item.id, name: item.name });
-        }
-        return out;
+        const res = await this.#action(
+            conn,
+            "workspace.sessions",
+            { archived: false },
+            { workspace: workspaceName },
+        );
+        return res.sessions.map((item) => ({ id: item.id, name: item.name }));
     }
 
-    async getStorageStatus(refresh?: boolean): Promise<ServiceStorageStatus | null> {
+    async getStorageStatus(refresh?: boolean): Promise<ServiceStorageStatus> {
         const conn = await this.#getConnection();
-        let raw: unknown;
-        try {
-            raw = await conn.agent.request("_plurnk/action", {
-                kind: "service.storage.status",
-                params: refresh !== undefined ? { refresh } : {},
-            });
-        } catch {
-            return null;
-        }
-        return parseServiceStorageStatus(raw);
+        const raw = await this.#action(
+            conn,
+            "service.storage.status",
+            refresh !== undefined ? { refresh } : {},
+        );
+        return Validator.assertServiceStorageStatus(raw);
     }
 
-    async reclaimStorage(): Promise<ServiceStorageReclaimResult | null> {
+    async reclaimStorage(): Promise<ServiceStorageReclaimResult> {
         const conn = await this.#getConnection();
-        let raw: unknown;
-        try {
-            raw = await conn.agent.request("_plurnk/action", {
-                kind: "service.storage.reclaim",
-                params: {},
-            });
-        } catch {
-            return null;
-        }
-        if (
-            !isRecord(raw) ||
-            typeof raw.bytesBefore !== "number" ||
-            typeof raw.bytesAfter !== "number" ||
-            typeof raw.reclaimedBytes !== "number"
-        ) {
-            return null;
-        }
-        return {
-            bytesBefore: raw.bytesBefore,
-            bytesAfter: raw.bytesAfter,
-            reclaimedBytes: raw.reclaimedBytes,
-            status: parseServiceStorageStatus(raw.status),
-        };
+        const raw = await this.#action(conn, "service.storage.reclaim", {});
+        return Validator.assertServiceStorageReclaimResult(raw);
     }
 
     async connect(): Promise<void> {
@@ -1437,7 +1307,7 @@ class ServiceConnection {
         return conn;
     }
 
-    #applyWatchSnapshot(snapshot: NotificationsSnapshotPayload): void {
+    #applyWatchSnapshot(snapshot: NotificationsSnapshot): void {
         for (const ws of snapshot.workspaces) {
             if (ws.name.length > 0) {
                 this.#renameWorkspace(ws.id, ws.name);
@@ -1511,44 +1381,30 @@ class ServiceConnection {
         return previousName;
     }
 
-    async #handleNotification(envelope: DaemonNotificationEnvelope): Promise<void> {
-        if (envelope.event === "workspace/created" && isRecord(envelope.data)) {
-            if (
-                typeof envelope.data.id === "number" &&
-                typeof envelope.data.name === "string" &&
-                envelope.data.name.length > 0
-            ) {
+    async #handleNotification(envelope: DaemonEventEnvelope): Promise<void> {
+        if (envelope.event === "workspace/created") {
+            if (envelope.data.name.length > 0) {
                 this.#renameWorkspace(envelope.data.id, envelope.data.name);
             }
             return;
         }
 
-        if (envelope.event === "workspace/renamed" && isRecord(envelope.data)) {
-            if (
-                typeof envelope.data.id === "number" &&
-                typeof envelope.data.name === "string" &&
-                envelope.data.name.length > 0
-            ) {
+        if (envelope.event === "workspace/renamed") {
+            if (envelope.data.name.length > 0) {
                 this.#renameWorkspace(envelope.data.id, envelope.data.name);
             }
             return;
         }
 
-        if (envelope.event === "workspace/deleted" && isRecord(envelope.data)) {
-            const numericId =
-                typeof envelope.data.id === "number" ? envelope.data.id : envelope.workspaceId;
-            if (numericId === null) return;
-            const workspaceName = this.#evictWorkspace(numericId);
+        if (envelope.event === "workspace/deleted") {
+            const workspaceName = this.#evictWorkspace(envelope.data.id);
             if (workspaceName !== null && this.#onWorkspaceDeleted !== undefined) {
                 try {
                     await this.#onWorkspaceDeleted({
                         ownerId: this.#ownerId,
                         workspaceId: workspaceName,
-                        deletedFiles: envelope.data.deletedFiles === true,
-                        reclaimedBytes:
-                            typeof envelope.data.reclaimedBytes === "number"
-                                ? envelope.data.reclaimedBytes
-                                : 0,
+                        deletedFiles: envelope.data.deletedFiles,
+                        reclaimedBytes: envelope.data.reclaimedBytes,
                     });
                 } catch (error) {
                     this.#onError?.(this.#ownerId, "workspace-deleted", error);
@@ -1557,27 +1413,19 @@ class ServiceConnection {
             return;
         }
 
-        if (envelope.event === "session/created" && isRecord(envelope.data)) {
-            if (
-                typeof envelope.data.workspaceId === "number" &&
-                typeof envelope.data.id === "number" &&
-                typeof envelope.data.name === "string" &&
-                envelope.data.name.length > 0
-            ) {
-                const workspaceName =
-                    typeof envelope.data.workspaceName === "string" &&
-                    envelope.data.workspaceName.length > 0
-                        ? envelope.data.workspaceName
-                        : this.#workspaceIdToName.get(envelope.data.workspaceId);
-                if (workspaceName !== undefined) {
-                    this.#recordSession({
-                        workspaceId: envelope.data.workspaceId,
-                        workspaceName,
-                        sessionId: envelope.data.id,
-                        sessionName: envelope.data.name,
-                        acpSessionId: `${envelope.data.workspaceId}#${envelope.data.name}`,
-                    });
-                }
+        if (envelope.event === "session/created") {
+            const workspaceName =
+                envelope.data.workspaceName.length > 0
+                    ? envelope.data.workspaceName
+                    : this.#workspaceIdToName.get(envelope.data.workspaceId);
+            if (workspaceName !== undefined && envelope.data.name.length > 0) {
+                this.#recordSession({
+                    workspaceId: envelope.data.workspaceId,
+                    workspaceName,
+                    sessionId: envelope.data.id,
+                    sessionName: envelope.data.name,
+                    acpSessionId: `${envelope.data.workspaceId}#${envelope.data.name}`,
+                });
             }
             return;
         }
@@ -1585,9 +1433,7 @@ class ServiceConnection {
         if (envelope.workspaceId === null) return;
 
         if (envelope.event === "session/replied") {
-            const replied = parseSessionReplied(envelope.data);
-            if (replied === null) return;
-
+            const replied = envelope.data;
             let workspaceName = this.#workspaceIdToName.get(envelope.workspaceId);
             let sessionName = this.#sessionIdToName.get(replied.sessionId);
             if (workspaceName === undefined || sessionName === undefined) {
@@ -1638,25 +1484,19 @@ class ServiceConnection {
             return;
         }
 
-        if (
-            (envelope.event === "loop/started" || envelope.event === "loop/terminated") &&
-            isRecord(envelope.data)
-        ) {
-            const numericSessionId =
-                typeof envelope.data.sessionId === "number"
-                    ? envelope.data.sessionId
-                    : envelope.sessionId;
+        if (envelope.event === "loop/started" || envelope.event === "loop/terminated") {
+            const numericSessionId = envelope.data.sessionId;
             let workspaceName = this.#workspaceIdToName.get(envelope.workspaceId);
             let rawSessionName =
-                typeof envelope.data.sessionName === "string" && envelope.data.sessionName.length > 0
-                    ? envelope.data.sessionName
-                    : numericSessionId !== null
-                      ? this.#sessionIdToName.get(numericSessionId)
-                      : undefined;
+                envelope.event === "loop/started" &&
+                envelope.data.session !== undefined &&
+                envelope.data.session.name.length > 0
+                    ? envelope.data.session.name
+                    : this.#sessionIdToName.get(numericSessionId);
             if (workspaceName === undefined || rawSessionName === undefined) {
                 await this.refreshCatalog().catch(() => undefined);
                 workspaceName = this.#workspaceIdToName.get(envelope.workspaceId);
-                if (rawSessionName === undefined && numericSessionId !== null) {
+                if (rawSessionName === undefined) {
                     rawSessionName = this.#sessionIdToName.get(numericSessionId);
                 }
             }
@@ -1668,11 +1508,7 @@ class ServiceConnection {
                     state: envelope.event === "loop/started" ? "started" : "terminated",
                 });
             }
-            if (
-                envelope.event === "loop/terminated" &&
-                typeof envelope.data.loopId === "number" &&
-                workspaceName !== undefined
-            ) {
+            if (envelope.event === "loop/terminated" && workspaceName !== undefined) {
                 const suffix = `:${envelope.data.loopId}`;
                 for (const key of this.#loopReplyTargets.keys()) {
                     if (key.startsWith(`${workspaceName}#`) && key.endsWith(suffix)) {
@@ -1687,12 +1523,12 @@ class ServiceConnection {
         workspaceId: number,
         workspaceName: string,
         sessionName: string,
-        replied: SessionRepliedPayload,
+        replied: SessionReplied,
     ): Promise<{ readonly op: "send" | "done" | "fail"; readonly text: string } | null> {
         try {
             const conn = await this.#getConnection();
             const coord = parseLogCoordinate(replied.reply.coordinate);
-            const params: Record<string, number> =
+            const params =
                 coord !== null
                     ? {
                           loopSeq: coord.loopSeq,
@@ -1704,22 +1540,12 @@ class ServiceConnection {
                           loopId: replied.loopId,
                           limit: 50,
                       };
-            const res = await conn.agent.request<{ readonly entries?: unknown }>(
-                "_plurnk/action",
-                {
-                    kind: "log.read",
-                    workspaceId,
-                    workspace: workspaceName,
-                    session: sessionName,
-                    params,
-                },
-            );
-            if (!Array.isArray(res?.entries)) {
-                return null;
-            }
-            const exact = res.entries.find(
-                (item) => isRecord(item) && item.id === replied.reply.id,
-            );
+            const res = await this.#action(conn, "log.read", params, {
+                workspaceId,
+                workspace: workspaceName,
+                session: sessionName,
+            });
+            const exact = res.entries.find((item) => item.id === replied.reply.id);
             const chosen = exact ?? (coord !== null ? res.entries[0] : undefined);
             return extractLogEntryReply(chosen);
         } catch (error) {
@@ -1989,12 +1815,12 @@ export default class PlurnkAcpBridge implements AcpBridgePort {
     async getStorageStatus(
         target: PlurnkTargetCoords,
         options?: { readonly refresh?: boolean },
-    ): Promise<ServiceStorageStatus | null> {
+    ): Promise<ServiceStorageStatus> {
         const conn = await this.#getOrCreateConnection(target);
         return await conn.getStorageStatus(options?.refresh);
     }
 
-    async reclaimStorage(target: PlurnkTargetCoords): Promise<ServiceStorageReclaimResult | null> {
+    async reclaimStorage(target: PlurnkTargetCoords): Promise<ServiceStorageReclaimResult> {
         const conn = await this.#getOrCreateConnection(target);
         return await conn.reclaimStorage();
     }

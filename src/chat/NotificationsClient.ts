@@ -1,7 +1,16 @@
 // {§plurnkbot-chat-bridge}
-// SSE Watch client for plurnk-service GET /notifications (notifications/snapshot + Last-Event-ID
-// replay + session/replied) and reply body extraction helpers.
-export const SUBSCRIBED_NOTIFICATION_EVENTS = Object.freeze([
+// SSE Watch client for plurnk-service GET /notifications validated directly against
+// @plurnk/plurnk-contracts (DaemonNotificationEnvelope + Validator.assertDaemonNotification).
+import {
+    isRecord,
+    Validator,
+    type DaemonNotificationEnvelope,
+    type DaemonNotificationEvent,
+    type NotificationsResync,
+    type NotificationsSnapshot,
+} from "@plurnk/plurnk-contracts";
+
+export const SUBSCRIBED_NOTIFICATION_EVENTS: readonly DaemonNotificationEvent[] = Object.freeze([
     "workspace/created",
     "workspace/renamed",
     "workspace/deleted",
@@ -15,58 +24,17 @@ const STABLE_CONNECTION_MS = 10_000;
 const DEFAULT_INITIAL_RECONNECT_MS = 250;
 const DEFAULT_MAX_RECONNECT_MS = 5_000;
 
-export interface DaemonNotificationEnvelope {
-    readonly id: number;
-    readonly event: string;
-    readonly timestamp: number;
-    readonly workspaceId: number | null;
-    readonly sessionId: number | null;
-    readonly data: unknown;
-}
+export type {
+    DaemonNotificationEnvelope,
+    DaemonNotificationEvent,
+    NotificationsResync,
+    NotificationsSnapshot,
+};
 
-export interface NotificationsResyncPayload {
-    readonly reason: string;
-    readonly epoch: string;
-    readonly latestId: number;
-}
-
-export interface NotificationsSnapshotWorkspace {
-    readonly id: number;
-    readonly name: string;
-    readonly projectRoot: string | null;
-    readonly projectLabel: string | null;
-}
-
-export interface NotificationsSnapshotSession {
-    readonly workspaceId: number;
-    readonly id: number;
-    readonly name: string;
-}
-
-export interface NotificationsSnapshotPayload {
-    readonly reason: string;
-    readonly epoch: string;
-    readonly latestId: number;
-    readonly workspaces: readonly NotificationsSnapshotWorkspace[];
-    readonly sessions: readonly NotificationsSnapshotSession[];
-    readonly omitted: number;
-}
-
-export interface SessionReplySummary {
-    readonly id: number;
-    readonly coordinate: string;
-    readonly completion: 200 | 499;
-    readonly at: number;
-    readonly excerpt: string;
-    readonly continued: boolean;
-}
-
-export interface SessionRepliedPayload {
-    readonly sessionId: number;
-    readonly loopId: number;
-    readonly loopSeq: number;
-    readonly reply: SessionReplySummary;
-}
+export type DaemonEventEnvelope = Exclude<
+    DaemonNotificationEnvelope,
+    { readonly event: "notifications/snapshot" | "notifications/resync" }
+>;
 
 export interface LogCoordinate {
     readonly loopSeq: number;
@@ -86,29 +54,17 @@ export interface SseFrame {
     readonly retryMs: number | null;
 }
 
-export interface ProjectedAgentReply {
-    readonly entryId: number;
-    readonly loopId: number;
-    readonly sessionName: string;
-    readonly op: "send" | "done" | "fail";
-    readonly text: string;
-}
-
 export interface NotificationsClientOptions {
     readonly daemonOrigin: string;
     readonly getBearerToken?: () => Promise<string | null>;
     readonly fetchImpl?: typeof globalThis.fetch;
     readonly initialReconnectMs?: number;
     readonly maxReconnectMs?: number;
-    readonly onEvent: (envelope: DaemonNotificationEnvelope) => void | Promise<void>;
-    readonly onSnapshot?: (snapshot: NotificationsSnapshotPayload) => void | Promise<void>;
-    readonly onResync?: (resync: NotificationsResyncPayload) => void | Promise<void>;
+    readonly onEvent: (envelope: DaemonEventEnvelope) => void | Promise<void>;
+    readonly onSnapshot?: (snapshot: NotificationsSnapshot) => void | Promise<void>;
+    readonly onResync?: (resync: NotificationsResync) => void | Promise<void>;
     readonly onConnect?: () => void | Promise<void>;
     readonly onError?: (error: unknown) => void;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function parseJsonOrValue(raw: unknown): unknown {
@@ -176,15 +132,6 @@ function extractEntryText(
     return "";
 }
 
-function extractRepliedToList(parsedRx: unknown): readonly unknown[] | null {
-    if (!isRecord(parsedRx)) return null;
-    if (Array.isArray(parsedRx.repliedTo)) return parsedRx.repliedTo;
-    if (isRecord(parsedRx.receipt) && Array.isArray(parsedRx.receipt.repliedTo)) {
-        return parsedRx.receipt.repliedTo;
-    }
-    return null;
-}
-
 export function extractLogEntryReply(rawEntry: unknown): ExtractedLogReply | null {
     if (!isRecord(rawEntry)) return null;
     const op = rawEntry.op;
@@ -215,165 +162,6 @@ export function parseLogCoordinate(coordinate: string): LogCoordinate | null {
         return null;
     }
     return { loopSeq, turnSeq, sequence };
-}
-
-export function parseSessionReplied(raw: unknown): SessionRepliedPayload | null {
-    if (!isRecord(raw)) return null;
-    const sessionId = raw.sessionId;
-    const loopId = raw.loopId;
-    const loopSeq = raw.loopSeq;
-    const reply = raw.reply;
-    if (
-        typeof sessionId !== "number" ||
-        typeof loopId !== "number" ||
-        typeof loopSeq !== "number" ||
-        !isRecord(reply)
-    ) {
-        return null;
-    }
-    const id = reply.id;
-    const coordinate = reply.coordinate;
-    const completion = reply.completion;
-    const at = reply.at;
-    const excerpt = reply.excerpt;
-    const continued = reply.continued;
-    if (
-        typeof id !== "number" ||
-        typeof coordinate !== "string" ||
-        coordinate.length === 0 ||
-        (completion !== 200 && completion !== 499) ||
-        typeof at !== "number" ||
-        typeof excerpt !== "string" ||
-        typeof continued !== "boolean"
-    ) {
-        return null;
-    }
-    return {
-        sessionId,
-        loopId,
-        loopSeq,
-        reply: { id, coordinate, completion, at, excerpt, continued },
-    };
-}
-
-export function parseNotificationsSnapshot(raw: unknown): NotificationsSnapshotPayload | null {
-    const candidate = isRecord(raw) && isRecord(raw.data) ? raw.data : raw;
-    if (!isRecord(candidate)) return null;
-    if (
-        typeof candidate.reason !== "string" ||
-        typeof candidate.epoch !== "string" ||
-        typeof candidate.latestId !== "number" ||
-        !Array.isArray(candidate.workspaces) ||
-        !Array.isArray(candidate.sessions)
-    ) {
-        return null;
-    }
-    const workspaces: NotificationsSnapshotWorkspace[] = [];
-    for (const item of candidate.workspaces) {
-        if (!isRecord(item) || typeof item.id !== "number" || typeof item.name !== "string") {
-            continue;
-        }
-        workspaces.push({
-            id: item.id,
-            name: item.name,
-            projectRoot: typeof item.projectRoot === "string" ? item.projectRoot : null,
-            projectLabel: typeof item.projectLabel === "string" ? item.projectLabel : null,
-        });
-    }
-    const sessions: NotificationsSnapshotSession[] = [];
-    for (const item of candidate.sessions) {
-        if (
-            !isRecord(item) ||
-            typeof item.workspaceId !== "number" ||
-            typeof item.id !== "number" ||
-            typeof item.name !== "string"
-        ) {
-            continue;
-        }
-        sessions.push({
-            workspaceId: item.workspaceId,
-            id: item.id,
-            name: item.name,
-        });
-    }
-    return {
-        reason: candidate.reason,
-        epoch: candidate.epoch,
-        latestId: candidate.latestId,
-        workspaces,
-        sessions,
-        omitted: typeof candidate.omitted === "number" ? candidate.omitted : 0,
-    };
-}
-
-export function projectAgentReply(rawEntry: unknown): ProjectedAgentReply | null {
-    if (!isRecord(rawEntry)) return null;
-    if (rawEntry.inheritedHistory === true || rawEntry.inheritedHistory === 1) return null;
-
-    const entryId = rawEntry.id;
-    const loopId = rawEntry.loopId;
-    const sessionName = rawEntry.sessionName;
-    const origin = rawEntry.origin;
-    const op = rawEntry.op;
-    const statusRx = rawEntry.statusRx;
-
-    if (
-        typeof entryId !== "number" ||
-        typeof loopId !== "number" ||
-        typeof sessionName !== "string" ||
-        sessionName.length === 0 ||
-        typeof origin !== "string" ||
-        (op !== "send" && op !== "done" && op !== "fail")
-    ) {
-        return null;
-    }
-
-    const numericStatus = typeof statusRx === "number" ? statusRx : 200;
-    if (numericStatus < 200 || numericStatus >= 300) {
-        return null;
-    }
-
-    const attrs = asAttrRecord(rawEntry.attrs);
-    const parsedTx = parseJsonOrValue(rawEntry.tx);
-    const parsedRx = parseJsonOrValue(rawEntry.rx);
-    const text = extractEntryText(parsedTx, attrs, parsedRx);
-    if (text.trim().length === 0) {
-        return null;
-    }
-
-    const deliveredReply = attrs.kind === "reply";
-    if (origin !== "model" && !deliveredReply) {
-        return null;
-    }
-
-    const repliedTo = extractRepliedToList(parsedRx);
-    if (deliveredReply) {
-        const matchesSession =
-            repliedTo !== null &&
-            repliedTo.some(
-                (addr) => typeof addr === "string" && addr.startsWith(`message://${sessionName}/`),
-            );
-        if (!matchesSession) return null;
-        return { entryId, loopId, sessionName, op, text };
-    }
-
-    const scheme = typeof rawEntry.scheme === "string" ? rawEntry.scheme : null;
-    const toAttr = typeof attrs.to === "string" ? attrs.to : "";
-    const isInternalPeerTarget =
-        scheme === "session" ||
-        scheme === "workspace" ||
-        toAttr.startsWith("session://") ||
-        toAttr.startsWith("workspace://");
-    const isExternalResponse =
-        !isInternalPeerTarget &&
-        (repliedTo !== null ||
-            attrs.kind === "response" ||
-            attrs.kind === "message" ||
-            scheme === null ||
-            scheme === "acp" ||
-            scheme === "message");
-
-    return isExternalResponse ? { entryId, loopId, sessionName, op, text } : null;
 }
 
 export class SseParser {
@@ -472,42 +260,6 @@ export function buildNotificationsUrl(daemonOrigin: string): string {
         url.searchParams.append("event", eventName);
     }
     return url.toString();
-}
-
-function parseEnvelope(raw: unknown): DaemonNotificationEnvelope | null {
-    if (!isRecord(raw)) return null;
-    if (
-        typeof raw.id !== "number" ||
-        typeof raw.event !== "string" ||
-        typeof raw.timestamp !== "number"
-    ) {
-        return null;
-    }
-    return {
-        id: raw.id,
-        event: raw.event,
-        timestamp: raw.timestamp,
-        workspaceId: typeof raw.workspaceId === "number" ? raw.workspaceId : null,
-        sessionId: typeof raw.sessionId === "number" ? raw.sessionId : null,
-        data: raw.data,
-    };
-}
-
-function parseResync(raw: unknown): NotificationsResyncPayload | null {
-    const candidate = isRecord(raw) && isRecord(raw.data) ? raw.data : raw;
-    if (!isRecord(candidate)) return null;
-    if (
-        typeof candidate.reason !== "string" ||
-        typeof candidate.epoch !== "string" ||
-        typeof candidate.latestId !== "number"
-    ) {
-        return null;
-    }
-    return {
-        reason: candidate.reason,
-        epoch: candidate.epoch,
-        latestId: candidate.latestId,
-    };
 }
 
 export default class NotificationsClient {
@@ -703,30 +455,22 @@ export default class NotificationsClient {
         if (frame.retryMs !== null && frame.retryMs > 0) {
             this.#retryOverrideMs = frame.retryMs;
         }
-        let parsed: unknown;
+        let envelope: DaemonNotificationEnvelope;
         try {
-            parsed = JSON.parse(frame.data) as unknown;
-        } catch {
+            envelope = Validator.assertDaemonNotification(JSON.parse(frame.data) as unknown);
+        } catch (error) {
+            this.#onError?.(error);
             return;
         }
-        if (frame.event === "notifications/snapshot") {
-            const snapshot = parseNotificationsSnapshot(parsed);
-            if (snapshot !== null) {
-                await this.#onSnapshot?.(snapshot);
-            }
+        if (envelope.event === "notifications/snapshot") {
+            await this.#onSnapshot?.(envelope.data);
             return;
         }
-        if (frame.event === "notifications/resync") {
-            const resync = parseResync(parsed);
-            if (resync !== null) {
-                await this.#onResync?.(resync);
-            }
+        if (envelope.event === "notifications/resync") {
+            await this.#onResync?.(envelope.data);
             return;
         }
-        const envelope = parseEnvelope(parsed);
-        if (envelope !== null) {
-            await this.#onEvent(envelope);
-        }
+        await this.#onEvent(envelope);
     }
 
     #waitDelay(delayMs: number): Promise<void> {

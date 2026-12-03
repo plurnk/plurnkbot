@@ -2,6 +2,7 @@
 // Loopback-only, workspace-scoped Streamable HTTP MCP server (/mcp) authenticating Plurnk
 // via PlurnkBackend and strictly binding every chat action to X-Plurnk-Workspace / X-Plurnk-Session.
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { isRecord } from "@plurnk/plurnk-contracts";
 import {
     DEFAULT_MAX_MEDIA_BYTES,
     isTextMediaMimeType,
@@ -192,10 +193,6 @@ interface JsonRpcRequest {
     readonly id?: string | number | null;
     readonly method?: unknown;
     readonly params?: unknown;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isDirectLoopback(req: Pick<IncomingMessage, "headers" | "socket">): boolean {

@@ -3017,33 +3017,31 @@ export default class ChatBridge {
             ...(service.getAuthToken !== undefined ? { getAuthToken: service.getAuthToken } : {}),
         };
         if (sub === "reclaim") {
-            const result = (await this.#acpBridge.reclaimStorage?.(target)) ?? null;
-            if (result === null) {
+            if (this.#acpBridge.reclaimStorage === undefined) {
                 await adapter?.sendMessage(
                     roomId,
-                    "Storage reclamation is not supported by this Plurnk daemon.",
+                    "Storage reclamation is unavailable on this bridge.",
                     { replyToMessageId },
                 );
                 return;
             }
-            const state = result.status?.state ?? "normal";
+            const result = await this.#acpBridge.reclaimStorage(target);
             await adapter?.sendMessage(
                 roomId,
-                `Reclaimed ${formatBytes(result.reclaimedBytes)} (${formatBytes(result.bytesAfter)} used, state: ${state}).`,
+                `Reclaimed ${formatBytes(result.reclaimedBytes)} (${formatBytes(result.bytesAfter)} used, state: ${result.status.state}).`,
                 { replyToMessageId },
             );
             return;
         }
-        const status =
-            (await this.#acpBridge.getStorageStatus?.(target, { refresh: true })) ?? null;
-        if (status === null) {
+        if (this.#acpBridge.getStorageStatus === undefined) {
             await adapter?.sendMessage(
                 roomId,
-                "Storage telemetry is not supported by this Plurnk daemon.",
+                "Storage telemetry is unavailable on this bridge.",
                 { replyToMessageId },
             );
             return;
         }
+        const status = await this.#acpBridge.getStorageStatus(target, { refresh: true });
         const quotaStr =
             status.quotaBytes !== null
                 ? `${formatBytes(status.usedBytes)} / ${formatBytes(status.quotaBytes)}${status.percent !== null ? ` (${status.percent}%)` : ""}`

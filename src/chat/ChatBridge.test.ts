@@ -17,6 +17,7 @@ import TelegramClient, {
     type TelegramTransport,
 } from "../adapters/telegram/TelegramClient.ts";
 import { readConfig } from "../Config.ts";
+import { Validator } from "@plurnk/plurnk-contracts";
 import HttpError from "../HttpError.ts";
 import Plurnkbot from "../Plurnkbot.ts";
 import type { ChatParticipant } from "./ChatAdapter.ts";
@@ -35,9 +36,6 @@ import {
     buildNotificationsUrl,
     extractLogEntryReply,
     parseLogCoordinate,
-    parseNotificationsSnapshot,
-    parseSessionReplied,
-    projectAgentReply,
     SseParser,
     SUBSCRIBED_NOTIFICATION_EVENTS,
 } from "./NotificationsClient.ts";
@@ -328,7 +326,7 @@ describe("{§plurnkbot-chat-bridge} Telegram client, SSE parser, opaque thread m
         assert.equal(frames[0].id, "ep-1:42");
         assert.equal(frames[0].event, "session/replied");
 
-        const snapshot = parseNotificationsSnapshot({
+        const snapshotEnvelope = Validator.assertDaemonNotification({
             id: 0,
             event: "notifications/snapshot",
             timestamp: 1,
@@ -341,22 +339,34 @@ describe("{§plurnkbot-chat-bridge} Telegram client, SSE parser, opaque thread m
                 workspaces: [
                     { id: 7, name: "plurnkbot", projectRoot: "/srv/bot", projectLabel: "bot" },
                 ],
-                sessions: [{ workspaceId: 7, id: 3, name: "chat" }],
+                sessions: [
+                    {
+                        workspaceId: 7,
+                        id: 3,
+                        name: "chat",
+                        parentSessionId: null,
+                        parentName: null,
+                        parentOrigin: null,
+                        kind: "root",
+                        lifecycle: "idle",
+                        gates: 0,
+                        reply: null,
+                    },
+                ],
+                proposals: [],
+                interactions: [],
                 omitted: 0,
             },
         });
-        assert.deepEqual(snapshot, {
-            reason: "initial",
-            epoch: "ep-1",
-            latestId: 12,
-            workspaces: [{ id: 7, name: "plurnkbot", projectRoot: "/srv/bot", projectLabel: "bot" }],
-            sessions: [{ workspaceId: 7, id: 3, name: "chat" }],
-            omitted: 0,
-        });
+        assert.equal(snapshotEnvelope.event, "notifications/snapshot");
+        assert.equal(snapshotEnvelope.data.workspaces[0]?.name, "plurnkbot");
+        assert.equal(snapshotEnvelope.data.sessions[0]?.name, "chat");
 
-        const parsedEnvelope = JSON.parse(frames[0].data) as { data: unknown };
-        const replied = parseSessionReplied(parsedEnvelope.data);
-        assert.deepEqual(replied, {
+        const repliedEnvelope = Validator.assertDaemonNotification(
+            JSON.parse(frames[0].data) as unknown,
+        );
+        assert.equal(repliedEnvelope.event, "session/replied");
+        assert.deepEqual(repliedEnvelope.data, {
             sessionId: 3,
             loopId: 4,
             loopSeq: 1,
@@ -380,40 +390,6 @@ describe("{§plurnkbot-chat-bridge} Telegram client, SSE parser, opaque thread m
                 tx: { body: { raw: "Line 1\nLine 2" } },
             }),
             { op: "done", text: "Line 1\nLine 2" },
-        );
-
-        const projected = projectAgentReply({
-            id: 9,
-            loopId: 4,
-            sessionName: "chat",
-            origin: "model",
-            op: "done",
-            statusRx: 200,
-            tx: JSON.stringify({ body: "All set!" }),
-            rx: JSON.stringify({ repliedTo: ["message://chat/1"] }),
-            attrs: JSON.stringify({ kind: "reply" }),
-        });
-        assert.deepEqual(projected, {
-            entryId: 9,
-            loopId: 4,
-            sessionName: "chat",
-            op: "done",
-            text: "All set!",
-        });
-
-        assert.equal(
-            projectAgentReply({
-                id: 10,
-                loopId: 4,
-                sessionName: "chat",
-                origin: "model",
-                op: "send",
-                statusRx: 200,
-                scheme: "session",
-                tx: "internal note",
-                attrs: JSON.stringify({ to: "session://worker" }),
-            }),
-            null,
         );
 
         const rec = JSON.parse(

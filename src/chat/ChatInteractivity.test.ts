@@ -936,6 +936,12 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                         workspaceId: 2,
                         id: 8,
                         name: "dm",
+                        parentSessionId: null,
+                        parentName: null,
+                        parentOrigin: null,
+                        kind: "root",
+                        lifecycle: "idle",
+                        gates: 0,
                         reply: {
                             id: 100,
                             coordinate: "1/1/1",
@@ -1042,7 +1048,30 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                 timestamp: Date.now(),
                 workspaceId: 1,
                 sessionId: 7,
-                data: { sessionId: 7, loopId: 44, loopSeq: 2 },
+                data: {
+                    sessionId: 7,
+                    loopId: 44,
+                    loopSeq: 2,
+                    result: { status: 200 },
+                    hitMaxTurns: false,
+                    turnIds: [1],
+                    attributions: [],
+                    terminatedAt: Date.now(),
+                    usage: {
+                        accounting: {
+                            requests: [],
+                            usage: null,
+                            knownUsage: null,
+                            costUsd: null,
+                            knownCostUsd: null,
+                        },
+                        curationWeight: null,
+                        curationBudget: null,
+                        contextTokens: null,
+                        contextCapacity: null,
+                        meta: {},
+                    },
+                },
             })}\n\n`,
         );
 
@@ -1241,9 +1270,12 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                             if (params.kind === "service.storage.status") {
                                 return {
                                     state: "pressure",
+                                    scope: "auto",
                                     quotaBytes: 104857600,
+                                    pressureThreshold: 0.8,
+                                    headroomBytes: 8_388_608,
                                     usedBytes: 85_000_000,
-                                    percent: 81.1,
+                                    percent: 81,
                                     reclaimableBytes: 1_048_576,
                                     breakdown: {
                                         filesBytes: 40_000_000,
@@ -1251,6 +1283,8 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                                         sessionsBytes: 25_000_000,
                                         otherBytes: 5_000_000,
                                     },
+                                    workspaces: [],
+                                    largest: [],
                                     measuredAt: "2026-12-01T00:00:00.000Z",
                                 };
                             }
@@ -1259,11 +1293,20 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                                     bytesBefore: 85_000_000,
                                     bytesAfter: 83_951_424,
                                     reclaimedBytes: 1_048_576,
+                                    retiredPackets: 0,
+                                    retiredResponses: 0,
+                                    collectedItems: 0,
+                                    collectedDerivations: 0,
+                                    collectedContents: 0,
+                                    reclaimedPages: 256,
                                     status: {
                                         state: "normal",
+                                        scope: "auto",
                                         quotaBytes: 104857600,
+                                        pressureThreshold: 0.8,
+                                        headroomBytes: 8_388_608,
                                         usedBytes: 83_951_424,
-                                        percent: 80.1,
+                                        percent: 80,
                                         reclaimableBytes: 0,
                                         breakdown: {
                                             filesBytes: 40_000_000,
@@ -1271,6 +1314,8 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                                             sessionsBytes: 24_000_000,
                                             otherBytes: 4_951_424,
                                         },
+                                        workspaces: [],
+                                        largest: [],
                                         measuredAt: "2026-12-01T00:00:01.000Z",
                                     },
                                 };
@@ -1518,18 +1563,24 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         const sentCountBeforeWatchDup = telegram.sent.length;
         for (const sseRes of activeSseResponses) {
             sseRes.write(
-                `id: 901\nevent: session/replied\ndata: ${JSON.stringify({
+                `id: ep-1:901\nevent: session/replied\ndata: ${JSON.stringify({
+                    id: 901,
+                    event: "session/replied",
+                    timestamp: Date.now(),
                     workspaceId: 1,
                     sessionId: 11,
-                    loopId: 77,
-                    loopSeq: 1,
-                    reply: {
-                        id: 503,
-                        coordinate: "1/2/2",
-                        completion: 200,
-                        at: Date.now(),
-                        excerpt: "Final answer for Alice...",
-                        continued: true,
+                    data: {
+                        sessionId: 11,
+                        loopId: 77,
+                        loopSeq: 1,
+                        reply: {
+                            id: 503,
+                            coordinate: "1/2/2",
+                            completion: 200,
+                            at: Date.now(),
+                            excerpt: "Final answer for Alice...",
+                            continued: true,
+                        },
                     },
                 })}\n\n`,
             );
