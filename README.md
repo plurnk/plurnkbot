@@ -13,8 +13,8 @@ Talk to your own Plurnk workspaces from Telegram DMs, private groups, and Forum 
   - `/sessions` switches the active DM session (`#dm`, `#main`, etc.) on the fly.
 - **Forum Topics ↔ Plurnk sessions:** Enable Topics in a Telegram group and each topic maps 1:1 to a dedicated Plurnk session (`#topic-<id>`), with topic titles carried into context.
 - **Private-DM proposal approvals:** Approve or reject gated Plurnk actions directly inside your private Telegram DM (`✅ Approve` / `❌ Reject`, plus optional `🌐 Review in Web`), raced natively with `plurnk-web` — group chats see only a neutral status line with zero leaked command details or approval buttons.
-- **Multimodal media & lazy voice/image recall:** Photos, voice notes (`audio/ogg`), audio files, PDFs, static stickers, and text documents sent in DMs, `@mentions`, or replied-to wakes flow natively over ACP `session/prompt` into `session://<session>/attachments/...`. Untagged group media is indexed with zero downloads or daemon wakes and linked in `session://<session>/transcript/YYYY-MM-DD.jsonl` as lazy MCP resource URIs (`<plurnkbot:///resources/...>`) fetched on demand only when the model reads them.
-- **Telegram-native polish:** Safe Markdown → HTML formatting, continuous topic-aware typing indicators, `👀` wake reactions, full-chat transcript hoovering into `session://<session>/transcript/YYYY-MM-DD.jsonl`, and structured durable actor attribution.
+- **Multimodal media & lazy voice/image recall:** Photos, voice notes (`audio/ogg`), audio files, PDFs, static stickers, and text documents sent in DMs, `@mentions`, or replied-to wakes flow natively over ACP `session/prompt` into `session://<session>/attachments/...`. Untagged group media is indexed with zero downloads or daemon wakes and linked in the room's Passive Stream (`telegram:///<session>.jsonl`) as lazy MCP resource URIs (`<plurnkbot:///resources/...>`) fetched on demand only when the model reads them.
+- **Telegram-native polish:** Safe Markdown → HTML formatting, continuous topic-aware typing indicators, `👀` wake reactions, full-chat Passive Stream transcript hoovering (`telegram:///<session>.jsonl`), built-in Bot API pacing + `429 retry_after` backoff, and structured durable actor attribution.
 - **Optional proactive MCP tools & media resources:** Expose loopback `/mcp` (`send_message`, `react`, `room_info`, plus chat-scoped `chat://media/{messageId}` resources) so Plurnk agents can proactively message, react, or lazily inspect earlier group media.
 - **Engine-neutral embeddable library:** Exported with clean `ChatAdapter`, `ChatBridge`, `PlurnkBackend`, and `ChatStateStore` seams (with `TelegramAdapter` built in) for multi-engine, multi-tenant, or custom deployments.
 
@@ -31,12 +31,16 @@ Talk to your own Plurnk workspaces from Telegram DMs, private groups, and Forum 
 ### 2. Run against your local `plurnk-service`
 
 ```bash
-npm install
-npm run build
-
 export TELEGRAM_BOT_TOKEN="123456:your-bot-token"
 export PLURNKBOT_OWNER_TGIDS="123456789"
-npm start
+npx @plurnk/plurnkbot
+```
+
+Or install globally:
+
+```bash
+npm install -g @plurnk/plurnkbot
+plurnkbot --help
 ```
 
 That's it:
@@ -76,7 +80,7 @@ PLURNK_MCP_plurnkbot='{"type":"streamable-http","url":"http://127.0.0.1:3500/mcp
 
 - **Standing `allow_always` rules:** Under `review`, workspace-level standing `allow_always` rules in `plurnk-service` still auto-accept. Avoid `/bind`-ing a group chat to an existing personal repo workspace that has standing `allow_always` approvals (or set `PLURNKBOT_GROUP_PROPOSALS=reject`).
 - **Ungated `read` effects & data exfiltration:** `plurnk-service` executes `read`-effect operations (`PLURNK_SERVICE_EFFECT_READ=accept`) without proposals — including files already in workspace `members`, read-only local `stdio` MCP tools (mail, GitHub, calendar, filesystem), and outbound `https://` `GET` requests. A prompt-injected group message could cause the model to read sensitive data and reply in the room or exfiltrate it over `GET`.
-- **Indirect prompt injection via room transcripts:** Even with `PLURNKBOT_GROUP_WAKE=owners`, untagged messages from group members are hoovered into `session://<session>/transcript/YYYY-MM-DD.jsonl` and enter model context when you prompt that workspace. Treat every group message as untrusted input.
+- **Indirect prompt injection via room transcripts:** Even with `PLURNKBOT_GROUP_WAKE=owners`, untagged messages from group members are hoovered into the room's Passive Stream (`telegram:///<session>.jsonl`) and can be read by the model when you prompt that workspace. Treat every group message as untrusted input.
 - **Private invite links:** Telegram's Bot API exposes `chat.username` on public supergroups, not whether a private group's invite link (`t.me/+...`) has been shared publicly. Keep private-group invite links private.
 
 ### Hardening for semi-trusted or community groups
@@ -87,7 +91,7 @@ If you want a Telegram bot in a group with untrusted participants, point `plurnk
 
 Every non-secret default is documented in [`.env.defaults`](.env.defaults). Put non-secret overrides in `.env` and secrets (`TELEGRAM_BOT_TOKEN`, optional `PLURNK_AUTH_TOKEN`, `PLURNKBOT_MCP_TOKEN`) in a `0600` `.env.keys` file or your shell environment.
 
-Run `node dist/main.js --help` for a summary of environment variables.
+Run `plurnkbot --help` (or `node dist/main.js --help`) for a summary of environment variables.
 
 ## Development & Verification
 

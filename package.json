@@ -2,6 +2,7 @@
     "name": "@plurnk/plurnkbot",
     "version": "0.1.0",
     "description": "Self-hosted Telegram bot and embeddable Telegram-to-Plurnk ACP bridge.",
+    "keywords": ["plurnk", "telegram", "acp", "mcp", "bot", "agent"],
     "type": "module",
     "license": "MIT",
     "engines": {
@@ -51,7 +52,8 @@
         "test:e2e": "node --env-file=.env.defaults --test 'test/e2e/*.e2e.test.ts'",
         "test:e2e:live": "node --env-file=.env.defaults --test 'test/e2e/*.live.test.ts'",
         "test": "npm run build && npm run test:lint && npm run test:unit && npm run test:e2e",
-        "prepack": "npm run build"
+        "prepack": "npm run build",
+        "prepublishOnly": "npm test && npm run deps:drift"
     },
     "dependencies": {
         "@agentclientprotocol/sdk": "^2.12.1",

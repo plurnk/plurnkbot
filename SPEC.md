@@ -42,6 +42,7 @@ Secrets (`TELEGRAM_BOT_TOKEN`, optional `PLURNK_AUTH_TOKEN`, and `PLURNKBOT_MCP_
 | Pluggable `ChatAdapter` | `Plurnkbot` accepts any engine-neutral `ChatAdapter` directly (bypassing Telegram startup) or constructs the built-in `TelegramAdapter` automatically in standalone Telegram mode. |
 | Webhook / MCP HTTP listener | Opened only when webhook ingress or `PLURNKBOT_MCP_ENABLED=1` is active. Serves `GET /health`, optional `POST /webhooks/telegram`, and optional loopback-only `/mcp`. Returns RFC 9457 Problem Details (`application/problem+json`) for errors (`404`, `405`, `503` during drain). |
 | Handle auto-discovery & commands | Resolves `botHandle` from `PLURNKBOT_BOT_HANDLE` or adapter discovery (`getMe`), then registers `DEFAULT_PRIVATE_BOT_COMMANDS` (`private`) and `DEFAULT_GROUP_BOT_COMMANDS` (`group`). |
+| CLI environment cascade | Direct `plurnkbot` CLI invocations (`npx @plurnk/plurnkbot`, global install, `--help`, `--version`) automatically assemble the package `.env.defaults` floor, optional CWD `.env` / `.env.local` / `.env.keys` overlays, and explicit `process.env` overrides before calling `readConfig`. |
 | Graceful shutdown | `stop()` aborts polling, flips HTTP health/routes to `503`, drains in-flight HTTP and chat tasks within `PLURNKBOT_STOP_TIMEOUT_MS`, closes ACP/SSE connections, and closes SQLite cleanly. |
 
 ---
