@@ -55,6 +55,10 @@ export {
     type TelegramPollerOptions,
 } from "./adapters/telegram/TelegramPoller.ts";
 export {
+    default as TelegramRateLimiter,
+    type TelegramRateLimitOptions,
+} from "./adapters/telegram/TelegramRateLimiter.ts";
+export {
     DEFAULT_MAX_MEDIA_BYTES,
     isSupportedMediaMimeType,
     isTextMediaMimeType,

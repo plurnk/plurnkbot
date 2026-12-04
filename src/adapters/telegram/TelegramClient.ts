@@ -6,6 +6,7 @@ import { hkdfSync, timingSafeEqual } from "node:crypto";
 import { DEFAULT_MAX_MEDIA_BYTES } from "../../chat/ChatAdapter.ts";
 import HttpError from "../../HttpError.ts";
 import { markdownToTelegramHtml } from "./TelegramFormatting.ts";
+import TelegramRateLimiter, { type TelegramRateLimitOptions } from "./TelegramRateLimiter.ts";
 
 export const TELEGRAM_WEBHOOK_PATH = "/webhooks/telegram";
 export const TELEGRAM_MAX_MESSAGE_LENGTH = 4096;
@@ -241,6 +242,7 @@ export interface TelegramClientOptions {
     readonly botHandle: string;
     readonly publicOrigin?: string | null;
     readonly fetchImpl?: typeof globalThis.fetch;
+    readonly rateLimit?: TelegramRateLimitOptions;
 }
 
 interface TelegramUserWire {
@@ -386,7 +388,20 @@ interface TelegramApiEnvelope<T> {
     readonly ok?: unknown;
     readonly result?: T;
     readonly description?: unknown;
+    readonly parameters?: {
+        readonly retry_after?: unknown;
+    };
 }
+
+const GLOBAL_PACED_TELEGRAM_METHODS = new Set([
+    "sendMessage",
+    "editMessageText",
+    "sendChatAction",
+    "setMessageReaction",
+    "answerCallbackQuery",
+]);
+
+const CHAT_PACED_TELEGRAM_METHODS = new Set(["sendMessage", "editMessageText"]);
 
 export function extractTelegramUpdateId(payload: unknown): number | null {
     if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
@@ -856,6 +871,7 @@ export default class TelegramClient implements TelegramTransport {
     readonly #botHandleLower: string;
     readonly #webhookSecret: string | null;
     readonly #fetch: typeof globalThis.fetch;
+    readonly #rateLimiter: TelegramRateLimiter;
 
     constructor(options: TelegramClientOptions) {
         this.#apiOrigin = options.apiOrigin.replace(/\/+$/u, "");
@@ -866,6 +882,7 @@ export default class TelegramClient implements TelegramTransport {
                 ? deriveTelegramWebhookSecret(options.botToken, options.publicOrigin)
                 : null;
         this.#fetch = options.fetchImpl ?? globalThis.fetch;
+        this.#rateLimiter = new TelegramRateLimiter(options.rateLimit);
     }
 
     get webhookSecret(): string {
@@ -1556,33 +1573,69 @@ export default class TelegramClient implements TelegramTransport {
         | { readonly ok: false; readonly status: number; readonly description: string }
     > {
         const endpoint = `${this.#apiOrigin}/bot${this.#botToken}/${method}`;
-        let response: Response;
-        try {
-            response = await this.#fetch(endpoint, {
-                method: "POST",
-                headers: {
-                    Accept: "application/json",
-                    "Content-Type": "application/json; charset=utf-8",
-                },
-                body: JSON.stringify(body),
-                ...(signal !== undefined ? { signal } : {}),
-            });
-        } catch (error) {
-            if (signal?.aborted) {
-                throw error;
+        const rawChatId = body.chat_id;
+        const chatId =
+            typeof rawChatId === "string"
+                ? rawChatId
+                : typeof rawChatId === "number" && Number.isFinite(rawChatId)
+                  ? String(rawChatId)
+                  : null;
+        const globalPaced = GLOBAL_PACED_TELEGRAM_METHODS.has(method);
+        const chatPaced = CHAT_PACED_TELEGRAM_METHODS.has(method);
+
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+            if (globalPaced) {
+                await this.#rateLimiter.acquire(chatPaced ? chatId : null, signal);
             }
-            const detail = error instanceof Error ? this.#redact(error.message) : "network failure";
-            throw new Error(`Telegram Bot API ${method} request failed: ${detail}`);
-        }
+            let response: Response;
+            try {
+                response = await this.#fetch(endpoint, {
+                    method: "POST",
+                    headers: {
+                        Accept: "application/json",
+                        "Content-Type": "application/json; charset=utf-8",
+                    },
+                    body: JSON.stringify(body),
+                    ...(signal !== undefined ? { signal } : {}),
+                });
+            } catch (error) {
+                if (signal?.aborted) {
+                    throw error;
+                }
+                const detail =
+                    error instanceof Error ? this.#redact(error.message) : "network failure";
+                throw new Error(`Telegram Bot API ${method} request failed: ${detail}`);
+            }
 
-        let parsed: TelegramApiEnvelope<T> | null = null;
-        try {
-            parsed = (await response.json()) as TelegramApiEnvelope<T>;
-        } catch {
-            parsed = null;
-        }
+            let parsed: TelegramApiEnvelope<T> | null = null;
+            try {
+                parsed = (await response.json()) as TelegramApiEnvelope<T>;
+            } catch {
+                parsed = null;
+            }
 
-        if (!response.ok || !parsed || parsed.ok !== true) {
+            if (response.ok && parsed && parsed.ok === true) {
+                return { ok: true, result: parsed.result as T };
+            }
+
+            const retryAfterRaw = parsed?.parameters?.retry_after;
+            if (
+                attempt === 0 &&
+                response.status === 429 &&
+                typeof retryAfterRaw === "number" &&
+                Number.isFinite(retryAfterRaw) &&
+                retryAfterRaw > 0
+            ) {
+                const waited = await this.#rateLimiter.waitRetryAfter(
+                    retryAfterRaw,
+                    chatId,
+                    signal,
+                );
+                if (waited) {
+                    continue;
+                }
+            }
+
             const rawDesc =
                 parsed && typeof parsed.description === "string"
                     ? parsed.description
@@ -1594,7 +1647,11 @@ export default class TelegramClient implements TelegramTransport {
             };
         }
 
-        return { ok: true, result: parsed.result as T };
+        return {
+            ok: false,
+            status: 429,
+            description: "Telegram Bot API rate limit exceeded.",
+        };
     }
 
     async #callApi<T>(
