@@ -131,22 +131,27 @@ export function createUnixSocketFetch(socketPath: string): typeof globalThis.fet
                         return;
                     }
 
+                    let closed = false;
+                    let onStreamAbort: (() => void) | null = null;
                     const bodyStream = new ReadableStream<Uint8Array>({
                         start(controller) {
-                            let closed = false;
                             const finish = (): void => {
                                 if (closed) return;
                                 closed = true;
-                                signal?.removeEventListener("abort", onStreamAbort);
+                                if (onStreamAbort !== null) {
+                                    signal?.removeEventListener("abort", onStreamAbort);
+                                }
                                 controller.close();
                             };
                             const fail = (err: unknown): void => {
                                 if (closed) return;
                                 closed = true;
-                                signal?.removeEventListener("abort", onStreamAbort);
+                                if (onStreamAbort !== null) {
+                                    signal?.removeEventListener("abort", onStreamAbort);
+                                }
                                 controller.error(err);
                             };
-                            const onStreamAbort = (): void => {
+                            onStreamAbort = (): void => {
                                 const err = makeAbortError(signal!);
                                 res.destroy();
                                 req.destroy();
@@ -186,6 +191,10 @@ export function createUnixSocketFetch(socketPath: string): typeof globalThis.fet
                             res.resume();
                         },
                         cancel() {
+                            closed = true;
+                            if (onStreamAbort !== null) {
+                                signal?.removeEventListener("abort", onStreamAbort);
+                            }
                             res.destroy();
                             req.destroy();
                         },
