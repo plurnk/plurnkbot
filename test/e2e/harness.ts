@@ -23,16 +23,29 @@ export interface ResolvedServiceCommand {
 
 export function resolvePlurnkServiceCommand(): ResolvedServiceCommand {
     const configuredRoot = process.env.PLURNKBOT_PLURNK_SERVICE_ROOT?.trim();
-    const candidates = [
-        ...(configuredRoot ? [resolve(configuredRoot, "plurnk-core/src/service.ts")] : []),
-        resolve(REPO_ROOT, "../plurnk-service/plurnk-core/src/service.ts"),
+    const candidates: Array<{ path: string; dev: boolean }> = [
+        ...(configuredRoot
+            ? [
+                  { path: resolve(configuredRoot, "plurnk-core/src/service.ts"), dev: true },
+                  {
+                      path: resolve(configuredRoot, "node_modules/@plurnk/plurnk-service/dist/service.js"),
+                      dev: false,
+                  },
+                  { path: resolve(configuredRoot, "dist/service.js"), dev: false },
+              ]
+            : []),
+        {
+            path: resolve(REPO_ROOT, "node_modules/@plurnk/plurnk-service/dist/service.js"),
+            dev: false,
+        },
+        { path: resolve(REPO_ROOT, "../plurnk-service/plurnk-core/src/service.ts"), dev: true },
     ];
     for (const candidate of candidates) {
-        if (existsSync(candidate)) {
+        if (existsSync(candidate.path)) {
             return {
                 command: process.execPath,
-                args: ["--conditions=plurnk-dev", candidate],
-                source: candidate,
+                args: candidate.dev ? ["--conditions=plurnk-dev", candidate.path] : [candidate.path],
+                source: candidate.path,
             };
         }
     }
