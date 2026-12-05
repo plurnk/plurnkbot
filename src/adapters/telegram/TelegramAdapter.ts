@@ -14,6 +14,9 @@ import type {
     ChatDownloadOptions,
     ChatEditOptions,
     ChatInboundEvent,
+    ChatInlineAnswerOptions,
+    ChatInlineArticleResult,
+    ChatInlineFitResult,
     ChatInteractionAnswerOptions,
     ChatJoinDisclosureContext,
     ChatMediaItem,
@@ -29,14 +32,17 @@ import HttpError from "../../HttpError.ts";
 import {
     extractTelegramUpdateId,
     TELEGRAM_MAX_FILE_DOWNLOAD_BYTES,
+    TELEGRAM_MAX_MESSAGE_LENGTH,
     type TelegramCommandScope,
     type TelegramGroupProfile,
     type TelegramInboundEvent,
     type TelegramInlineKeyboard,
+    type TelegramInlineQueryResultArticle,
     type TelegramMediaItem,
     type TelegramParticipant,
     type TelegramTransport,
 } from "./TelegramClient.ts";
+import { fitMarkdownForTelegramHtml } from "./TelegramFormatting.ts";
 
 export const TELEGRAM_ENGINE = "telegram" as const;
 const MAX_CALLBACK_DATA_BYTES = 64;
@@ -152,6 +158,7 @@ export default class TelegramAdapter implements ChatAdapter {
         threads: true,
         mediaDownload: true,
         maxMediaBytes: TELEGRAM_MAX_FILE_DOWNLOAD_BYTES,
+        inlineMode: true,
     });
 
     readonly #telegram: TelegramTransport;
@@ -232,6 +239,53 @@ export default class TelegramAdapter implements ChatAdapter {
         options?: ChatInteractionAnswerOptions,
     ): Promise<void> {
         await this.#telegram.answerCallbackQuery?.(interactionId, options);
+    }
+
+    async answerInlineQuery(
+        queryId: string,
+        results: readonly ChatInlineArticleResult[],
+        options?: ChatInlineAnswerOptions,
+    ): Promise<void> {
+        if (this.#telegram.answerInlineQuery === undefined) return;
+        const telegramResults: TelegramInlineQueryResultArticle[] = results.map((item) => ({
+            id: item.id,
+            title: item.title,
+            ...(item.description !== undefined ? { description: item.description } : {}),
+            messageText: item.messageText,
+            ...(item.format !== undefined ? { format: item.format } : {}),
+            ...(item.buttons !== undefined
+                ? { inlineKeyboard: this.#toInlineKeyboard(item.buttons) }
+                : {}),
+        }));
+        await this.#telegram.answerInlineQuery(queryId, telegramResults, options);
+    }
+
+    async editInlineMessage(
+        inlineMessageId: string,
+        text: string,
+        options: ChatEditOptions = {},
+    ): Promise<void> {
+        if (this.#telegram.editInlineMessageText === undefined) return;
+        const inlineKeyboard =
+            options.buttons !== undefined ? this.#toInlineKeyboard(options.buttons) : undefined;
+        await this.#telegram.editInlineMessageText(inlineMessageId, text, {
+            ...(options.format !== undefined ? { format: options.format } : {}),
+            ...(inlineKeyboard !== undefined ? { inlineKeyboard } : {}),
+        });
+    }
+
+    fitInlineMessage(text: string, format: "plain" | "markdown" = "markdown"): ChatInlineFitResult {
+        if (format === "plain") {
+            if (text.length <= TELEGRAM_MAX_MESSAGE_LENGTH) {
+                return { text, truncated: false };
+            }
+            return {
+                text: `${text.slice(0, TELEGRAM_MAX_MESSAGE_LENGTH - 3).trimEnd()}\n\n…`,
+                truncated: true,
+            };
+        }
+        const fitted = fitMarkdownForTelegramHtml(text, TELEGRAM_MAX_MESSAGE_LENGTH);
+        return { text: fitted.markdown, truncated: fitted.truncated };
     }
 
     async sendTyping(roomId: string, options?: { readonly threadId?: string }): Promise<void> {
@@ -497,10 +551,32 @@ export default class TelegramAdapter implements ChatAdapter {
                     roomHandle: cleanHandle,
                     isPublicRoom: cleanHandle !== null,
                     messageId: event.messageId,
+                    ...(event.inlineMessageId !== undefined
+                        ? { inlineMessageId: event.inlineMessageId }
+                        : {}),
                     threadId: event.threadId !== null ? String(event.threadId) : null,
                     data: this.#expandCallbackData(event.data),
                 };
             }
+            case "inline_query":
+                return {
+                    kind: "inline_query",
+                    engine: TELEGRAM_ENGINE,
+                    queryId: event.inlineQueryId,
+                    sender: toChatParticipant(event.from),
+                    query: event.query,
+                    offset: event.offset,
+                    chatType: event.chatType,
+                };
+            case "chosen_inline_result":
+                return {
+                    kind: "inline_chosen",
+                    engine: TELEGRAM_ENGINE,
+                    resultId: event.resultId,
+                    sender: toChatParticipant(event.from),
+                    query: event.query,
+                    inlineMessageId: event.inlineMessageId,
+                };
         }
     }
 }

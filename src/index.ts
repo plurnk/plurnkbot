@@ -39,7 +39,10 @@ export {
     type TelegramGroupProfile,
     type TelegramInboundEvent,
     type TelegramInlineButton,
+    type TelegramInlineChatType,
     type TelegramInlineKeyboard,
+    type TelegramInlineQueryAnswerOptions,
+    type TelegramInlineQueryResultArticle,
     type TelegramMediaItem,
     type TelegramMediaKind,
     type TelegramParticipant,
@@ -48,7 +51,9 @@ export {
 } from "./adapters/telegram/TelegramClient.ts";
 export {
     escapeTelegramHtml,
+    fitMarkdownForTelegramHtml,
     markdownToTelegramHtml,
+    type FittedTelegramHtml,
 } from "./adapters/telegram/TelegramFormatting.ts";
 export {
     default as TelegramPoller,
@@ -73,6 +78,11 @@ export {
     type ChatEditOptions,
     type ChatEngine,
     type ChatInboundEvent,
+    type ChatInlineAnswerButton,
+    type ChatInlineAnswerOptions,
+    type ChatInlineArticleResult,
+    type ChatInlineChatType,
+    type ChatInlineFitResult,
     type ChatInteractionAnswerOptions,
     type ChatJoinDisclosureContext,
     type ChatMediaItem,
@@ -93,6 +103,9 @@ export {
     DM_SESSION_NAME,
     formatChatActor,
     GROUP_SESSION_NAME,
+    INLINE_PENDING_CALLBACK_DATA,
+    INLINE_SESSION_NAME,
+    INLINE_SESSION_SYSTEM_PROMPT,
     isGroupSessionName,
     sessionNameForThread,
     slugifyWorkspaceSegment,

@@ -117,6 +117,7 @@ export interface PromptSessionRequest extends PlurnkTargetCoords {
     readonly reply?: boolean;
     readonly wake?: boolean;
     readonly messageId: string;
+    readonly systemPrompt?: string;
 }
 
 export interface PromptSessionReceipt {
@@ -290,6 +291,7 @@ interface BoundSession {
     readonly sessionId: number;
     readonly sessionName: string;
     readonly acpSessionId: string;
+    readonly systemPrompt: string;
 }
 
 function isSafeHttpsUrl(rawUrl: string): boolean {
@@ -487,7 +489,7 @@ class ServiceConnection {
             replayOnReconnect: "cursor",
             fetch: this.#fetchImpl,
             ...(this.#getAuthToken !== undefined ? { getToken: this.#getAuthToken } : {}),
-            clientInfo: { name: "plurnkbot", version: "0.1.0" },
+            clientInfo: { name: "plurnkbot", version: "0.2.0" },
             onSessionUpdate: async (notification) => {
                 await this.#handleSessionUpdate(notification);
             },
@@ -514,7 +516,7 @@ class ServiceConnection {
             replayOnReconnect: "none",
             fetch: this.#fetchImpl,
             ...(this.#getAuthToken !== undefined ? { getToken: this.#getAuthToken } : {}),
-            clientInfo: { name: "plurnkbot-passive", version: "0.1.0" },
+            clientInfo: { name: "plurnkbot-passive", version: "0.2.0" },
         });
     }
 
@@ -582,6 +584,7 @@ class ServiceConnection {
             request.workspacePath,
             request.sessionName,
             interactive,
+            request.systemPrompt,
         );
         const client = await this.#activeClient();
         const promptBlocks: ContentBlock[] = [];
@@ -829,10 +832,16 @@ class ServiceConnection {
         workspacePath: string | undefined,
         sessionName: string,
         interactive: boolean,
+        systemPrompt?: string,
     ): Promise<BoundSession> {
+        const trimmedSystemPrompt = systemPrompt?.trim() ?? "";
         const key = `${daemonWorkspaceId ?? workspaceName}#${sessionName}`;
         const existing = this.#boundSessions.get(key);
-        if (existing !== undefined && this.#client.connected) {
+        if (
+            existing !== undefined &&
+            this.#client.connected &&
+            (trimmedSystemPrompt.length === 0 || existing.systemPrompt === trimmedSystemPrompt)
+        ) {
             return existing;
         }
         const pending = this.#ensureInFlight.get(key);
@@ -849,6 +858,14 @@ class ServiceConnection {
                 sessionName,
                 ...(workspacePath !== undefined ? { projectRoot: workspacePath } : {}),
                 interactive,
+                ...(trimmedSystemPrompt.length > 0
+                    ? {
+                          systemPrompt: {
+                              mode: "append" as const,
+                              content: [{ type: "text" as const, text: trimmedSystemPrompt }],
+                          },
+                      }
+                    : {}),
             });
             const meta =
                 isRecord(created._meta) && isRecord(created._meta.plurnk)
@@ -894,6 +911,7 @@ class ServiceConnection {
                 sessionId: resolvedSessionId,
                 sessionName: resolvedSessionName,
                 acpSessionId: sessionIdStr,
+                systemPrompt: trimmedSystemPrompt,
             };
             this.#workspaceNamesById.set(resolvedWsId, resolvedWsName);
             this.#boundSessions.set(`${resolvedWsId}#${resolvedSessionName}`, bound);

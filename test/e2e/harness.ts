@@ -432,9 +432,18 @@ export interface FakeTelegramMessage {
 export interface FakeTelegramEdit {
     readonly chatId: string;
     readonly messageId: number;
+    readonly inlineMessageId: string | null;
     readonly text: string;
     readonly parseMode: string | null;
     readonly inlineKeyboard: readonly (readonly FakeTelegramInlineButton[])[] | null;
+}
+
+export interface FakeTelegramInlineAnswer {
+    readonly inlineQueryId: string;
+    readonly results: readonly Record<string, unknown>[];
+    readonly cacheTime: number | null;
+    readonly isPersonal: boolean | null;
+    readonly button: { readonly text?: string; readonly start_parameter?: string } | null;
 }
 
 export interface FakeTelegramReaction {
@@ -456,6 +465,7 @@ export interface FakeTelegramServer {
     readonly botId: number;
     readonly sentMessages: FakeTelegramMessage[];
     readonly editedMessages: FakeTelegramEdit[];
+    readonly inlineAnswers: FakeTelegramInlineAnswer[];
     readonly reactions: FakeTelegramReaction[];
     readonly chatActions: Array<{ chatId: string; action: string; threadId: number | null }>;
     readonly callbackAnswers: FakeTelegramCallbackAnswer[];
@@ -483,6 +493,7 @@ export async function startFakeTelegramServer(
     let nextUpdateId = 1;
     const sentMessages: FakeTelegramMessage[] = [];
     const editedMessages: FakeTelegramEdit[] = [];
+    const inlineAnswers: FakeTelegramInlineAnswer[] = [];
     const reactions: FakeTelegramReaction[] = [];
     const chatActions: Array<{ chatId: string; action: string; threadId: number | null }> = [];
     const callbackAnswers: FakeTelegramCallbackAnswer[] = [];
@@ -649,9 +660,27 @@ export async function startFakeTelegramServer(
                 editedMessages.push({
                     chatId: String(body.chat_id ?? ""),
                     messageId: Number(body.message_id ?? 0),
+                    inlineMessageId:
+                        typeof body.inline_message_id === "string" ? body.inline_message_id : null,
                     text: String(body.text ?? ""),
                     parseMode: typeof body.parse_mode === "string" ? body.parse_mode : null,
                     inlineKeyboard: replyMarkup?.inline_keyboard ?? null,
+                });
+                sendOk(res, true);
+                return;
+            }
+            if (method === "answerInlineQuery") {
+                inlineAnswers.push({
+                    inlineQueryId: String(body.inline_query_id ?? ""),
+                    results: Array.isArray(body.results)
+                        ? (body.results as Record<string, unknown>[])
+                        : [],
+                    cacheTime: typeof body.cache_time === "number" ? body.cache_time : null,
+                    isPersonal: typeof body.is_personal === "boolean" ? body.is_personal : null,
+                    button:
+                        typeof body.button === "object" && body.button !== null
+                            ? (body.button as { text?: string; start_parameter?: string })
+                            : null,
                 });
                 sendOk(res, true);
                 return;
@@ -700,6 +729,7 @@ export async function startFakeTelegramServer(
         botId,
         sentMessages,
         editedMessages,
+        inlineAnswers,
         reactions,
         chatActions,
         callbackAnswers,

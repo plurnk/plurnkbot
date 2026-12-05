@@ -1,6 +1,6 @@
 {
     "name": "@plurnk/plurnkbot",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "description": "Self-hosted Telegram bot and embeddable Telegram-to-Plurnk ACP bridge.",
     "keywords": ["plurnk", "telegram", "acp", "mcp", "bot", "agent"],
     "type": "module",
@@ -20,7 +20,7 @@
         "access": "public"
     },
     "bin": {
-        "plurnkbot": "./dist/main.js"
+        "plurnkbot": "dist/main.js"
     },
     "exports": {
         ".": {

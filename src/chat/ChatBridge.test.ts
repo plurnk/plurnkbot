@@ -277,6 +277,8 @@ describe("{§plurnkbot-chat-bridge} Telegram client, SSE parser, opaque thread m
             "my_chat_member",
             "chat_member",
             "callback_query",
+            "inline_query",
+            "chosen_inline_result",
         ]);
 
         const long = `${"alpha ".repeat(900)}\n\n${"beta ".repeat(900)}`;

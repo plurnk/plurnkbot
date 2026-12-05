@@ -5,7 +5,7 @@
 import { hkdfSync, timingSafeEqual } from "node:crypto";
 import { DEFAULT_MAX_MEDIA_BYTES } from "../../chat/ChatAdapter.ts";
 import HttpError from "../../HttpError.ts";
-import { markdownToTelegramHtml } from "./TelegramFormatting.ts";
+import { fitMarkdownForTelegramHtml, markdownToTelegramHtml } from "./TelegramFormatting.ts";
 import TelegramRateLimiter, { type TelegramRateLimitOptions } from "./TelegramRateLimiter.ts";
 
 export const TELEGRAM_WEBHOOK_PATH = "/webhooks/telegram";
@@ -18,6 +18,8 @@ const TELEGRAM_ALLOWED_UPDATES = Object.freeze([
     "my_chat_member",
     "chat_member",
     "callback_query",
+    "inline_query",
+    "chosen_inline_result",
 ]);
 
 const ABSENT_MEMBER_DESCRIPTIONS = [
@@ -90,6 +92,23 @@ export type TelegramCommandScope =
     | { readonly type: "all_private_chats" }
     | { readonly type: "all_group_chats" };
 
+export type TelegramInlineChatType = "sender" | "private" | "group" | "supergroup" | "channel";
+
+export interface TelegramInlineQueryResultArticle {
+    readonly id: string;
+    readonly title: string;
+    readonly description?: string;
+    readonly messageText: string;
+    readonly format?: "plain" | "html" | "markdown";
+    readonly inlineKeyboard?: TelegramInlineKeyboard;
+}
+
+export interface TelegramInlineQueryAnswerOptions {
+    readonly cacheTimeSec?: number;
+    readonly isPersonal?: boolean;
+    readonly button?: { readonly text: string; readonly startParameter: string };
+}
+
 export type TelegramInboundEvent =
     | {
           readonly kind: "bot_group_joined";
@@ -157,8 +176,24 @@ export type TelegramInboundEvent =
           readonly chatId: string | null;
           readonly chatUsername?: string | null;
           readonly messageId: string | null;
+          readonly inlineMessageId?: string | null;
           readonly threadId: number | null;
           readonly data: string;
+      }
+    | {
+          readonly kind: "inline_query";
+          readonly inlineQueryId: string;
+          readonly from: TelegramParticipant;
+          readonly query: string;
+          readonly offset: string;
+          readonly chatType: TelegramInlineChatType | null;
+      }
+    | {
+          readonly kind: "chosen_inline_result";
+          readonly resultId: string;
+          readonly from: TelegramParticipant;
+          readonly inlineMessageId: string | null;
+          readonly query: string;
       };
 
 export interface TelegramSendOptions {
@@ -220,9 +255,19 @@ export interface TelegramTransport {
         text: string,
         options?: TelegramEditOptions,
     ): Promise<void>;
+    editInlineMessageText?(
+        inlineMessageId: string,
+        text: string,
+        options?: TelegramEditOptions,
+    ): Promise<void>;
     answerCallbackQuery?(
         callbackQueryId: string,
         options?: TelegramCallbackAnswerOptions,
+    ): Promise<void>;
+    answerInlineQuery?(
+        inlineQueryId: string,
+        results: readonly TelegramInlineQueryResultArticle[],
+        options?: TelegramInlineQueryAnswerOptions,
     ): Promise<void>;
     sendChatAction(
         chatId: string,
@@ -373,7 +418,23 @@ interface TelegramCallbackQueryWire {
     readonly id?: unknown;
     readonly from?: TelegramUserWire;
     readonly message?: TelegramMessageWire;
+    readonly inline_message_id?: unknown;
     readonly data?: unknown;
+}
+
+interface TelegramInlineQueryWire {
+    readonly id?: unknown;
+    readonly from?: TelegramUserWire;
+    readonly query?: unknown;
+    readonly offset?: unknown;
+    readonly chat_type?: unknown;
+}
+
+interface TelegramChosenInlineResultWire {
+    readonly result_id?: unknown;
+    readonly from?: TelegramUserWire;
+    readonly inline_message_id?: unknown;
+    readonly query?: unknown;
 }
 
 interface TelegramUpdateWire {
@@ -382,6 +443,8 @@ interface TelegramUpdateWire {
     readonly my_chat_member?: TelegramChatMemberUpdatedWire;
     readonly chat_member?: TelegramChatMemberUpdatedWire;
     readonly callback_query?: TelegramCallbackQueryWire;
+    readonly inline_query?: TelegramInlineQueryWire;
+    readonly chosen_inline_result?: TelegramChosenInlineResultWire;
 }
 
 interface TelegramApiEnvelope<T> {
@@ -399,6 +462,7 @@ const GLOBAL_PACED_TELEGRAM_METHODS = new Set([
     "sendChatAction",
     "setMessageReaction",
     "answerCallbackQuery",
+    "answerInlineQuery",
 ]);
 
 const CHAT_PACED_TELEGRAM_METHODS = new Set(["sendMessage", "editMessageText"]);
@@ -1048,6 +1112,10 @@ export default class TelegramClient implements TelegramTransport {
                 const chatId = msg?.chat && isSafeInt(msg.chat.id) ? String(msg.chat.id) : null;
                 const chatUsername = parseChatUsername(msg?.chat);
                 const messageId = msg && isSafeInt(msg.message_id) ? String(msg.message_id) : null;
+                const inlineMessageId =
+                    typeof cq.inline_message_id === "string" && cq.inline_message_id.length > 0
+                        ? cq.inline_message_id
+                        : null;
                 events.push({
                     kind: "callback_query",
                     callbackQueryId: cq.id,
@@ -1055,8 +1123,57 @@ export default class TelegramClient implements TelegramTransport {
                     chatId,
                     ...(chatUsername !== null ? { chatUsername } : {}),
                     messageId,
+                    ...(inlineMessageId !== null ? { inlineMessageId } : {}),
                     threadId: parseTopicThreadId(msg),
                     data: cq.data,
+                });
+            }
+        }
+
+        if (update.inline_query) {
+            const iq = update.inline_query;
+            const from = parseParticipant(iq.from);
+            if (typeof iq.id === "string" && iq.id.length > 0 && from !== null && !from.isBot) {
+                const rawChatType = iq.chat_type;
+                const chatType: TelegramInlineChatType | null =
+                    rawChatType === "sender" ||
+                    rawChatType === "private" ||
+                    rawChatType === "group" ||
+                    rawChatType === "supergroup" ||
+                    rawChatType === "channel"
+                        ? rawChatType
+                        : null;
+                events.push({
+                    kind: "inline_query",
+                    inlineQueryId: iq.id,
+                    from,
+                    query: typeof iq.query === "string" ? iq.query : "",
+                    offset: typeof iq.offset === "string" ? iq.offset : "",
+                    chatType,
+                });
+            }
+        }
+
+        if (update.chosen_inline_result) {
+            const chosen = update.chosen_inline_result;
+            const from = parseParticipant(chosen.from);
+            if (
+                typeof chosen.result_id === "string" &&
+                chosen.result_id.length > 0 &&
+                from !== null &&
+                !from.isBot
+            ) {
+                const inlineMessageId =
+                    typeof chosen.inline_message_id === "string" &&
+                    chosen.inline_message_id.trim().length > 0
+                        ? chosen.inline_message_id.trim()
+                        : null;
+                events.push({
+                    kind: "chosen_inline_result",
+                    resultId: chosen.result_id,
+                    from,
+                    inlineMessageId,
+                    query: typeof chosen.query === "string" ? chosen.query : "",
                 });
             }
         }
@@ -1397,6 +1514,77 @@ export default class TelegramClient implements TelegramTransport {
         }
     }
 
+    async editInlineMessageText(
+        inlineMessageId: string,
+        text: string,
+        options?: TelegramEditOptions,
+    ): Promise<void> {
+        const trimmedId = inlineMessageId.trim();
+        if (trimmedId.length === 0) {
+            throw new HttpError(
+                400,
+                "invalid-inline-message-id",
+                "Bad Request",
+                "Telegram inline_message_id is required.",
+            );
+        }
+        const format = options?.format ?? "plain";
+        const baseBody: Record<string, unknown> = {
+            inline_message_id: trimmedId,
+            link_preview_options: { is_disabled: true },
+            ...(options?.inlineKeyboard !== undefined
+                ? {
+                      reply_markup: {
+                          inline_keyboard: serializeInlineKeyboard(options.inlineKeyboard),
+                      },
+                  }
+                : {}),
+        };
+        if (format === "html" || format === "markdown") {
+            const html =
+                format === "markdown"
+                    ? fitMarkdownForTelegramHtml(text, TELEGRAM_MAX_MESSAGE_LENGTH).html
+                    : text.slice(0, TELEGRAM_MAX_MESSAGE_LENGTH);
+            const attempt = await this.#postRaw<unknown>("editMessageText", {
+                ...baseBody,
+                text: html,
+                parse_mode: "HTML",
+            });
+            if (attempt.ok) return;
+            if (
+                attempt.status === 400 &&
+                attempt.description.toLowerCase().includes("message is not modified")
+            ) {
+                return;
+            }
+            if (isEntityParseError(attempt.status, attempt.description)) {
+                await this.#callApi<unknown>("editMessageText", {
+                    ...baseBody,
+                    text: text.slice(0, TELEGRAM_MAX_MESSAGE_LENGTH),
+                });
+                return;
+            }
+            throw new Error(
+                `Telegram Bot API editMessageText failed (HTTP ${attempt.status}): ${attempt.description}`,
+            );
+        }
+        const outcome = await this.#postRaw<unknown>("editMessageText", {
+            ...baseBody,
+            text: text.slice(0, TELEGRAM_MAX_MESSAGE_LENGTH),
+        });
+        if (
+            !outcome.ok &&
+            !(
+                outcome.status === 400 &&
+                outcome.description.toLowerCase().includes("message is not modified")
+            )
+        ) {
+            throw new Error(
+                `Telegram Bot API editMessageText failed (HTTP ${outcome.status}): ${outcome.description}`,
+            );
+        }
+    }
+
     async answerCallbackQuery(
         callbackQueryId: string,
         options?: TelegramCallbackAnswerOptions,
@@ -1406,6 +1594,88 @@ export default class TelegramClient implements TelegramTransport {
             ...(options?.text !== undefined ? { text: options.text.slice(0, 200) } : {}),
             ...(options?.showAlert === true ? { show_alert: true } : {}),
         });
+    }
+
+    async answerInlineQuery(
+        inlineQueryId: string,
+        results: readonly TelegramInlineQueryResultArticle[],
+        options?: TelegramInlineQueryAnswerOptions,
+    ): Promise<void> {
+        const trimmedId = inlineQueryId.trim();
+        if (trimmedId.length === 0) {
+            return;
+        }
+        const serializedResults = results.map((item) => {
+            const format = item.format ?? "plain";
+            const inputContent: Record<string, unknown> =
+                format === "markdown"
+                    ? {
+                          message_text: fitMarkdownForTelegramHtml(
+                              item.messageText,
+                              TELEGRAM_MAX_MESSAGE_LENGTH,
+                          ).html,
+                          parse_mode: "HTML",
+                          link_preview_options: { is_disabled: true },
+                      }
+                    : format === "html"
+                      ? {
+                            message_text: item.messageText.slice(0, TELEGRAM_MAX_MESSAGE_LENGTH),
+                            parse_mode: "HTML",
+                            link_preview_options: { is_disabled: true },
+                        }
+                      : {
+                            message_text: item.messageText.slice(0, TELEGRAM_MAX_MESSAGE_LENGTH),
+                            link_preview_options: { is_disabled: true },
+                        };
+            return {
+                type: "article",
+                id: item.id.slice(0, 64),
+                title: item.title.slice(0, 128),
+                ...(item.description !== undefined && item.description.length > 0
+                    ? { description: item.description.slice(0, 256) }
+                    : {}),
+                input_message_content: inputContent,
+                ...(item.inlineKeyboard !== undefined
+                    ? {
+                          reply_markup: {
+                              inline_keyboard: serializeInlineKeyboard(item.inlineKeyboard),
+                          },
+                      }
+                    : {}),
+            };
+        });
+        const body: Record<string, unknown> = {
+            inline_query_id: trimmedId,
+            results: serializedResults,
+            cache_time:
+                options?.cacheTimeSec !== undefined &&
+                Number.isSafeInteger(options.cacheTimeSec) &&
+                options.cacheTimeSec >= 0
+                    ? options.cacheTimeSec
+                    : 0,
+            is_personal: options?.isPersonal ?? true,
+            ...(options?.button !== undefined
+                ? {
+                      button: {
+                          text: options.button.text.slice(0, 64),
+                          start_parameter: options.button.startParameter.slice(0, 64),
+                      },
+                  }
+                : {}),
+        };
+        const outcome = await this.#postRaw<boolean>("answerInlineQuery", body);
+        if (
+            !outcome.ok &&
+            !(
+                outcome.status === 400 &&
+                (outcome.description.toLowerCase().includes("query is too old") ||
+                    outcome.description.toLowerCase().includes("query_id_invalid"))
+            )
+        ) {
+            throw new Error(
+                `Telegram Bot API answerInlineQuery failed (HTTP ${outcome.status}): ${outcome.description}`,
+            );
+        }
     }
 
     async sendChatAction(

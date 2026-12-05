@@ -123,6 +123,34 @@ export interface ChatCapabilities {
     readonly threads: boolean;
     readonly mediaDownload: boolean;
     readonly maxMediaBytes: number;
+    readonly inlineMode?: boolean;
+}
+
+export type ChatInlineChatType = "sender" | "private" | "group" | "supergroup" | "channel";
+
+export interface ChatInlineArticleResult {
+    readonly id: string;
+    readonly title: string;
+    readonly description?: string;
+    readonly messageText: string;
+    readonly format?: "plain" | "markdown";
+    readonly buttons?: ChatButtonGrid;
+}
+
+export interface ChatInlineAnswerButton {
+    readonly text: string;
+    readonly startParameter: string;
+}
+
+export interface ChatInlineAnswerOptions {
+    readonly cacheTimeSec?: number;
+    readonly isPersonal?: boolean;
+    readonly button?: ChatInlineAnswerButton;
+}
+
+export interface ChatInlineFitResult {
+    readonly text: string;
+    readonly truncated: boolean;
 }
 
 export interface ChatSendOptions {
@@ -229,8 +257,26 @@ export type ChatInboundEvent =
           readonly roomHandle?: string | null;
           readonly isPublicRoom?: boolean;
           readonly messageId: string | null;
+          readonly inlineMessageId?: string | null;
           readonly threadId: string | null;
           readonly data: string;
+      }
+    | {
+          readonly kind: "inline_query";
+          readonly engine: ChatEngine;
+          readonly queryId: string;
+          readonly sender: ChatParticipant;
+          readonly query: string;
+          readonly offset: string;
+          readonly chatType?: ChatInlineChatType | null;
+      }
+    | {
+          readonly kind: "inline_chosen";
+          readonly engine: ChatEngine;
+          readonly resultId: string;
+          readonly sender: ChatParticipant;
+          readonly query: string;
+          readonly inlineMessageId: string | null;
       };
 
 export interface ChatAdapter {
@@ -256,6 +302,17 @@ export interface ChatAdapter {
         interactionId: string,
         options?: ChatInteractionAnswerOptions,
     ): Promise<void>;
+    answerInlineQuery?(
+        queryId: string,
+        results: readonly ChatInlineArticleResult[],
+        options?: ChatInlineAnswerOptions,
+    ): Promise<void>;
+    editInlineMessage?(
+        inlineMessageId: string,
+        text: string,
+        options?: ChatEditOptions,
+    ): Promise<void>;
+    fitInlineMessage?(text: string, format?: "plain" | "markdown"): ChatInlineFitResult;
     sendTyping?(roomId: string, options?: { readonly threadId?: string }): Promise<void>;
     react?(roomId: string, messageId: string, emoji: string): Promise<void>;
     downloadMedia?(mediaRef: string, options?: ChatDownloadOptions): Promise<ChatDownloadedMedia>;

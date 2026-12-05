@@ -573,6 +573,143 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
             "Scenario 5 real /storage domain breakdown",
         );
 
+        // ------------------------------------------------------------------
+        // Scenario 6: Inline Mode (@plurnkbot <query>) — zero-wake inline_query,
+        //             standard ACP v2 systemPrompt -> session://inline/AGENTS.md in system-policy,
+        //             editMessageText(inline_message_id), website button, and safe 4,096-char truncation
+        // ------------------------------------------------------------------
+        const llmCountBeforeInlineQuery = llm.requests.length;
+        fakeTg.pushUpdate({
+            inline_query: {
+                id: "iq-e2e-group",
+                from: alice,
+                query: "Explain quicksort in one line",
+                offset: "",
+                chat_type: "supergroup",
+            },
+        });
+        await waitFor(
+            () => fakeTg.inlineAnswers.some((a) => a.inlineQueryId === "iq-e2e-group"),
+            "Scenario 6 inline_query answer",
+        );
+        const groupInlineAnswer = fakeTg.inlineAnswers.find(
+            (a) => a.inlineQueryId === "iq-e2e-group",
+        );
+        assert.ok(groupInlineAnswer !== undefined);
+        assert.equal(groupInlineAnswer.cacheTime, 0);
+        assert.equal(groupInlineAnswer.isPersonal, true);
+        assert.equal(groupInlineAnswer.results.length, 1);
+        assert.equal(
+            groupInlineAnswer.results[0]?.title,
+            "🐹 Quick inline answer (no group memory)",
+        );
+        assert.equal(
+            llm.requests.length,
+            llmCountBeforeInlineQuery,
+            "inline_query must NEVER wake the LLM",
+        );
+
+        let inlinePacketSystemText = "";
+        scriptedTurns.push((req) => {
+            inlinePacketSystemText = req.text;
+            return {
+                toolCalls: [
+                    {
+                        server: "plurnk",
+                        tool: "done",
+                        arguments: {
+                            text: "Quicksort partitions around a pivot and recursively sorts both sides in O(n log n) average time.",
+                        },
+                    },
+                ],
+                finishReason: "tool_calls",
+            };
+        });
+
+        const editsBeforeInline = fakeTg.editedMessages.length;
+        fakeTg.pushUpdate({
+            chosen_inline_result: {
+                result_id: String(groupInlineAnswer.results[0]?.id ?? "ask_1"),
+                from: alice,
+                inline_message_id: "inl_msg_e2e_1",
+                query: "Explain quicksort in one line",
+            },
+        });
+
+        await waitFor(
+            () =>
+                fakeTg.editedMessages
+                    .slice(editsBeforeInline)
+                    .some(
+                        (e) =>
+                            e.inlineMessageId === "inl_msg_e2e_1" &&
+                            e.text.includes("Quicksort partitions around a pivot"),
+                    ),
+            "Scenario 6 inline editMessageText completion",
+        );
+        const inlineFinalEdit = fakeTg.editedMessages
+            .slice(editsBeforeInline)
+            .find((e) => e.inlineMessageId === "inl_msg_e2e_1");
+        assert.ok(inlineFinalEdit !== undefined);
+        assert.equal(inlineFinalEdit.parseMode, "HTML");
+        assert.ok(
+            inlineFinalEdit.text.includes("<blockquote>🐹 Explain quicksort in one line</blockquote>"),
+            `inline reply must preserve echoed prompt blockquote: ${inlineFinalEdit.text}`,
+        );
+        assert.deepEqual(inlineFinalEdit.inlineKeyboard, [
+            [{ text: "🐹 web.example.test", url: "https://web.example.test" }],
+        ]);
+        assert.ok(
+            inlinePacketSystemText.includes("4,096-character hard limit"),
+            `real plurnk-service packet must include session://inline/AGENTS.md system-policy hint: ${inlinePacketSystemText.slice(0, 800)}`,
+        );
+
+        // Long inline reply (> 4,096 chars) must truncate safely without severing HTML tags and link to #inline
+        const longInlineBody = `${"Alpha beta gamma delta epsilon. ".repeat(160)}\`\`\`ts\nconst x = 1 < 2 && 3 > 2;\n\`\`\``;
+        scriptedTurns.push(() => ({
+            toolCalls: [
+                {
+                    server: "plurnk",
+                    tool: "done",
+                    arguments: { text: longInlineBody },
+                },
+            ],
+            finishReason: "tool_calls",
+        }));
+        const editsBeforeTruncated = fakeTg.editedMessages.length;
+        fakeTg.pushUpdate({
+            chosen_inline_result: {
+                result_id: "ask_long",
+                from: alice,
+                inline_message_id: "inl_msg_e2e_long",
+                query: "Write a long answer",
+            },
+        });
+        await waitFor(
+            () =>
+                fakeTg.editedMessages
+                    .slice(editsBeforeTruncated)
+                    .some((e) => e.inlineMessageId === "inl_msg_e2e_long"),
+            "Scenario 6 truncated inline reply",
+        );
+        const truncatedEdit = fakeTg.editedMessages
+            .slice(editsBeforeTruncated)
+            .find((e) => e.inlineMessageId === "inl_msg_e2e_long");
+        assert.ok(truncatedEdit !== undefined);
+        assert.ok(
+            truncatedEdit.text.length <= 4096,
+            `truncated inline HTML length must be <= 4096, got ${truncatedEdit.text.length}`,
+        );
+        assert.ok(truncatedEdit.text.endsWith("…"), "truncated inline reply must end with ellipsis");
+        assert.deepEqual(truncatedEdit.inlineKeyboard, [
+            [
+                {
+                    text: "🐹 Full reply · web.example.test",
+                    url: "https://web.example.test/~/plurnkbot#inline",
+                },
+            ],
+        ]);
+
         // Verify passive ACP + passive /notifications + passive ACP service.storage.status leave daemon quiescent
         const quiescenceDeadline = Date.now() + 5_000;
         let lastQuiescence: { idle?: boolean; blockers?: unknown[] } | null = null;

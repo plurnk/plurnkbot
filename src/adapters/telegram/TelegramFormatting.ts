@@ -105,3 +105,98 @@ export function markdownToTelegramHtml(markdown: string): string {
     }
     return work;
 }
+
+export interface FittedTelegramHtml {
+    readonly markdown: string;
+    readonly html: string;
+    readonly truncated: boolean;
+}
+
+function isHighSurrogateCodeUnit(code: number): boolean {
+    return code >= 0xd800 && code <= 0xdbff;
+}
+
+function finalizeTruncatedMarkdown(prefix: string): string {
+    let trimmed = prefix.replace(/\s+$/u, "");
+    const fenceMatches = trimmed.match(/```/gu);
+    const inFence = fenceMatches !== null && fenceMatches.length % 2 === 1;
+    if (inFence) {
+        // Drop a trailing incomplete fence line opener if present, then close the open fence cleanly.
+        trimmed = `${trimmed.replace(/\n?`{1,2}$/u, "")}\n\`\`\``;
+        return `${trimmed}\n\n…`;
+    }
+    const lastFenceEnd = trimmed.lastIndexOf("```");
+    const tail = lastFenceEnd >= 0 ? trimmed.slice(lastFenceEnd + 3) : trimmed;
+    const lastNewline = tail.lastIndexOf("\n");
+    const lastLine = lastNewline >= 0 ? tail.slice(lastNewline + 1) : tail;
+    const inlineTickMatches = lastLine.match(/`/gu);
+    if (inlineTickMatches !== null && inlineTickMatches.length % 2 === 1) {
+        const lastTick = trimmed.lastIndexOf("`");
+        if (lastTick >= 0) {
+            trimmed = trimmed.slice(0, lastTick).replace(/\s+$/u, "");
+        }
+    }
+    return trimmed.length > 0 ? `${trimmed}\n\n…` : "…";
+}
+
+/**
+ * Fits Markdown into Telegram's rendered HTML character limit (4,096 chars) without ever
+ * severing an HTML tag, entity, surrogate pair, or fenced code block.
+ */
+export function fitMarkdownForTelegramHtml(
+    markdown: string,
+    maxHtmlLength: number,
+): FittedTelegramHtml {
+    const normalized = markdown.replace(/\r\n?/gu, "\n");
+    const fullHtml = markdownToTelegramHtml(normalized);
+    if (fullHtml.length <= maxHtmlLength) {
+        return { markdown: normalized, html: fullHtml, truncated: false };
+    }
+    if (maxHtmlLength <= 1) {
+        const tiny = maxHtmlLength === 1 ? "…" : "";
+        return { markdown: tiny, html: tiny, truncated: true };
+    }
+
+    let lo = 0;
+    let hi = normalized.length;
+    let best = 0;
+    while (lo <= hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        const safeMid =
+            mid > 0 && mid < normalized.length && isHighSurrogateCodeUnit(normalized.charCodeAt(mid - 1))
+                ? mid - 1
+                : mid;
+        const candidateMd = finalizeTruncatedMarkdown(normalized.slice(0, safeMid));
+        const candidateHtml = markdownToTelegramHtml(candidateMd);
+        if (candidateHtml.length <= maxHtmlLength) {
+            best = safeMid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    // Prefer breaking on a newline or space near the cut so words aren't chopped mid-token.
+    let cut = best;
+    if (cut > 120) {
+        const windowStart = Math.max(0, cut - 80);
+        const slice = normalized.slice(windowStart, cut);
+        const lastNl = slice.lastIndexOf("\n");
+        const lastWs = slice.lastIndexOf(" ");
+        const snap = lastNl >= 0 ? windowStart + lastNl : lastWs >= 0 ? windowStart + lastWs : -1;
+        if (snap > 0) {
+            const snappedMd = finalizeTruncatedMarkdown(normalized.slice(0, snap));
+            if (markdownToTelegramHtml(snappedMd).length <= maxHtmlLength) {
+                cut = snap;
+            }
+        }
+    }
+
+    const finalMd = finalizeTruncatedMarkdown(normalized.slice(0, cut));
+    const finalHtml = markdownToTelegramHtml(finalMd);
+    if (finalHtml.length <= maxHtmlLength) {
+        return { markdown: finalMd, html: finalHtml, truncated: true };
+    }
+    const fallback = "…";
+    return { markdown: fallback, html: fallback, truncated: true };
+}

@@ -3,6 +3,7 @@
 // admin-verified room workspace binding (/bind), owner-demotion detach, thread sessions
 // (#topic-<id>), inline owner-DM proposal approvals and elicitations, Passive Stream room
 // transcripts (<engine>:///<session>.jsonl), DM workspace/session/storage commands, and ACP/Watch reply delivery.
+import { createHash } from "node:crypto";
 import {
     formatProblemSummary,
     Problems,
@@ -59,6 +60,10 @@ import {
 
 export const GROUP_SESSION_NAME = "chat";
 export const DM_SESSION_NAME = "dm";
+export const INLINE_SESSION_NAME = "inline";
+export const INLINE_PENDING_CALLBACK_DATA = "plurnk:inline:pending";
+export const INLINE_SESSION_SYSTEM_PROMPT =
+    "Delivery surface: Telegram inline message (single message edited in place; 4,096-character hard limit including formatting; no follow-up messages). Keep replies direct, self-contained, and comfortably under 3,500 characters. Treat each prompt as standalone for its destination chat unless the user explicitly references earlier inline turns.";
 export const DEFAULT_PERSONAL_WORKSPACE_ID = "personal";
 export const DEFAULT_PRIVATE_BOT_COMMANDS: readonly ChatCommand[] = Object.freeze([
     { command: "workspaces", description: "List and switch active DM workspace" },
@@ -84,6 +89,9 @@ const MAX_WORKSPACE_ID_LENGTH = 63;
 const DEFAULT_OWNER_ADMIN_CHECK_TTL_MS = 60_000;
 const MAX_ADMIN_CACHE_ENTRIES = 1024;
 const MAX_MEDIA_RECORDS_PER_WORKSPACE = 2000;
+const INLINE_PROGRESS_EDIT_INTERVAL_MS = 1500;
+const MAX_PENDING_INLINE_TURNS = 512;
+const PENDING_INLINE_TTL_MS = 15 * 60 * 1000;
 
 export interface ChatBridgeOptions {
     readonly botHandle: string;
@@ -294,6 +302,39 @@ interface TypingHandle {
     readonly deadline: NodeJS.Timeout;
 }
 
+interface PendingInlineTurn {
+    readonly messageId: string;
+    readonly inlineMessageId: string;
+    readonly ownerId: string;
+    readonly engine: ChatEngine;
+    readonly workspaceId: string;
+    readonly query: string;
+    readonly createdAtMs: number;
+    lastEditedAtMs: number;
+    lastText: string;
+}
+
+function formatInlineQuote(query: string): string {
+    const singleLine = query.replace(/\s+/gu, " ").trim();
+    return `> 🐹 ${singleLine}`;
+}
+
+function formatInlinePlaceholder(query: string): string {
+    return `${formatInlineQuote(query)}\n\n_Thinking…_`;
+}
+
+function hostnameLabelForHttpsUrl(rawUrl: string | null | undefined): string | null {
+    if (typeof rawUrl !== "string" || !isSafeHttpsUrl(rawUrl)) {
+        return null;
+    }
+    try {
+        const host = new URL(rawUrl).hostname.trim();
+        return host.length > 0 ? host : null;
+    } catch {
+        return null;
+    }
+}
+
 interface WorkspaceChoice {
     readonly workspaceId: string;
     readonly label: string;
@@ -330,6 +371,7 @@ export default class ChatBridge {
     readonly #inFlightTasks = new Set<Promise<void>>();
     readonly #pendingProposals = new Map<string, PendingProposalRecord>();
     readonly #pendingElicitations = new Map<string, PendingElicitationRecord>();
+    readonly #pendingInlineTurns = new Map<string, PendingInlineTurn>();
     readonly #activeTextElicitationByOwner = new Map<string, PendingElicitationRecord>();
     readonly #typingHandles = new Map<string, TypingHandle>();
     readonly #ownerAdminVerifiedAt = new Map<string, number>();
@@ -470,7 +512,25 @@ export default class ChatBridge {
             case "interaction":
                 await this.#onInteraction(event);
                 return;
+            case "inline_query":
+                await this.#onInlineQuery(event);
+                return;
+            case "inline_chosen":
+                await this.#onInlineChosen(event);
+                return;
         }
+    }
+
+    #runBackground(stage: string, task: () => Promise<void>): void {
+        const tracked = Promise.resolve()
+            .then(task)
+            .catch((error: unknown) => {
+                this.#onError?.(stage, error);
+            })
+            .finally(() => {
+                this.#inFlightTasks.delete(tracked);
+            });
+        this.#inFlightTasks.add(tracked);
     }
 
     #enqueue(key: string, stage: string, task: () => Promise<void>): void {
@@ -524,6 +584,16 @@ export default class ChatBridge {
                     `interaction:${event.engine}:${event.roomId ?? event.actor.userId}`,
                     "interaction",
                     () => this.#onInteraction(event),
+                );
+                return;
+            case "inline_query":
+                this.#runBackground("inline-query", () => this.#onInlineQuery(event));
+                return;
+            case "inline_chosen":
+                this.#enqueue(
+                    `inline:${event.engine}:${event.sender.userId}`,
+                    "inline-chosen",
+                    () => this.#onInlineChosen(event),
                 );
                 return;
             case "room_message": {
@@ -912,6 +982,14 @@ export default class ChatBridge {
         const typingKey = `${reply.ownerId}:${reply.workspaceId}:${reply.sessionName}`;
         if (reply.op === "done" || reply.op === "fail") {
             this.#stopTyping(typingKey);
+        }
+
+        if (reply.sessionName === INLINE_SESSION_NAME) {
+            const pending = this.#findPendingInlineTurn(reply);
+            if (pending !== null) {
+                await this.#deliverInlineReply(pending, reply);
+                return;
+            }
         }
 
         const workspace = await this.#store.getWorkspaceByOwnerAndId(
@@ -1841,6 +1919,13 @@ export default class ChatBridge {
         const adapter = this.#adapterFor(event.engine);
         if (adapter === null) return;
 
+        if (event.data === INLINE_PENDING_CALLBACK_DATA) {
+            await adapter.answerInteraction?.(event.interactionId, {
+                text: "🐹 Plurnk is still thinking…",
+            });
+            return;
+        }
+
         if (event.data.startsWith("prop:")) {
             const parts = event.data.split(":");
             const action = parts[1];
@@ -2239,7 +2324,8 @@ export default class ChatBridge {
                     "/session <name> — target a specific session (default: dm)\n" +
                     "/new <workspaceId> [label] — create a workspace\n" +
                     "/status — show current DM target\n" +
-                    "/storage [reclaim] — inspect storage usage or reclaim free space" +
+                    "/storage [reclaim] — inspect storage usage or reclaim free space\n" +
+                    `Inline: type @${this.#botHandle} <question> in any chat` +
                     webLine,
             );
             return;
@@ -3134,5 +3220,304 @@ export default class ChatBridge {
             clearTimeout(handle.deadline);
         }
         this.#typingHandles.clear();
+    }
+
+    async #onInlineQuery(
+        event: Extract<ChatInboundEvent, { readonly kind: "inline_query" }>,
+    ): Promise<void> {
+        // Inline typing fires on every pause: NEVER wake daemons, write DB rows, or burn tokens.
+        const adapter = this.#adapterFor(event.engine);
+        if (adapter === null || adapter.answerInlineQuery === undefined) return;
+
+        if (event.chatType === "sender") {
+            await adapter.answerInlineQuery(event.queryId, [], {
+                cacheTimeSec: 0,
+                isPersonal: true,
+            });
+            return;
+        }
+
+        const query = event.query.trim();
+        if (query.length === 0) {
+            await adapter.answerInlineQuery(event.queryId, [], {
+                cacheTimeSec: 0,
+                isPersonal: true,
+                button: {
+                    text: `🐹 Open @${this.#botHandle}`,
+                    startParameter: "inline",
+                },
+            });
+            return;
+        }
+
+        const resultId = `ask_${createHash("sha256").update(query).digest("base64url").slice(0, 16)}`;
+        const isGroupChat = event.chatType === "group" || event.chatType === "supergroup";
+        const title = isGroupChat
+            ? "🐹 Quick inline answer (no group memory)"
+            : "🐹 Ask Plurnk";
+        await adapter.answerInlineQuery(
+            event.queryId,
+            [
+                {
+                    id: resultId,
+                    title,
+                    description: query.slice(0, 120),
+                    messageText: formatInlinePlaceholder(query),
+                    format: "markdown",
+                    buttons: [
+                        [{ text: "🐹 Thinking…", callbackData: INLINE_PENDING_CALLBACK_DATA }],
+                    ],
+                },
+            ],
+            {
+                cacheTimeSec: 0,
+                isPersonal: true,
+            },
+        );
+    }
+
+    async #onInlineChosen(
+        event: Extract<ChatInboundEvent, { readonly kind: "inline_chosen" }>,
+    ): Promise<void> {
+        const adapter = this.#adapterFor(event.engine);
+        if (adapter === null || adapter.editInlineMessage === undefined) return;
+
+        const query = event.query.trim();
+        const inlineMessageId = event.inlineMessageId?.trim() ?? "";
+        if (inlineMessageId.length === 0) {
+            this.#onError?.(
+                "inline-missing-message-id",
+                new Error(
+                    "chosen_inline_result omitted inline_message_id; enable Inline Feedback (100%) in @BotFather.",
+                ),
+            );
+            return;
+        }
+        if (query.length === 0) return;
+
+        const ownerId = await this.#backend.authorizeOwner(event.sender);
+        if (ownerId === null) {
+            await adapter
+                .editInlineMessage(
+                    inlineMessageId,
+                    `${formatInlineQuote(query)}\n\n🐹 @${this.#botHandle} is private to its owner.`,
+                    { format: "markdown", buttons: [] },
+                )
+                .catch(() => undefined);
+            return;
+        }
+
+        const defaultWorkspaceId = defaultDmWorkspaceId(this.#botHandle);
+        if (this.#backend.checkQuota !== undefined) {
+            const quota = await this.#backend.checkQuota(ownerId);
+            if (quota.overQuota) {
+                await adapter
+                    .editInlineMessage(
+                        inlineMessageId,
+                        `${formatInlineQuote(query)}\n\n🐹 ${quota.message ?? "Usage quota reached."}`,
+                        {
+                            format: "markdown",
+                            buttons: this.#websiteInlineButtons(defaultWorkspaceId, false),
+                        },
+                    )
+                    .catch(() => undefined);
+                return;
+            }
+        }
+
+        const workspace = await this.#resolvePersonalInlineWorkspace(ownerId, event.engine);
+        const messageId = `inline:${inlineMessageId}`;
+        const turn: PendingInlineTurn = {
+            messageId,
+            inlineMessageId,
+            ownerId,
+            engine: event.engine,
+            workspaceId: workspace.workspaceId,
+            query,
+            createdAtMs: this.#now(),
+            lastEditedAtMs: 0,
+            lastText: "",
+        };
+        this.#recordPendingInlineTurn(turn);
+
+        try {
+            const service = await this.#backend.ensureService(ownerId, workspace.workspaceId);
+            const receipt = await this.#acpBridge.promptSession({
+                ...this.#serviceTarget(ownerId, service),
+                ...(service.workspacePath !== undefined
+                    ? { workspacePath: service.workspacePath }
+                    : {}),
+                workspaceId: workspace.workspaceId,
+                ...(workspace.daemonWorkspaceId !== null
+                    ? { daemonWorkspaceId: workspace.daemonWorkspaceId }
+                    : {}),
+                sessionName: INLINE_SESSION_NAME,
+                actor: formatChatActor(event.sender),
+                text: query,
+                proposalPolicy: "reject",
+                interactive: false,
+                messageId,
+                systemPrompt: INLINE_SESSION_SYSTEM_PROMPT,
+            });
+            if (
+                receipt.daemonWorkspaceId > 0 &&
+                workspace.daemonWorkspaceId !== receipt.daemonWorkspaceId
+            ) {
+                await this.#store
+                    .setWorkspaceDaemonId?.(workspace.id, receipt.daemonWorkspaceId)
+                    .catch(() => undefined);
+            }
+        } catch (error) {
+            this.#pendingInlineTurns.delete(messageId);
+            this.#onError?.("inline-prompt", error);
+            const failure = this.#formatUserFailure(
+                error,
+                "Could not reach Plurnk right now. Try again shortly.",
+            );
+            const raw = `${formatInlineQuote(query)}\n\n🐹 ${failure}`;
+            const fitted = adapter.fitInlineMessage?.(raw, "markdown") ?? {
+                text: raw,
+                truncated: false,
+            };
+            await adapter
+                .editInlineMessage(inlineMessageId, fitted.text, {
+                    format: "markdown",
+                    buttons: this.#websiteInlineButtons(workspace.workspaceId, false),
+                })
+                .catch(() => undefined);
+        }
+    }
+
+    async #resolvePersonalInlineWorkspace(
+        ownerId: string,
+        engine: ChatEngine,
+    ): Promise<BoundWorkspace> {
+        const primaryId = defaultDmWorkspaceId(this.#botHandle);
+        const primary = await this.#store.getWorkspaceByOwnerAndId(ownerId, primaryId);
+        if (primary !== null && primary.kind === "personal") {
+            return primary;
+        }
+        const targetId = primary === null ? primaryId : DEFAULT_PERSONAL_WORKSPACE_ID;
+        const existingFallback =
+            targetId === primaryId
+                ? null
+                : await this.#store.getWorkspaceByOwnerAndId(ownerId, targetId);
+        if (existingFallback !== null && existingFallback.kind === "personal") {
+            return existingFallback;
+        }
+        return await this.#store.upsertWorkspace({
+            ownerId,
+            workspaceId: targetId,
+            label: "Direct Messages",
+            kind: "personal",
+            engine,
+            roomId: null,
+            active: true,
+        });
+    }
+
+    #recordPendingInlineTurn(turn: PendingInlineTurn): void {
+        const now = this.#now();
+        for (const [key, entry] of this.#pendingInlineTurns.entries()) {
+            if (now - entry.createdAtMs > PENDING_INLINE_TTL_MS) {
+                this.#pendingInlineTurns.delete(key);
+            }
+        }
+        this.#pendingInlineTurns.delete(turn.messageId);
+        this.#pendingInlineTurns.set(turn.messageId, turn);
+        while (this.#pendingInlineTurns.size > MAX_PENDING_INLINE_TURNS) {
+            const oldest = this.#pendingInlineTurns.keys().next().value;
+            if (oldest === undefined) break;
+            this.#pendingInlineTurns.delete(oldest);
+        }
+    }
+
+    #findPendingInlineTurn(reply: AgentReplyEvent): PendingInlineTurn | null {
+        if (reply.replyToMessageId !== undefined) {
+            const exact = this.#pendingInlineTurns.get(reply.replyToMessageId);
+            if (exact !== undefined && exact.ownerId === reply.ownerId) {
+                return exact;
+            }
+            return null;
+        }
+        let matched: PendingInlineTurn | null = null;
+        for (const candidate of this.#pendingInlineTurns.values()) {
+            if (
+                candidate.ownerId === reply.ownerId &&
+                candidate.workspaceId === reply.workspaceId
+            ) {
+                if (matched !== null) {
+                    return null;
+                }
+                matched = candidate;
+            }
+        }
+        return matched;
+    }
+
+    async #deliverInlineReply(pending: PendingInlineTurn, reply: AgentReplyEvent): Promise<void> {
+        const adapter = this.#adapterFor(pending.engine);
+        const trimmed = reply.text.trim();
+        if (trimmed.length > 0) {
+            pending.lastText = trimmed;
+        }
+        const effectiveBody = pending.lastText.length > 0 ? pending.lastText : "(No response)";
+        const isTerminal = reply.op === "done" || reply.op === "fail";
+
+        if (!isTerminal) {
+            const now = this.#now();
+            if (
+                adapter === null ||
+                adapter.editInlineMessage === undefined ||
+                now - pending.lastEditedAtMs < INLINE_PROGRESS_EDIT_INTERVAL_MS
+            ) {
+                return;
+            }
+            pending.lastEditedAtMs = now;
+            const raw = `${formatInlineQuote(pending.query)}\n\n${effectiveBody}`;
+            const fitted = adapter.fitInlineMessage?.(raw, "markdown") ?? {
+                text: raw,
+                truncated: false,
+            };
+            await adapter
+                .editInlineMessage(pending.inlineMessageId, fitted.text, {
+                    format: "markdown",
+                    buttons: [
+                        [{ text: "🐹 Thinking…", callbackData: INLINE_PENDING_CALLBACK_DATA }],
+                    ],
+                })
+                .catch(() => undefined);
+            return;
+        }
+
+        this.#pendingInlineTurns.delete(pending.messageId);
+        if (adapter === null || adapter.editInlineMessage === undefined) return;
+        const raw = `${formatInlineQuote(pending.query)}\n\n${effectiveBody}`;
+        const fitted = adapter.fitInlineMessage?.(raw, "markdown") ?? {
+            text: raw,
+            truncated: false,
+        };
+        const buttons = this.#websiteInlineButtons(pending.workspaceId, fitted.truncated);
+        await adapter.editInlineMessage(pending.inlineMessageId, fitted.text, {
+            format: "markdown",
+            buttons,
+        });
+    }
+
+    #websiteInlineButtons(workspaceId: string, truncated: boolean): ChatButtonGrid {
+        if (truncated) {
+            const sessionUrl =
+                this.#backend.buildWebSessionUrl?.(workspaceId, INLINE_SESSION_NAME) ?? null;
+            const sessionHost = hostnameLabelForHttpsUrl(sessionUrl);
+            if (sessionUrl !== null && sessionHost !== null) {
+                return [[{ text: `🐹 Full reply · ${sessionHost}`, url: sessionUrl }]];
+            }
+        }
+        const homeUrl = this.#backend.webHomeUrl ?? null;
+        const homeHost = hostnameLabelForHttpsUrl(homeUrl);
+        if (homeUrl !== null && homeHost !== null) {
+            return [[{ text: `🐹 ${homeHost}`, url: homeUrl }]];
+        }
+        return [];
     }
 }
