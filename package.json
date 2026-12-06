@@ -1,6 +1,6 @@
 {
     "name": "@plurnk/plurnkbot",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "description": "Self-hosted Telegram bot and embeddable Telegram-to-Plurnk ACP bridge.",
     "keywords": [
         "plurnk",
