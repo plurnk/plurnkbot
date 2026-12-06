@@ -1,13 +1,23 @@
 // {§plurnkbot-chat-bridge}
-// Outbound Telegram Bot API pacer enforcing safe global (~25 req/s token bucket),
-// private-DM (1/s burst 3 token bucket), and group/supergroup (rolling 18 msg/60s
-// sliding window) ceilings plus bounded HTTP 429 retry_after backoff so a single
-// noisy room or tenant cannot trigger global Bot API 429 starvation.
+// Outbound Telegram Bot API pacer with 3 priority tiers (P0 urgent/interactive/moderation,
+// P1 content, P2 cosmetic sugar that sheds immediately under load without sleeping),
+// enforcing global (~25 req/s), private-DM (1/s burst 3), and group/supergroup (rolling
+// 18 msg/60s) ceilings plus bounded HTTP 429 retry_after backoff.
+
+export type TelegramPriority = "p0" | "p1" | "p2";
+
+export interface TelegramAcquireOptions {
+    readonly chatId?: string | null;
+    readonly chatPaced?: boolean;
+    readonly priority?: TelegramPriority;
+    readonly signal?: AbortSignal;
+}
 
 export interface TelegramRateLimitOptions {
     readonly enabled?: boolean;
     readonly globalPerSec?: number;
     readonly globalBurst?: number;
+    readonly p2ReserveTokens?: number;
     readonly privateChatPerSec?: number;
     readonly privateChatBurst?: number;
     readonly groupChatPerMin?: number;
@@ -30,8 +40,15 @@ interface GroupWindow {
     retryUntilMs: number;
 }
 
+interface PriorityWaiter {
+    readonly priority: "p0" | "p1";
+    settled: boolean;
+    wake: () => void;
+}
+
 const DEFAULT_GLOBAL_PER_SEC = 25;
 const DEFAULT_GLOBAL_BURST = 25;
+const DEFAULT_P2_RESERVE_TOKENS = 8;
 const DEFAULT_PRIVATE_PER_SEC = 1;
 const DEFAULT_PRIVATE_BURST = 3;
 const DEFAULT_GROUP_PER_MIN = 18;
@@ -84,6 +101,7 @@ function pruneGroupWindow(win: GroupWindow, nowMs: number): void {
 
 export default class TelegramRateLimiter {
     readonly #enabled: boolean;
+    readonly #p2ReserveTokens: number;
     readonly #privatePerMs: number;
     readonly #privateBurst: number;
     readonly #groupPerMin: number;
@@ -93,11 +111,16 @@ export default class TelegramRateLimiter {
     readonly #globalBucket: TokenBucket;
     readonly #privateBuckets = new Map<string, TokenBucket>();
     readonly #groupWindows = new Map<string, GroupWindow>();
+    readonly #p0Waiters: PriorityWaiter[] = [];
+    readonly #p1Waiters: PriorityWaiter[] = [];
+    #shedCount = 0;
 
     constructor(options: TelegramRateLimitOptions = {}) {
         this.#enabled = options.enabled ?? true;
         const globalPerSec = Math.max(1, options.globalPerSec ?? DEFAULT_GLOBAL_PER_SEC);
         const globalBurst = Math.max(1, options.globalBurst ?? DEFAULT_GLOBAL_BURST);
+        const rawReserve = options.p2ReserveTokens ?? DEFAULT_P2_RESERVE_TOKENS;
+        this.#p2ReserveTokens = Math.max(0, Math.min(globalBurst - 1, Math.floor(rawReserve)));
         const privatePerSec = Math.max(0.1, options.privateChatPerSec ?? DEFAULT_PRIVATE_PER_SEC);
         this.#privatePerMs = privatePerSec / 1000;
         this.#privateBurst = Math.max(1, options.privateChatBurst ?? DEFAULT_PRIVATE_BURST);
@@ -127,48 +150,173 @@ export default class TelegramRateLimiter {
         return this.#maxRetryAfterSec;
     }
 
-    async acquire(chatId?: string | null, signal?: AbortSignal): Promise<void> {
-        if (!this.#enabled) return;
+    get shedCount(): number {
+        return this.#shedCount;
+    }
 
-        while (true) {
-            if (signal?.aborted) {
-                throw signal.reason ?? new Error("Aborted");
-            }
+    async acquire(
+        chatIdOrOptions?: string | null | TelegramAcquireOptions,
+        signalArg?: AbortSignal,
+        priorityArg?: TelegramPriority,
+    ): Promise<boolean> {
+        if (!this.#enabled) return true;
+
+        let chatId: string | null | undefined;
+        let chatPaced: boolean;
+        let priority: TelegramPriority;
+        let signal: AbortSignal | undefined;
+
+        if (typeof chatIdOrOptions === "object" && chatIdOrOptions !== null) {
+            chatId = chatIdOrOptions.chatId;
+            chatPaced = chatIdOrOptions.chatPaced ?? (chatId !== undefined && chatId !== null);
+            priority = chatIdOrOptions.priority ?? "p1";
+            signal = chatIdOrOptions.signal;
+        } else {
+            chatId = chatIdOrOptions;
+            chatPaced = chatId !== undefined && chatId !== null && chatId.length > 0;
+            priority = priorityArg ?? "p1";
+            signal = signalArg;
+        }
+
+        if (signal?.aborted) {
+            throw signal.reason ?? new Error("Aborted");
+        }
+
+        // P2 cosmetic sugar (typing, automatic wake reactions): shed immediately without sleeping
+        // whenever global tokens dip to/below the reserve watermark, higher-priority callers are waiting,
+        // or the target chat window is pressured.
+        if (priority === "p2") {
             const nowMs = this.#now();
-            const globalWait = waitMsForBucket(this.#globalBucket, nowMs);
-
-            let chatWait = 0;
-            let privateBucket: TokenBucket | null = null;
-            let groupWindow: GroupWindow | null = null;
+            refillBucket(this.#globalBucket, nowMs);
+            if (
+                this.#globalBucket.retryUntilMs > nowMs ||
+                this.#globalBucket.tokens <= this.#p2ReserveTokens ||
+                this.#globalBucket.tokens < 1 ||
+                this.#p0Waiters.length > 0 ||
+                this.#p1Waiters.length > 0
+            ) {
+                this.#shedCount += 1;
+                return false;
+            }
             if (chatId !== undefined && chatId !== null && chatId.length > 0) {
                 if (chatId.startsWith("-")) {
-                    groupWindow = this.#getGroupWindow(chatId, nowMs);
-                    pruneGroupWindow(groupWindow, nowMs);
-                    const backoffWait = Math.max(0, groupWindow.retryUntilMs - nowMs);
-                    const windowWait =
-                        groupWindow.timestamps.length < this.#groupPerMin
-                            ? 0
-                            : Math.max(1, groupWindow.timestamps[0]! + GROUP_WINDOW_MS - nowMs);
-                    chatWait = Math.max(backoffWait, windowWait);
+                    const win = this.#groupWindows.get(chatId);
+                    if (win !== undefined) {
+                        pruneGroupWindow(win, nowMs);
+                        const groupPressureFloor = Math.max(1, Math.floor(this.#groupPerMin * 0.75));
+                        if (
+                            win.retryUntilMs > nowMs ||
+                            win.timestamps.length >= groupPressureFloor
+                        ) {
+                            this.#shedCount += 1;
+                            return false;
+                        }
+                    }
                 } else {
-                    privateBucket = this.#getPrivateBucket(chatId, nowMs);
-                    chatWait = waitMsForBucket(privateBucket, nowMs);
+                    const priv = this.#privateBuckets.get(chatId);
+                    if (priv !== undefined) {
+                        refillBucket(priv, nowMs);
+                        if (priv.retryUntilMs > nowMs || priv.tokens < 1) {
+                            this.#shedCount += 1;
+                            return false;
+                        }
+                    }
                 }
             }
+            this.#globalBucket.tokens = Math.max(0, this.#globalBucket.tokens - 1);
+            return true;
+        }
 
-            const waitMs = Math.max(globalWait, chatWait);
-            if (waitMs <= 0) {
-                this.#globalBucket.tokens = Math.max(0, this.#globalBucket.tokens - 1);
-                if (privateBucket !== null) {
-                    privateBucket.tokens = Math.max(0, privateBucket.tokens - 1);
+        let waiter: PriorityWaiter | null = null;
+        try {
+            while (true) {
+                if (signal?.aborted) {
+                    throw signal.reason ?? new Error("Aborted");
                 }
-                if (groupWindow !== null) {
-                    groupWindow.timestamps.push(nowMs);
-                    groupWindow.lastActivityMs = nowMs;
+                const nowMs = this.#now();
+                const globalWait = waitMsForBucket(this.#globalBucket, nowMs);
+
+                let chatWait = 0;
+                let privateBucket: TokenBucket | null = null;
+                let groupWindow: GroupWindow | null = null;
+                if (chatPaced && chatId !== undefined && chatId !== null && chatId.length > 0) {
+                    if (chatId.startsWith("-")) {
+                        groupWindow = this.#getGroupWindow(chatId, nowMs);
+                        pruneGroupWindow(groupWindow, nowMs);
+                        const backoffWait = Math.max(0, groupWindow.retryUntilMs - nowMs);
+                        const windowWait =
+                            groupWindow.timestamps.length < this.#groupPerMin
+                                ? 0
+                                : Math.max(1, groupWindow.timestamps[0]! + GROUP_WINDOW_MS - nowMs);
+                        chatWait = Math.max(backoffWait, windowWait);
+                    } else {
+                        privateBucket = this.#getPrivateBucket(chatId, nowMs);
+                        chatWait = waitMsForBucket(privateBucket, nowMs);
+                    }
                 }
-                return;
+
+                // Yield to any ahead-in-line higher/equal-priority waiter when global tokens are tight.
+                const hasAheadWaiter =
+                    priority === "p1"
+                        ? this.#p0Waiters.length > 0 ||
+                          (waiter !== null && this.#p1Waiters[0] !== undefined && this.#p1Waiters[0] !== waiter)
+                        : waiter !== null && this.#p0Waiters[0] !== undefined && this.#p0Waiters[0] !== waiter;
+
+                const waitMs = Math.max(globalWait, chatWait);
+                if (waitMs <= 0 && (!hasAheadWaiter || this.#globalBucket.tokens >= 2)) {
+                    this.#globalBucket.tokens = Math.max(0, this.#globalBucket.tokens - 1);
+                    if (privateBucket !== null) {
+                        privateBucket.tokens = Math.max(0, privateBucket.tokens - 1);
+                    }
+                    if (groupWindow !== null) {
+                        groupWindow.timestamps.push(nowMs);
+                        groupWindow.lastActivityMs = nowMs;
+                    }
+                    return true;
+                }
+
+                if (waiter === null) {
+                    waiter = { priority, settled: false, wake: () => undefined };
+                    if (priority === "p0") {
+                        this.#p0Waiters.push(waiter);
+                    } else {
+                        this.#p1Waiters.push(waiter);
+                    }
+                }
+
+                const effectiveSleepMs = Math.max(1, waitMs > 0 ? waitMs : Math.ceil(1 / this.#globalBucket.refillPerMs));
+                await new Promise<void>((resolve, reject) => {
+                    let done = false;
+                    waiter!.wake = () => {
+                        if (done) return;
+                        done = true;
+                        resolve();
+                    };
+                    void this.#sleep(effectiveSleepMs, signal).then(
+                        () => {
+                            if (done) return;
+                            done = true;
+                            resolve();
+                        },
+                        (err) => {
+                            if (done) return;
+                            done = true;
+                            reject(err);
+                        },
+                    );
+                });
             }
-            await this.#sleep(waitMs, signal);
+        } finally {
+            if (waiter !== null) {
+                waiter.settled = true;
+                const list = waiter.priority === "p0" ? this.#p0Waiters : this.#p1Waiters;
+                const idx = list.indexOf(waiter);
+                if (idx >= 0) {
+                    list.splice(idx, 1);
+                }
+                const next = this.#p0Waiters[0] ?? this.#p1Waiters[0];
+                next?.wake();
+            }
         }
     }
 

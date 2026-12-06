@@ -27,6 +27,14 @@ describe("{§plurnkbot-configuration} Configuration boundary", () => {
         assert.equal(config.allowPublicGroups, false);
         assert.equal(config.groupWake, "all");
         assert.equal(config.groupProposals, "review");
+        assert.equal(config.typingInitialDelayMs, 400);
+        assert.equal(config.typingIntervalMs, 4800);
+        assert.equal(config.rateLimitP2Reserve, 8);
+        assert.equal(config.wakeDebounceMs, 800);
+        assert.equal(config.streamBatchMs, 500);
+        assert.equal(config.streamBatchMaxLines, 25);
+        assert.equal(config.telegramHttp2, true);
+        assert.equal(config.deleteBatchMs, 250);
         assert.equal(config.secrets.telegramBotToken, "123456:secret-token");
         assert.equal(config.secrets.plurnkAuthToken, "plurnk-secret");
         assert.equal(config.secrets.mcpToken, "mcp-secret");

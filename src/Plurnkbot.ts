@@ -238,6 +238,11 @@ export default class Plurnkbot {
                 backend,
                 adapter,
                 acpBridge,
+                typingInitialDelayMs: this.#config.typingInitialDelayMs,
+                typingIntervalMs: this.#config.typingIntervalMs,
+                wakeDebounceMs: this.#config.wakeDebounceMs,
+                streamBatchMs: this.#config.streamBatchMs,
+                streamBatchMaxLines: this.#config.streamBatchMaxLines,
                 mcpAlias: this.#config.mcpEnabled ? this.#config.mcpAlias : null,
                 maxMediaBytes: this.#config.maxMediaBytes,
                 allowPublicGroups: this.#config.allowPublicGroups,
@@ -406,6 +411,9 @@ export default class Plurnkbot {
             this.#store = null;
             this.#ownsStore = false;
         }
+        if (this.#adapter !== null) {
+            await this.#adapter.close?.();
+        }
         this.#adapter = null;
         this.#telegramAdapter = null;
         this.#httpUrl = null;
@@ -487,6 +495,11 @@ export default class Plurnkbot {
             botToken,
             botHandle,
             publicOrigin: this.#config.publicOrigin,
+            http2: this.#config.telegramHttp2,
+            deleteBatchMs: this.#config.deleteBatchMs,
+            rateLimit: {
+                p2ReserveTokens: this.#config.rateLimitP2Reserve,
+            },
             ...(this.#fetchImpl !== undefined ? { fetchImpl: this.#fetchImpl } : {}),
         });
         if (

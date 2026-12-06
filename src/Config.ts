@@ -20,6 +20,14 @@ const MIN_POLL_TIMEOUT_SEC = 1;
 const MAX_POLL_TIMEOUT_SEC = 50;
 const MAX_TELEGRAM_MEDIA_BYTES = 20 * 1024 * 1024;
 const MAX_WORKSPACE_NAME_LENGTH = 255;
+const MAX_TYPING_INITIAL_DELAY_MS = 10_000;
+const MIN_TYPING_INTERVAL_MS = 1_000;
+const MAX_TYPING_INTERVAL_MS = 60_000;
+const MAX_P2_RESERVE_TOKENS = 25;
+const MAX_WAKE_DEBOUNCE_MS = 10_000;
+const MAX_STREAM_BATCH_MS = 10_000;
+const MAX_STREAM_BATCH_LINES = 200;
+const MAX_DELETE_BATCH_MS = 5_000;
 
 export interface PlurnkbotSecrets {
     readonly telegramBotToken: string | null;
@@ -46,6 +54,14 @@ export interface PlurnkbotConfig {
     readonly allowPublicGroups: boolean;
     readonly groupWake: GroupWakePolicy;
     readonly groupProposals: GroupProposalPolicy;
+    readonly typingInitialDelayMs: number;
+    readonly typingIntervalMs: number;
+    readonly rateLimitP2Reserve: number;
+    readonly wakeDebounceMs: number;
+    readonly streamBatchMs: number;
+    readonly streamBatchMaxLines: number;
+    readonly telegramHttp2: boolean;
+    readonly deleteBatchMs: number;
     readonly stopTimeoutMs: number;
     readonly dbPath: string;
     readonly secrets: PlurnkbotSecrets;
@@ -184,6 +200,17 @@ function readMaxMediaBytes(name: string, env: Environment): number {
     return value;
 }
 
+function readBoundedInt(name: string, min: number, max: number, env: Environment): number {
+    const value = Knob.integer(name, min, env);
+    if (value > max) {
+        throw new ConfigurationError(
+            name,
+            `${name} must be between ${min} and ${max}; got ${value}.`,
+        );
+    }
+    return value;
+}
+
 export function readConfig(env: Environment = process.env): PlurnkbotConfig {
     const plurnkUrl = readRequiredHttpOrigin("PLURNK_URL", env);
     const plurnkPublicUrl = readOptionalHttpOrigin("PLURNK_PUBLIC_URL", env);
@@ -191,13 +218,12 @@ export function readConfig(env: Environment = process.env): PlurnkbotConfig {
     const botHandle = readOptionalBotHandle("PLURNKBOT_BOT_HANDLE", env);
     const telegramApiOrigin = readRequiredHttpOrigin("PLURNKBOT_TELEGRAM_API_ORIGIN", env);
     const transport = Knob.choice("PLURNKBOT_TRANSPORT", TRANSPORT_MODES, env);
-    const pollTimeoutSec = Knob.integer("PLURNKBOT_POLL_TIMEOUT_SEC", MIN_POLL_TIMEOUT_SEC, env);
-    if (pollTimeoutSec > MAX_POLL_TIMEOUT_SEC) {
-        throw new ConfigurationError(
-            "PLURNKBOT_POLL_TIMEOUT_SEC",
-            `PLURNKBOT_POLL_TIMEOUT_SEC must be between ${MIN_POLL_TIMEOUT_SEC} and ${MAX_POLL_TIMEOUT_SEC}; got ${pollTimeoutSec}.`,
-        );
-    }
+    const pollTimeoutSec = readBoundedInt(
+        "PLURNKBOT_POLL_TIMEOUT_SEC",
+        MIN_POLL_TIMEOUT_SEC,
+        MAX_POLL_TIMEOUT_SEC,
+        env,
+    );
     const pollDropPending = Knob.flag("PLURNKBOT_POLL_DROP_PENDING", env);
     const host = readRequiredText("PLURNKBOT_HOST", env);
     const port = readPort("PLURNKBOT_PORT", env);
@@ -209,6 +235,49 @@ export function readConfig(env: Environment = process.env): PlurnkbotConfig {
     const allowPublicGroups = Knob.flag("PLURNKBOT_ALLOW_PUBLIC_GROUPS", env);
     const groupWake = Knob.choice("PLURNKBOT_GROUP_WAKE", GROUP_WAKE_POLICIES, env);
     const groupProposals = Knob.choice("PLURNKBOT_GROUP_PROPOSALS", GROUP_PROPOSAL_POLICIES, env);
+    const typingInitialDelayMs = readBoundedInt(
+        "PLURNKBOT_TYPING_INITIAL_DELAY_MS",
+        0,
+        MAX_TYPING_INITIAL_DELAY_MS,
+        env,
+    );
+    const typingIntervalMs = readBoundedInt(
+        "PLURNKBOT_TYPING_INTERVAL_MS",
+        MIN_TYPING_INTERVAL_MS,
+        MAX_TYPING_INTERVAL_MS,
+        env,
+    );
+    const rateLimitP2Reserve = readBoundedInt(
+        "PLURNKBOT_RATE_LIMIT_P2_RESERVE",
+        0,
+        MAX_P2_RESERVE_TOKENS,
+        env,
+    );
+    const wakeDebounceMs = readBoundedInt(
+        "PLURNKBOT_WAKE_DEBOUNCE_MS",
+        0,
+        MAX_WAKE_DEBOUNCE_MS,
+        env,
+    );
+    const streamBatchMs = readBoundedInt(
+        "PLURNKBOT_STREAM_BATCH_MS",
+        0,
+        MAX_STREAM_BATCH_MS,
+        env,
+    );
+    const streamBatchMaxLines = readBoundedInt(
+        "PLURNKBOT_STREAM_BATCH_MAX_LINES",
+        1,
+        MAX_STREAM_BATCH_LINES,
+        env,
+    );
+    const telegramHttp2 = Knob.flag("PLURNKBOT_TELEGRAM_HTTP2", env);
+    const deleteBatchMs = readBoundedInt(
+        "PLURNKBOT_DELETE_BATCH_MS",
+        0,
+        MAX_DELETE_BATCH_MS,
+        env,
+    );
     const stopTimeoutMs = Knob.integer("PLURNKBOT_STOP_TIMEOUT_MS", 1, env);
     const dbPath = readRequiredText("PLURNKBOT_DB_PATH", env);
 
@@ -244,6 +313,14 @@ export function readConfig(env: Environment = process.env): PlurnkbotConfig {
         allowPublicGroups,
         groupWake,
         groupProposals,
+        typingInitialDelayMs,
+        typingIntervalMs,
+        rateLimitP2Reserve,
+        wakeDebounceMs,
+        streamBatchMs,
+        streamBatchMaxLines,
+        telegramHttp2,
+        deleteBatchMs,
         stopTimeoutMs,
         dbPath,
         secrets,

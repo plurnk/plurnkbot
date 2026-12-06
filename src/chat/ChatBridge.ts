@@ -84,7 +84,8 @@ export const DEFAULT_GROUP_BOT_COMMANDS: readonly ChatCommand[] = Object.freeze(
 const TOPIC_SESSION_PREFIX = "topic-";
 const TOPIC_ENCODED_PREFIX = "topic-u_";
 const SAFE_DIRECT_THREAD_PATTERN = /^[A-Za-z0-9_-]{1,57}$/u;
-const DEFAULT_TYPING_INTERVAL_MS = 4000;
+const DEFAULT_TYPING_INITIAL_DELAY_MS = 0;
+const DEFAULT_TYPING_INTERVAL_MS = 4800;
 const MAX_TYPING_DURATION_MS = 5 * 60 * 1000;
 const MAX_DEDUP_EVENT_IDS = 10000;
 const MAX_WORKSPACE_ID_LENGTH = 63;
@@ -95,6 +96,7 @@ const INLINE_PROGRESS_EDIT_INTERVAL_MS = 1500;
 const MAX_PENDING_INLINE_TURNS = 512;
 const PENDING_INLINE_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_STORAGE_WARNING_COOLDOWN_MS = 15 * 60 * 1000;
+const DEFAULT_STREAM_BATCH_MAX_LINES = 25;
 
 export interface ChatBridgeOptions {
     readonly botHandle: string;
@@ -103,7 +105,11 @@ export interface ChatBridgeOptions {
     readonly adapter?: ChatAdapter | null;
     readonly adapters?: readonly ChatAdapter[];
     readonly acpBridge: AcpBridgePort;
+    readonly typingInitialDelayMs?: number;
     readonly typingIntervalMs?: number;
+    readonly wakeDebounceMs?: number;
+    readonly streamBatchMs?: number;
+    readonly streamBatchMaxLines?: number;
     readonly ownerAdminCheckTtlMs?: number;
     readonly storageWarningCooldownMs?: number;
     readonly mcpAlias?: string | null;
@@ -304,8 +310,35 @@ interface PendingElicitationRecord {
 }
 
 interface TypingHandle {
-    readonly timer: NodeJS.Timeout;
+    initialTimer: NodeJS.Timeout | null;
+    intervalTimer: NodeJS.Timeout | null;
     readonly deadline: NodeJS.Timeout;
+}
+
+type RoomMessageEvent = Extract<ChatInboundEvent, { readonly kind: "room_message" }>;
+type DirectMessageEvent = Extract<ChatInboundEvent, { readonly kind: "direct_message" }>;
+
+interface PendingRoomWakeBatch {
+    readonly roomSessionKey: string;
+    readonly senderId: string;
+    readonly events: RoomMessageEvent[];
+    readonly startedAtMs: number;
+    timer: NodeJS.Timeout;
+}
+
+interface PendingDmWakeBatch {
+    readonly dmQueueKey: string;
+    readonly events: DirectMessageEvent[];
+    readonly startedAtMs: number;
+    timer: NodeJS.Timeout;
+}
+
+interface PendingPassiveStreamBatch {
+    workspace: BoundWorkspace;
+    service: ResolvedPlurnkService;
+    readonly sessionName: string;
+    readonly lines: string[];
+    timer: NodeJS.Timeout | null;
 }
 
 interface PendingInlineTurn {
@@ -318,6 +351,108 @@ interface PendingInlineTurn {
     readonly createdAtMs: number;
     lastEditedAtMs: number;
     lastText: string;
+}
+
+function mergeDirectMessageEvents(events: readonly DirectMessageEvent[]): DirectMessageEvent {
+    if (events.length === 1) return events[0]!;
+    const first = events[0]!;
+    const last = events[events.length - 1]!;
+    const texts: string[] = [];
+    const media: ChatMediaItem[] = [];
+    let replyToMessageId: string | null | undefined;
+    let replyToSender: ChatParticipant | null | undefined;
+    const replyToMedia: ChatMediaItem[] = [];
+
+    for (const ev of events) {
+        if (ev.text.trim().length > 0) {
+            texts.push(ev.text.trim());
+        }
+        for (const m of ev.media ?? []) {
+            media.push(m);
+        }
+        if (replyToMessageId === undefined && ev.replyToMessageId !== undefined && ev.replyToMessageId !== null) {
+            replyToMessageId = ev.replyToMessageId;
+            replyToSender = ev.replyToSender;
+        }
+        for (const rm of ev.replyToMedia ?? []) {
+            replyToMedia.push(rm);
+        }
+    }
+
+    return {
+        kind: "direct_message",
+        engine: first.engine,
+        roomId: first.roomId,
+        sender: last.sender,
+        messageId: last.messageId,
+        ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
+        ...(replyToSender !== undefined ? { replyToSender } : {}),
+        dateSec: last.dateSec,
+        text: texts.join("\n"),
+        ...(media.length > 0 ? { media } : {}),
+        ...(replyToMedia.length > 0 ? { replyToMedia } : {}),
+    };
+}
+
+function mergeRoomMessageEvents(events: readonly RoomMessageEvent[]): RoomMessageEvent {
+    if (events.length === 1) return events[0]!;
+    const first = events[0]!;
+    const last = events[events.length - 1]!;
+    const rawTexts: string[] = [];
+    const promptTexts: string[] = [];
+    const media: ChatMediaItem[] = [];
+    let topicTitle: string | null = null;
+    let replyToMessageId: string | null = null;
+    let replyToSender: ChatParticipant | null | undefined;
+    const replyToMedia: ChatMediaItem[] = [];
+    let isMention = false;
+    let isReplyToBot = false;
+    let isCommand = false;
+
+    for (const ev of events) {
+        if (ev.rawText.trim().length > 0) {
+            rawTexts.push(ev.rawText.trim());
+        }
+        const body = ev.promptText.trim() || ev.rawText.trim();
+        if (body.length > 0) {
+            promptTexts.push(body);
+        }
+        if (topicTitle === null && ev.topicTitle !== null) {
+            topicTitle = ev.topicTitle;
+        }
+        if (replyToMessageId === null && ev.replyToMessageId !== null) {
+            replyToMessageId = ev.replyToMessageId;
+            replyToSender = ev.replyToSender;
+        }
+        for (const m of ev.media ?? []) {
+            media.push(m);
+        }
+        for (const rm of ev.replyToMedia ?? []) {
+            replyToMedia.push(rm);
+        }
+        isMention = isMention || ev.isMention;
+        isReplyToBot = isReplyToBot || ev.isReplyToBot;
+        isCommand = isCommand || ev.isCommand;
+    }
+
+    return {
+        kind: "room_message",
+        room: last.room,
+        sender: last.sender,
+        messageId: last.messageId,
+        threadId: first.threadId,
+        topicTitle,
+        replyToMessageId,
+        ...(replyToSender !== undefined ? { replyToSender } : {}),
+        dateSec: last.dateSec,
+        rawText: rawTexts.join("\n"),
+        isMention,
+        isReplyToBot,
+        isCommand,
+        promptText: promptTexts.join("\n"),
+        ...(media.length > 0 ? { media } : {}),
+        ...(replyToMedia.length > 0 ? { replyToMedia } : {}),
+    };
 }
 
 function formatInlineQuote(query: string): string {
@@ -364,7 +499,11 @@ export default class ChatBridge {
     readonly #adapters = new Map<ChatEngine, ChatAdapter>();
     readonly #defaultEngine: ChatEngine;
     readonly #acpBridge: AcpBridgePort;
+    readonly #typingInitialDelayMs: number;
     readonly #typingIntervalMs: number;
+    readonly #wakeDebounceMs: number;
+    readonly #streamBatchMs: number;
+    readonly #streamBatchMaxLines: number;
     readonly #ownerAdminCheckTtlMs: number;
     readonly #storageWarningCooldownMs: number;
     readonly #mcpAlias: string | null;
@@ -384,6 +523,9 @@ export default class ChatBridge {
     readonly #ownerAdminVerifiedAt = new Map<string, number>();
     readonly #lastDmEngineByOwner = new Map<string, ChatEngine>();
     readonly #storageWarningSentAtByOwner = new Map<string, number>();
+    readonly #pendingRoomWakes = new Map<string, PendingRoomWakeBatch>();
+    readonly #pendingDmWakes = new Map<string, PendingDmWakeBatch>();
+    readonly #passiveStreamBatches = new Map<string, PendingPassiveStreamBatch>();
 
     constructor(options: ChatBridgeOptions) {
         this.#botHandle = options.botHandle.trim().replace(/^@+/u, "");
@@ -399,7 +541,17 @@ export default class ChatBridge {
         this.#defaultEngine =
             options.adapter?.engine ?? options.adapters?.[0]?.engine ?? "chat";
         this.#acpBridge = options.acpBridge;
+        this.#typingInitialDelayMs = Math.max(
+            0,
+            options.typingInitialDelayMs ?? DEFAULT_TYPING_INITIAL_DELAY_MS,
+        );
         this.#typingIntervalMs = options.typingIntervalMs ?? DEFAULT_TYPING_INTERVAL_MS;
+        this.#wakeDebounceMs = Math.max(0, options.wakeDebounceMs ?? 0);
+        this.#streamBatchMs = Math.max(0, options.streamBatchMs ?? 0);
+        this.#streamBatchMaxLines = Math.max(
+            1,
+            options.streamBatchMaxLines ?? DEFAULT_STREAM_BATCH_MAX_LINES,
+        );
         this.#ownerAdminCheckTtlMs =
             options.ownerAdminCheckTtlMs ?? DEFAULT_OWNER_ADMIN_CHECK_TTL_MS;
         this.#storageWarningCooldownMs =
@@ -436,11 +588,23 @@ export default class ChatBridge {
     }
 
     async drain(timeoutMs = 5000): Promise<void> {
+        this.#flushAllDebouncedWakes();
         this.#stopAllTyping();
+        await this.#flushAllPassiveStreams();
         if (this.#inFlightTasks.size === 0) {
             return;
         }
-        const pending = Promise.allSettled([...this.#inFlightTasks]).then(() => undefined);
+        const waitTasks = async (): Promise<void> => {
+            while (this.#inFlightTasks.size > 0 || this.#passiveStreamBatches.size > 0) {
+                if (this.#inFlightTasks.size > 0) {
+                    await Promise.allSettled([...this.#inFlightTasks]);
+                }
+                if (this.#passiveStreamBatches.size > 0) {
+                    await this.#flushAllPassiveStreams();
+                }
+            }
+        };
+        const pending = waitTasks();
         if (timeoutMs <= 0) {
             await pending;
             return;
@@ -582,13 +746,21 @@ export default class ChatBridge {
                     this.#onMemberUpdated(event),
                 );
                 return;
-            case "direct_message":
-                this.#enqueue(
-                    `dm:${event.engine}:${event.sender.userId}`,
-                    "direct-message",
-                    () => this.#onDirectMessage(event),
+            case "direct_message": {
+                const dmKey = `dm:${event.engine}:${event.sender.userId}`;
+                const slash = parseSlashCommand(event.text.trim(), this.#botHandleLower);
+                const hasTextElicitation = this.#hasActiveTextElicitationForChatUser(
+                    event.engine,
+                    event.sender.userId,
                 );
+                if (this.#wakeDebounceMs <= 0 || slash !== null || hasTextElicitation) {
+                    this.#flushDebouncedDmWake(dmKey);
+                    this.#enqueue(dmKey, "direct-message", () => this.#onDirectMessage(event));
+                    return;
+                }
+                this.#scheduleDebouncedDmWake(dmKey, event);
                 return;
+            }
             case "interaction":
                 this.#enqueue(
                     `interaction:${event.engine}:${event.roomId ?? event.actor.userId}`,
@@ -608,6 +780,7 @@ export default class ChatBridge {
                 return;
             case "room_message": {
                 const sessionKey = sessionNameForThread(event.threadId);
+                const roomSessionKey = `room:${event.room.engine}:${event.room.roomId}:${sessionKey}`;
                 const slash = parseSlashCommand(event.rawText, this.#botHandleLower);
                 if (
                     slash !== null &&
@@ -615,21 +788,147 @@ export default class ChatBridge {
                         slash.command === "status" ||
                         slash.command === "help")
                 ) {
-                    this.#enqueue(
-                        `room:${event.room.engine}:${event.room.roomId}:${sessionKey}`,
-                        "room-command",
-                        () => this.#onRoomCommand(event, slash.command, slash.args),
+                    this.#flushDebouncedRoomWakesForSession(roomSessionKey);
+                    this.#enqueue(roomSessionKey, "room-command", () =>
+                        this.#onRoomCommand(event, slash.command, slash.args),
                     );
                     return;
                 }
 
-                this.#enqueue(
-                    `room:${event.room.engine}:${event.room.roomId}:${sessionKey}`,
-                    "room-message",
-                    () => this.#onRoomMessage(event),
-                );
+                if (this.#wakeDebounceMs > 0 && !event.isCommand) {
+                    const speakerWakeKey = `${roomSessionKey}:${event.sender.userId}`;
+                    const isExplicitWake = event.isMention || event.isReplyToBot;
+                    if (isExplicitWake || this.#pendingRoomWakes.has(speakerWakeKey)) {
+                        if (isExplicitWake) {
+                            this.#flushDebouncedRoomWakesForSession(
+                                roomSessionKey,
+                                speakerWakeKey,
+                            );
+                        }
+                        this.#scheduleDebouncedRoomWake(speakerWakeKey, roomSessionKey, event);
+                        return;
+                    }
+                } else if (event.isCommand) {
+                    this.#flushDebouncedRoomWakesForSession(roomSessionKey);
+                }
+
+                this.#enqueue(roomSessionKey, "room-message", () => this.#onRoomMessage(event));
                 return;
             }
+        }
+    }
+
+    #hasActiveTextElicitationForChatUser(engine: ChatEngine, chatUserId: string): boolean {
+        for (const record of this.#activeTextElicitationByOwner.values()) {
+            if (!record.settled && record.engine === engine && record.ownerChatUserId === chatUserId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    #scheduleDebouncedDmWake(dmKey: string, event: DirectMessageEvent): void {
+        const now = this.#now();
+        const existing = this.#pendingDmWakes.get(dmKey);
+        if (existing !== undefined) {
+            clearTimeout(existing.timer);
+            existing.events.push(event);
+            const elapsed = now - existing.startedAtMs;
+            const remainingCap = Math.max(0, this.#wakeDebounceMs * 2 - elapsed);
+            const delay = Math.min(this.#wakeDebounceMs, remainingCap);
+            if (delay <= 0) {
+                this.#flushDebouncedDmWake(dmKey);
+                return;
+            }
+            const timer = setTimeout(() => {
+                this.#flushDebouncedDmWake(dmKey);
+            }, delay);
+            timer.unref();
+            existing.timer = timer;
+            return;
+        }
+        const timer = setTimeout(() => {
+            this.#flushDebouncedDmWake(dmKey);
+        }, this.#wakeDebounceMs);
+        timer.unref();
+        this.#pendingDmWakes.set(dmKey, {
+            dmQueueKey: dmKey,
+            events: [event],
+            startedAtMs: now,
+            timer,
+        });
+    }
+
+    #flushDebouncedDmWake(dmKey: string): void {
+        const batch = this.#pendingDmWakes.get(dmKey);
+        if (batch === undefined) return;
+        this.#pendingDmWakes.delete(dmKey);
+        clearTimeout(batch.timer);
+        const merged = mergeDirectMessageEvents(batch.events);
+        this.#enqueue(batch.dmQueueKey, "direct-message", () => this.#onDirectMessage(merged));
+    }
+
+    #scheduleDebouncedRoomWake(
+        speakerWakeKey: string,
+        roomSessionKey: string,
+        event: RoomMessageEvent,
+    ): void {
+        const now = this.#now();
+        const existing = this.#pendingRoomWakes.get(speakerWakeKey);
+        if (existing !== undefined) {
+            clearTimeout(existing.timer);
+            existing.events.push(event);
+            const elapsed = now - existing.startedAtMs;
+            const remainingCap = Math.max(0, this.#wakeDebounceMs * 2 - elapsed);
+            const delay = Math.min(this.#wakeDebounceMs, remainingCap);
+            if (delay <= 0) {
+                this.#flushDebouncedRoomWake(speakerWakeKey);
+                return;
+            }
+            const timer = setTimeout(() => {
+                this.#flushDebouncedRoomWake(speakerWakeKey);
+            }, delay);
+            timer.unref();
+            existing.timer = timer;
+            return;
+        }
+        const timer = setTimeout(() => {
+            this.#flushDebouncedRoomWake(speakerWakeKey);
+        }, this.#wakeDebounceMs);
+        timer.unref();
+        this.#pendingRoomWakes.set(speakerWakeKey, {
+            roomSessionKey,
+            senderId: event.sender.userId,
+            events: [event],
+            startedAtMs: now,
+            timer,
+        });
+    }
+
+    #flushDebouncedRoomWake(speakerWakeKey: string): void {
+        const batch = this.#pendingRoomWakes.get(speakerWakeKey);
+        if (batch === undefined) return;
+        this.#pendingRoomWakes.delete(speakerWakeKey);
+        clearTimeout(batch.timer);
+        this.#enqueue(batch.roomSessionKey, "room-message", () =>
+            this.#onCoalescedRoomMessages(batch.events),
+        );
+    }
+
+    #flushDebouncedRoomWakesForSession(roomSessionKey: string, excludeKey?: string): void {
+        for (const [key, batch] of [...this.#pendingRoomWakes]) {
+            if (batch.roomSessionKey === roomSessionKey && key !== excludeKey) {
+                this.#flushDebouncedRoomWake(key);
+            }
+        }
+    }
+
+    #flushAllDebouncedWakes(): void {
+        for (const key of [...this.#pendingDmWakes.keys()]) {
+            this.#flushDebouncedDmWake(key);
+        }
+        for (const key of [...this.#pendingRoomWakes.keys()]) {
+            this.#flushDebouncedRoomWake(key);
         }
     }
 
@@ -895,6 +1194,7 @@ export default class ChatBridge {
             dmSent = await adapter.sendDirectMessage(ownerChatUserId, summaryMarkdown, {
                 format: "markdown",
                 buttons,
+                urgent: true,
                 ...(!isGroupTarget && proposal.replyToMessageId !== undefined
                     ? { replyToMessageId: proposal.replyToMessageId }
                     : {}),
@@ -1124,6 +1424,7 @@ export default class ChatBridge {
         const dmSent = await adapter.sendDirectMessage(ownerChatUserId, summaryMarkdown, {
             format: "markdown",
             buttons,
+            urgent: true,
             ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
         });
         if (dmSent.messageId === null) {
@@ -1570,6 +1871,13 @@ export default class ChatBridge {
             workspace.active &&
             this.#acpBridge.closePassiveStream !== undefined
         ) {
+            await this.#flushPassiveStreamForSession(
+                workspace.ownerId,
+                workspace.workspaceId,
+                sessionName,
+            ).catch((error: unknown) => {
+                this.#onError?.("passive-stream-append", error);
+            });
             try {
                 const service = await this.#backend.ensureService(
                     workspace.ownerId,
@@ -2003,6 +2311,13 @@ export default class ChatBridge {
                 workspace.workspaceId,
             );
             await this.#appendPassiveStreamLine(workspace, cachedService, sessionName, line);
+            if (shouldWake) {
+                await this.#flushPassiveStreamForSession(
+                    workspace.ownerId,
+                    workspace.workspaceId,
+                    sessionName,
+                );
+            }
         } catch (error) {
             this.#onError?.("passive-stream-append", error);
             if (!shouldWake) {
@@ -2014,6 +2329,91 @@ export default class ChatBridge {
             return;
         }
         await this.#dispatchRoomWake(workspace, event, cachedService);
+    }
+
+    async #onCoalescedRoomMessages(events: readonly RoomMessageEvent[]): Promise<void> {
+        if (events.length === 0) return;
+        if (events.length === 1) {
+            await this.#onRoomMessage(events[0]!);
+            return;
+        }
+
+        const first = events[0]!;
+        const workspace = await this.#store.getWorkspaceByRoom(
+            first.room.engine,
+            first.room.roomId,
+        );
+        if (workspace === null || !workspace.active) return;
+        if (this.#isDisallowedPublicRoom(first.room)) {
+            await this.#pauseRoomForPublicVisibility(first.room);
+            return;
+        }
+
+        const sessionName = sessionNameForThread(first.threadId);
+        let cachedService: ResolvedPlurnkService | null = null;
+        try {
+            cachedService = await this.#backend.ensureService(
+                workspace.ownerId,
+                workspace.workspaceId,
+            );
+        } catch (error) {
+            this.#onError?.("passive-stream-append", error);
+        }
+
+        for (const ev of events) {
+            if (ev.threadId !== null && ev.topicTitle !== null) {
+                await this.#store.upsertTopic(workspace.id, ev.threadId, ev.topicTitle, false);
+            }
+            const transcriptMedia = await this.#indexMessageMedia(
+                workspace.id,
+                sessionName,
+                ev.messageId,
+                ev.media,
+            );
+            if (
+                ev.replyToMessageId !== null &&
+                ev.replyToMedia !== undefined &&
+                ev.replyToMedia.length > 0
+            ) {
+                await this.#indexMessageMedia(
+                    workspace.id,
+                    sessionName,
+                    ev.replyToMessageId,
+                    ev.replyToMedia,
+                ).catch(() => undefined);
+            }
+            const line = formatTranscriptRecord({
+                messageId: ev.messageId,
+                replyToMessageId: ev.replyToMessageId,
+                dateSec: ev.dateSec,
+                sender: ev.sender,
+                text: ev.rawText,
+                ...(transcriptMedia.length > 0 ? { media: transcriptMedia } : {}),
+            });
+            if (cachedService !== null) {
+                try {
+                    await this.#appendPassiveStreamLine(workspace, cachedService, sessionName, line);
+                } catch (error) {
+                    this.#onError?.("passive-stream-append", error);
+                }
+            }
+        }
+
+        const merged = mergeRoomMessageEvents(events);
+        const shouldWake =
+            (merged.isMention || merged.isReplyToBot || merged.isCommand) &&
+            (await this.#canWakeRoom(workspace, merged.sender));
+        if (!shouldWake) {
+            return;
+        }
+        await this.#flushPassiveStreamForSession(
+            workspace.ownerId,
+            workspace.workspaceId,
+            sessionName,
+        ).catch((error: unknown) => {
+            this.#onError?.("passive-stream-append", error);
+        });
+        await this.#dispatchRoomWake(workspace, merged, cachedService);
     }
 
     async #dispatchRoomWake(
@@ -2063,7 +2463,9 @@ export default class ChatBridge {
         const typingKey = `${workspace.ownerId}:${workspace.workspaceId}:${sessionName}`;
         this.#startTyping(typingKey, event.room.engine, event.room.roomId, event.threadId);
         if (adapter?.react !== undefined) {
-            void adapter.react(event.room.roomId, event.messageId, "👀").catch(() => undefined);
+            void adapter
+                .react(event.room.roomId, event.messageId, "👀", { cosmetic: true })
+                .catch(() => undefined);
         }
 
         let service: ResolvedPlurnkService;
@@ -3160,6 +3562,82 @@ export default class ChatBridge {
         sessionName: string,
         line: string,
     ): Promise<void> {
+        if (this.#streamBatchMs <= 0) {
+            await this.#sendPassiveStreamContent(workspace, service, sessionName, `${line}\n`);
+            return;
+        }
+        const key = `${workspace.ownerId}:${workspace.workspaceId}:${sessionName}`;
+        let batch = this.#passiveStreamBatches.get(key);
+        if (batch === undefined) {
+            batch = {
+                workspace,
+                service,
+                sessionName,
+                lines: [],
+                timer: null,
+            };
+            this.#passiveStreamBatches.set(key, batch);
+        } else {
+            batch.workspace = workspace;
+            batch.service = service;
+        }
+        batch.lines.push(line);
+        if (batch.lines.length >= this.#streamBatchMaxLines) {
+            await this.#flushPassiveStreamKey(key);
+            return;
+        }
+        if (batch.timer === null) {
+            const timer = setTimeout(() => {
+                this.#runBackground("passive-stream-append", () =>
+                    this.#flushPassiveStreamKey(key),
+                );
+            }, this.#streamBatchMs);
+            timer.unref();
+            batch.timer = timer;
+        }
+    }
+
+    async #flushPassiveStreamForSession(
+        ownerId: string,
+        workspaceId: string,
+        sessionName: string,
+    ): Promise<void> {
+        await this.#flushPassiveStreamKey(`${ownerId}:${workspaceId}:${sessionName}`);
+    }
+
+    async #flushAllPassiveStreams(): Promise<void> {
+        const keys = [...this.#passiveStreamBatches.keys()];
+        for (const key of keys) {
+            await this.#flushPassiveStreamKey(key).catch((error: unknown) => {
+                this.#onError?.("passive-stream-append", error);
+            });
+        }
+    }
+
+    async #flushPassiveStreamKey(key: string): Promise<void> {
+        const batch = this.#passiveStreamBatches.get(key);
+        if (batch === undefined) return;
+        this.#passiveStreamBatches.delete(key);
+        if (batch.timer !== null) {
+            clearTimeout(batch.timer);
+            batch.timer = null;
+        }
+        if (batch.lines.length === 0) return;
+        const content = `${batch.lines.join("\n")}\n`;
+        await this.#sendPassiveStreamContent(
+            batch.workspace,
+            batch.service,
+            batch.sessionName,
+            content,
+        );
+    }
+
+    async #sendPassiveStreamContent(
+        workspace: BoundWorkspace,
+        service: ResolvedPlurnkService,
+        sessionName: string,
+        content: string,
+    ): Promise<void> {
         try {
             await this.#acpBridge.appendPassiveStream({
                 ...this.#serviceTarget(workspace.ownerId, service),
@@ -3171,7 +3649,7 @@ export default class ChatBridge {
                     ? { daemonWorkspaceId: workspace.daemonWorkspaceId }
                     : {}),
                 target: passiveStreamUri(workspace.engine, sessionName),
-                content: `${line}\n`,
+                content,
                 mimetype: "application/jsonl",
                 mode: "append",
             });
@@ -3521,27 +3999,56 @@ export default class ChatBridge {
                 .sendTyping?.(roomId, threadId !== null ? { threadId } : undefined)
                 .catch(() => undefined);
         };
-        sendTyping();
-        const timer = setInterval(sendTyping, this.#typingIntervalMs);
-        timer.unref();
         const deadline = setTimeout(() => {
             this.#stopTyping(key);
         }, MAX_TYPING_DURATION_MS);
         deadline.unref();
-        this.#typingHandles.set(key, { timer, deadline });
+        const handle: TypingHandle = {
+            initialTimer: null,
+            intervalTimer: null,
+            deadline,
+        };
+        this.#typingHandles.set(key, handle);
+
+        const beginLoop = (): void => {
+            handle.initialTimer = null;
+            if (this.#typingHandles.get(key) !== handle) return;
+            sendTyping();
+            const interval = setInterval(sendTyping, this.#typingIntervalMs);
+            interval.unref();
+            handle.intervalTimer = interval;
+        };
+
+        if (this.#typingInitialDelayMs <= 0) {
+            beginLoop();
+        } else {
+            const initial = setTimeout(beginLoop, this.#typingInitialDelayMs);
+            initial.unref();
+            handle.initialTimer = initial;
+        }
     }
 
     #stopTyping(key: string): void {
         const handle = this.#typingHandles.get(key);
         if (handle === undefined) return;
         this.#typingHandles.delete(key);
-        clearInterval(handle.timer);
+        if (handle.initialTimer !== null) {
+            clearTimeout(handle.initialTimer);
+        }
+        if (handle.intervalTimer !== null) {
+            clearInterval(handle.intervalTimer);
+        }
         clearTimeout(handle.deadline);
     }
 
     #stopAllTyping(): void {
         for (const handle of this.#typingHandles.values()) {
-            clearInterval(handle.timer);
+            if (handle.initialTimer !== null) {
+                clearTimeout(handle.initialTimer);
+            }
+            if (handle.intervalTimer !== null) {
+                clearInterval(handle.intervalTimer);
+            }
             clearTimeout(handle.deadline);
         }
         this.#typingHandles.clear();

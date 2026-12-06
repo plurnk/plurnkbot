@@ -273,6 +273,8 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             PLURNKBOT_OWNER_TGIDS: "1001",
             PLURNKBOT_TRANSPORT: "webhook",
             PLURNKBOT_PUBLIC_ORIGIN: "https://bot.example.com",
+            PLURNKBOT_TYPING_INITIAL_DELAY_MS: "0",
+            PLURNKBOT_WAKE_DEBOUNCE_MS: "0",
             PLURNK_PUBLIC_URL: "",
         });
 
@@ -2470,5 +2472,195 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                     m.text === "Could not read storage status from Plurnk right now.",
             ),
         );
+    });
+
+    it("{§plurnkbot-chat-bridge} suppresses initial typing on fast turns, coalesces double-text speaker wakes without clumping transcripts, and micro-batches stream.append with synchronous pre-wake and drain flushes", async (t) => {
+        const store = await SqliteChatStateStore.open(":memory:");
+        t.after(() => store.close());
+
+        const telegram = new InteractiveMockTelegram("plurnkbot");
+        telegram.roles.set("-100707:1001", "admin");
+        const adapter = new TelegramAdapter({ telegram, botHandle: "plurnkbot" });
+        const backend = new SingleServiceBackend({
+            plurnkUrl: "http://127.0.0.1:1066",
+            ownerIds: ["1001"],
+        });
+
+        const callSequence: Array<{ kind: "append" | "prompt"; detail: string }> = [];
+        const acpBridge: AcpBridgePort = {
+            async promptSession(req) {
+                callSequence.push({ kind: "prompt", detail: req.text });
+                return {
+                    messageId: req.messageId,
+                    loopId: 1,
+                    acpSessionId: `1#${req.sessionName}`,
+                    daemonWorkspaceId: 1,
+                };
+            },
+            async appendPassiveStream(req) {
+                callSequence.push({ kind: "append", detail: req.content });
+                return {
+                    entryId: 1,
+                    target: req.target,
+                    channel: "",
+                    mimetype: "application/jsonl",
+                    state: "passive",
+                    firstLine: 1,
+                    lines: req.content.trim().split("\n").length,
+                    retainedBytes: req.content.length,
+                    created: true,
+                };
+            },
+            async stopOwner() {},
+            async stopAll() {},
+        };
+
+        const bridge = new ChatBridge({
+            botHandle: "plurnkbot",
+            store,
+            backend,
+            adapter,
+            acpBridge,
+            typingInitialDelayMs: 400,
+            typingIntervalMs: 4800,
+            wakeDebounceMs: 60,
+            streamBatchMs: 500,
+            streamBatchMaxLines: 25,
+        });
+
+        const alice: ChatParticipant = {
+            engine: TELEGRAM_ENGINE,
+            userId: "1001",
+            username: "alice",
+            displayName: "Alice",
+            isBot: false,
+        };
+        const bob: ChatParticipant = {
+            engine: TELEGRAM_ENGINE,
+            userId: "2002",
+            username: "bob",
+            displayName: "Bob",
+            isBot: false,
+        };
+        const room = { engine: TELEGRAM_ENGINE, roomId: "-100707", title: "Fast Room" };
+
+        await bridge.ingestEvents(TELEGRAM_ENGINE, "ev_join", [
+            { kind: "bot_room_joined", room, actor: alice, botRole: "admin" },
+        ]);
+        await bridge.drain();
+
+        // 1. Bob sends 3 ambient untagged messages -> buffered in memory (0 append RPCs before 500ms window!)
+        for (let i = 1; i <= 3; i += 1) {
+            await bridge.ingestEvents(TELEGRAM_ENGINE, `ev_bob_${i}`, [
+                {
+                    kind: "room_message",
+                    room,
+                    sender: bob,
+                    messageId: `10${i}`,
+                    threadId: null,
+                    topicTitle: null,
+                    replyToMessageId: null,
+                    dateSec: 1_700_000_100 + i,
+                    rawText: `Ambient note #${i}`,
+                    isMention: false,
+                    isReplyToBot: false,
+                    isCommand: false,
+                    promptText: `Ambient note #${i}`,
+                },
+            ]);
+        }
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(
+            callSequence.filter((c) => c.kind === "append").length,
+            0,
+            "ambient lines within 500ms micro-batch window stay buffered",
+        );
+
+        // 2. Alice double-texts: "@plurnkbot check this" followed 15ms later by untagged "why did step 2 fail?"
+        await bridge.ingestEvents(TELEGRAM_ENGINE, "ev_alice_1", [
+            {
+                kind: "room_message",
+                room,
+                sender: alice,
+                messageId: "201",
+                threadId: null,
+                topicTitle: null,
+                replyToMessageId: null,
+                dateSec: 1_700_000_110,
+                rawText: "@plurnkbot check this",
+                isMention: true,
+                isReplyToBot: false,
+                isCommand: false,
+                promptText: "check this",
+            },
+        ]);
+        await new Promise((r) => setTimeout(r, 15));
+        await bridge.ingestEvents(TELEGRAM_ENGINE, "ev_alice_2", [
+            {
+                kind: "room_message",
+                room,
+                sender: alice,
+                messageId: "202",
+                threadId: null,
+                topicTitle: null,
+                replyToMessageId: null,
+                dateSec: 1_700_000_111,
+                rawText: "why did step 2 fail?",
+                isMention: false,
+                isReplyToBot: false,
+                isCommand: false,
+                promptText: "why did step 2 fail?",
+            },
+        ]);
+
+        // Wait for the 60ms wake debounce to fire
+        await new Promise((r) => setTimeout(r, 90));
+        await bridge.drain();
+
+        // Verify: ONE batched stream.append containing all 5 distinct JSONL lines ran BEFORE the ONE coalesced prompt!
+        assert.equal(callSequence.length, 2);
+        assert.equal(callSequence[0]?.kind, "append");
+        const appendedLines = callSequence[0]!.detail.trim().split("\n");
+        assert.equal(appendedLines.length, 5, "all 3 Bob lines + 2 Alice lines flushed in 1 batch before wake");
+        assert.equal(callSequence[1]?.kind, "prompt");
+        assert.equal(callSequence[1]?.detail, "check this\nwhy did step 2 fail?");
+
+        // 3. Fast reply arriving in < 400ms cancels initial typing timer -> ZERO sendChatAction calls!
+        await bridge.deliverAcpReply({
+            ownerId: "1001",
+            workspaceId: "plurnkbot_fast_room",
+            sessionName: GROUP_SESSION_NAME,
+            text: "Step 2 failed due to missing env var.",
+            op: "done",
+            replyToMessageId: "202",
+        });
+        await bridge.drain();
+        assert.equal(
+            telegram.actions.length,
+            0,
+            "fast turn (< 400ms) must emit zero sendChatAction('typing') calls",
+        );
+
+        // 4. Multiple distinct replies remain strictly independent messages (zero text clumping!)
+        await bridge.deliverAcpReply({
+            ownerId: "1001",
+            workspaceId: "plurnkbot_fast_room",
+            sessionName: GROUP_SESSION_NAME,
+            text: "First independent reply.",
+            op: "send",
+            replyToMessageId: "202",
+        });
+        await bridge.deliverAcpReply({
+            ownerId: "1001",
+            workspaceId: "plurnkbot_fast_room",
+            sessionName: GROUP_SESSION_NAME,
+            text: "Second independent reply.",
+            op: "done",
+            replyToMessageId: "202",
+        });
+        const roomReplies = telegram.sent.filter((m) => m.chatId === "-100707");
+        assert.equal(roomReplies.at(-2)?.text, "First independent reply.");
+        assert.equal(roomReplies.at(-1)?.text, "Second independent reply.");
+        await bridge.drain();
     });
 });

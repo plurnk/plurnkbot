@@ -2,6 +2,7 @@
 // Telegram Bot HTTP API client with HKDF-verified webhooks, getUpdates long-polling,
 // full-chat message parsing (Privacy Mode OFF), mention/reply/command wake detection,
 // reactions, inline keyboards, HTML formatting, and 4,096-char chunking.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { hkdfSync, timingSafeEqual } from "node:crypto";
 import {
     extensionForMimetype,
@@ -11,7 +12,11 @@ import {
 import { DEFAULT_MAX_MEDIA_BYTES } from "../../chat/ChatAdapter.ts";
 import HttpError from "../../HttpError.ts";
 import { fitMarkdownForTelegramHtml, markdownToTelegramHtml } from "./TelegramFormatting.ts";
-import TelegramRateLimiter, { type TelegramRateLimitOptions } from "./TelegramRateLimiter.ts";
+import TelegramHttp2Pool, { type TelegramHttp2PoolOptions } from "./TelegramHttp2Pool.ts";
+import TelegramRateLimiter, {
+    type TelegramPriority,
+    type TelegramRateLimitOptions,
+} from "./TelegramRateLimiter.ts";
 
 export const TELEGRAM_WEBHOOK_PATH = "/webhooks/telegram";
 export const TELEGRAM_MAX_MESSAGE_LENGTH = 4096;
@@ -206,6 +211,11 @@ export interface TelegramSendOptions {
     readonly threadId?: number;
     readonly format?: "plain" | "html" | "markdown";
     readonly inlineKeyboard?: TelegramInlineKeyboard;
+    readonly priority?: TelegramPriority;
+}
+
+export interface TelegramReactionOptions {
+    readonly cosmetic?: boolean;
 }
 
 export interface TelegramEditOptions {
@@ -279,11 +289,23 @@ export interface TelegramTransport {
         action: "typing",
         options?: TelegramChatActionOptions,
     ): Promise<void>;
-    setMessageReaction(chatId: string, messageId: string, emoji: string): Promise<void>;
+    setMessageReaction(
+        chatId: string,
+        messageId: string,
+        emoji: string,
+        options?: TelegramReactionOptions,
+    ): Promise<void>;
+    deleteMessage?(chatId: string, messageId: string): Promise<void>;
+    deleteMessages?(chatId: string, messageIds: readonly string[]): Promise<void>;
     downloadFile?(
         fileId: string,
         options?: TelegramDownloadOptions,
     ): Promise<TelegramDownloadedFile>;
+    runWithWebhookReplySlot?<T>(
+        fn: () => Promise<T>,
+        waitMs?: number,
+    ): Promise<{ readonly value: T; readonly webhookReply: Record<string, unknown> | null }>;
+    close?(): Promise<void> | void;
 }
 
 export interface TelegramClientOptions {
@@ -292,6 +314,9 @@ export interface TelegramClientOptions {
     readonly botHandle: string;
     readonly publicOrigin?: string | null;
     readonly fetchImpl?: typeof globalThis.fetch;
+    readonly http2?: boolean;
+    readonly http2Options?: TelegramHttp2PoolOptions;
+    readonly deleteBatchMs?: number;
     readonly rateLimit?: TelegramRateLimitOptions;
 }
 
@@ -461,16 +486,57 @@ interface TelegramApiEnvelope<T> {
     };
 }
 
+const DEFAULT_DELETE_BATCH_MS = 250;
+const MAX_DELETE_MESSAGES_PER_BATCH = 100;
+
 const GLOBAL_PACED_TELEGRAM_METHODS = new Set([
     "sendMessage",
     "editMessageText",
+    "deleteMessage",
+    "deleteMessages",
     "sendChatAction",
     "setMessageReaction",
     "answerCallbackQuery",
     "answerInlineQuery",
+    "restrictChatMember",
+    "banChatMember",
+    "unbanChatMember",
+    "approveChatJoinRequest",
+    "declineChatJoinRequest",
+    "promoteChatMember",
 ]);
 
 const CHAT_PACED_TELEGRAM_METHODS = new Set(["sendMessage", "editMessageText"]);
+
+const P0_TELEGRAM_METHODS = new Set([
+    "answerCallbackQuery",
+    "answerInlineQuery",
+    "deleteMessage",
+    "deleteMessages",
+    "restrictChatMember",
+    "banChatMember",
+    "unbanChatMember",
+    "approveChatJoinRequest",
+    "declineChatJoinRequest",
+    "promoteChatMember",
+]);
+
+const P2_TELEGRAM_METHODS = new Set(["sendChatAction"]);
+
+interface WebhookReplySlot {
+    payload: Record<string, unknown> | null;
+    closed: boolean;
+    notify: (() => void) | null;
+}
+
+interface PendingDeleteBatch {
+    readonly ids: Set<number>;
+    readonly waiters: Array<{
+        readonly resolve: () => void;
+        readonly reject: (err: unknown) => void;
+    }>;
+    timer: NodeJS.Timeout | null;
+}
 
 export function extractTelegramUpdateId(payload: unknown): number | null {
     if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
@@ -885,8 +951,12 @@ export default class TelegramClient implements TelegramTransport {
     readonly #botToken: string;
     readonly #botHandleLower: string;
     readonly #webhookSecret: string | null;
+    readonly #h2Pool: TelegramHttp2Pool | null;
     readonly #fetch: typeof globalThis.fetch;
     readonly #rateLimiter: TelegramRateLimiter;
+    readonly #deleteBatchMs: number;
+    readonly #deleteBatches = new Map<string, PendingDeleteBatch>();
+    readonly #webhookReplyContext = new AsyncLocalStorage<WebhookReplySlot>();
 
     constructor(options: TelegramClientOptions) {
         this.#apiOrigin = options.apiOrigin.replace(/\/+$/u, "");
@@ -896,8 +966,81 @@ export default class TelegramClient implements TelegramTransport {
             typeof options.publicOrigin === "string" && options.publicOrigin.length > 0
                 ? deriveTelegramWebhookSecret(options.botToken, options.publicOrigin)
                 : null;
-        this.#fetch = options.fetchImpl ?? globalThis.fetch;
+        if (
+            options.fetchImpl === undefined &&
+            (options.http2 ?? true) &&
+            this.#apiOrigin.startsWith("https://")
+        ) {
+            this.#h2Pool = new TelegramHttp2Pool(this.#apiOrigin, options.http2Options);
+            this.#fetch = this.#h2Pool.fetch;
+        } else {
+            this.#h2Pool = null;
+            this.#fetch = options.fetchImpl ?? globalThis.fetch;
+        }
         this.#rateLimiter = new TelegramRateLimiter(options.rateLimit);
+        this.#deleteBatchMs = Math.max(0, options.deleteBatchMs ?? DEFAULT_DELETE_BATCH_MS);
+    }
+
+    get http2SessionCount(): number {
+        return this.#h2Pool?.sessionCount ?? 0;
+    }
+
+    get rateLimiter(): TelegramRateLimiter {
+        return this.#rateLimiter;
+    }
+
+    async close(): Promise<void> {
+        const pendingFlushes: Promise<void>[] = [];
+        for (const chatId of [...this.#deleteBatches.keys()]) {
+            pendingFlushes.push(this.#flushDeleteBatch(chatId));
+        }
+        if (pendingFlushes.length > 0) {
+            await Promise.allSettled(pendingFlushes);
+        }
+        this.#h2Pool?.close();
+    }
+
+    async runWithWebhookReplySlot<T>(
+        fn: () => Promise<T>,
+        waitMs = 0,
+    ): Promise<{ readonly value: T; readonly webhookReply: Record<string, unknown> | null }> {
+        const slot: WebhookReplySlot = {
+            payload: null,
+            closed: false,
+            notify: null,
+        };
+        try {
+            const value = await this.#webhookReplyContext.run(slot, fn);
+            if (slot.payload === null && waitMs > 0) {
+                await new Promise<void>((resolve) => {
+                    const timer = setTimeout(() => {
+                        slot.notify = null;
+                        resolve();
+                    }, waitMs);
+                    timer.unref();
+                    slot.notify = () => {
+                        clearTimeout(timer);
+                        slot.notify = null;
+                        resolve();
+                    };
+                });
+            }
+            slot.closed = true;
+            return { value, webhookReply: slot.payload };
+        } finally {
+            slot.closed = true;
+            slot.notify = null;
+        }
+    }
+
+    #tryPiggybackWebhookCall(method: string, body: Record<string, unknown>): boolean {
+        const slot = this.#webhookReplyContext.getStore();
+        if (slot === undefined || slot.closed || slot.payload !== null) {
+            return false;
+        }
+        slot.payload = { method, ...body };
+        slot.notify?.();
+        return true;
     }
 
     get webhookSecret(): string {
@@ -1342,6 +1485,7 @@ export default class TelegramClient implements TelegramTransport {
                 ? options.threadId
                 : null;
 
+        const priority = options?.priority;
         let firstMessageId: string | null = null;
         for (let i = 0; i < chunks.length; i += 1) {
             const rawChunk = chunks[i];
@@ -1374,6 +1518,8 @@ export default class TelegramClient implements TelegramTransport {
                     const attempt = await this.#postRaw<{ readonly message_id?: unknown }>(
                         "sendMessage",
                         { ...baseBody, text: html, parse_mode: "HTML" },
+                        undefined,
+                        priority,
                     );
                     if (attempt.ok) {
                         sent = attempt.result;
@@ -1381,6 +1527,8 @@ export default class TelegramClient implements TelegramTransport {
                         sent = await this.#callApi<{ readonly message_id?: unknown }>(
                             "sendMessage",
                             { ...baseBody, text: rawChunk },
+                            undefined,
+                            priority,
                         );
                     } else {
                         throw new Error(
@@ -1388,16 +1536,20 @@ export default class TelegramClient implements TelegramTransport {
                         );
                     }
                 } else {
-                    sent = await this.#callApi<{ readonly message_id?: unknown }>("sendMessage", {
-                        ...baseBody,
-                        text: rawChunk,
-                    });
+                    sent = await this.#callApi<{ readonly message_id?: unknown }>(
+                        "sendMessage",
+                        { ...baseBody, text: rawChunk },
+                        undefined,
+                        priority,
+                    );
                 }
             } else {
-                sent = await this.#callApi<{ readonly message_id?: unknown }>("sendMessage", {
-                    ...baseBody,
-                    text: rawChunk,
-                });
+                sent = await this.#callApi<{ readonly message_id?: unknown }>(
+                    "sendMessage",
+                    { ...baseBody, text: rawChunk },
+                    undefined,
+                    priority,
+                );
             }
 
             if (i === 0 && typeof sent === "object" && sent !== null && isSafeInt(sent.message_id)) {
@@ -1540,11 +1692,15 @@ export default class TelegramClient implements TelegramTransport {
         callbackQueryId: string,
         options?: TelegramCallbackAnswerOptions,
     ): Promise<void> {
-        await this.#postRaw<boolean>("answerCallbackQuery", {
+        const body: Record<string, unknown> = {
             callback_query_id: callbackQueryId,
             ...(options?.text !== undefined ? { text: options.text.slice(0, 200) } : {}),
             ...(options?.showAlert === true ? { show_alert: true } : {}),
-        });
+        };
+        if (this.#tryPiggybackWebhookCall("answerCallbackQuery", body)) {
+            return;
+        }
+        await this.#postRaw<boolean>("answerCallbackQuery", body);
     }
 
     async answerInlineQuery(
@@ -1638,22 +1794,161 @@ export default class TelegramClient implements TelegramTransport {
             options?.threadId !== undefined && isSafeInt(options.threadId) && options.threadId > 0
                 ? options.threadId
                 : null;
-        await this.#postRaw<boolean>("sendChatAction", {
+        const body: Record<string, unknown> = {
             chat_id: chatId,
             action,
             ...(threadId !== null ? { message_thread_id: threadId } : {}),
-        });
+        };
+        if (this.#tryPiggybackWebhookCall("sendChatAction", body)) {
+            return;
+        }
+        await this.#postRaw<boolean>("sendChatAction", body);
     }
 
-    async setMessageReaction(chatId: string, messageId: string, emoji: string): Promise<void> {
+    async setMessageReaction(
+        chatId: string,
+        messageId: string,
+        emoji: string,
+        options?: TelegramReactionOptions,
+    ): Promise<void> {
         if (!/^\d+$/u.test(messageId)) {
             throw new HttpError(400, "invalid-message-id", "Bad Request", "Invalid Telegram messageId.");
         }
-        await this.#callApi<boolean>("setMessageReaction", {
-            chat_id: chatId,
-            message_id: Number(messageId),
-            reaction: [{ type: "emoji", emoji }],
+        await this.#callApi<boolean>(
+            "setMessageReaction",
+            {
+                chat_id: chatId,
+                message_id: Number(messageId),
+                reaction: [{ type: "emoji", emoji }],
+            },
+            undefined,
+            options?.cosmetic === true ? "p2" : "p1",
+        );
+    }
+
+    async deleteMessage(chatId: string, messageId: string): Promise<void> {
+        if (!/^[1-9]\d*$/u.test(messageId)) {
+            throw new HttpError(
+                400,
+                "invalid-message-id",
+                "Bad Request",
+                "Invalid Telegram messageId.",
+            );
+        }
+        const numericId = Number(messageId);
+        if (!Number.isSafeInteger(numericId) || numericId <= 0) {
+            throw new HttpError(
+                400,
+                "invalid-message-id",
+                "Bad Request",
+                "Invalid Telegram messageId.",
+            );
+        }
+        if (this.#deleteBatchMs <= 0) {
+            await this.#callApi<boolean>("deleteMessage", {
+                chat_id: chatId,
+                message_id: numericId,
+            });
+            return;
+        }
+
+        let batch = this.#deleteBatches.get(chatId);
+        if (batch === undefined) {
+            batch = { ids: new Set(), waiters: [], timer: null };
+            this.#deleteBatches.set(chatId, batch);
+        }
+        batch.ids.add(numericId);
+        const promise = new Promise<void>((resolve, reject) => {
+            batch.waiters.push({ resolve, reject });
         });
+        if (batch.ids.size >= MAX_DELETE_MESSAGES_PER_BATCH) {
+            void this.#flushDeleteBatch(chatId);
+        } else if (batch.timer === null) {
+            batch.timer = setTimeout(() => {
+                void this.#flushDeleteBatch(chatId);
+            }, this.#deleteBatchMs);
+            batch.timer.unref();
+        }
+        await promise;
+    }
+
+    async deleteMessages(chatId: string, messageIds: readonly string[]): Promise<void> {
+        const numericIds: number[] = [];
+        const seen = new Set<number>();
+        for (const rawId of messageIds) {
+            const trimmed = rawId.trim();
+            if (!/^[1-9]\d*$/u.test(trimmed)) {
+                throw new HttpError(
+                    400,
+                    "invalid-message-id",
+                    "Bad Request",
+                    `Invalid Telegram messageId '${rawId}'.`,
+                );
+            }
+            const parsed = Number(trimmed);
+            if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+                throw new HttpError(
+                    400,
+                    "invalid-message-id",
+                    "Bad Request",
+                    `Invalid Telegram messageId '${rawId}'.`,
+                );
+            }
+            if (!seen.has(parsed)) {
+                seen.add(parsed);
+                numericIds.push(parsed);
+            }
+        }
+        if (numericIds.length === 0) return;
+        if (numericIds.length === 1) {
+            await this.#callApi<boolean>("deleteMessage", {
+                chat_id: chatId,
+                message_id: numericIds[0],
+            });
+            return;
+        }
+        for (let i = 0; i < numericIds.length; i += MAX_DELETE_MESSAGES_PER_BATCH) {
+            const chunk = numericIds.slice(i, i + MAX_DELETE_MESSAGES_PER_BATCH);
+            await this.#callApi<boolean>("deleteMessages", {
+                chat_id: chatId,
+                message_ids: chunk,
+            });
+        }
+    }
+
+    async #flushDeleteBatch(chatId: string): Promise<void> {
+        const batch = this.#deleteBatches.get(chatId);
+        if (batch === undefined) return;
+        this.#deleteBatches.delete(chatId);
+        if (batch.timer !== null) {
+            clearTimeout(batch.timer);
+            batch.timer = null;
+        }
+        const ids = [...batch.ids];
+        if (ids.length === 0) {
+            for (const w of batch.waiters) w.resolve();
+            return;
+        }
+        try {
+            if (ids.length === 1) {
+                await this.#callApi<boolean>("deleteMessage", {
+                    chat_id: chatId,
+                    message_id: ids[0],
+                });
+            } else {
+                await this.#callApi<boolean>("deleteMessages", {
+                    chat_id: chatId,
+                    message_ids: ids,
+                });
+            }
+            for (const w of batch.waiters) {
+                w.resolve();
+            }
+        } catch (error) {
+            for (const w of batch.waiters) {
+                w.reject(error);
+            }
+        }
     }
 
     async downloadFile(
@@ -1789,6 +2084,7 @@ export default class TelegramClient implements TelegramTransport {
         method: string,
         body: Record<string, unknown>,
         signal?: AbortSignal,
+        priorityOverride?: TelegramPriority,
     ): Promise<
         | { readonly ok: true; readonly result: T }
         | { readonly ok: false; readonly status: number; readonly description: string }
@@ -1803,10 +2099,25 @@ export default class TelegramClient implements TelegramTransport {
                   : null;
         const globalPaced = GLOBAL_PACED_TELEGRAM_METHODS.has(method);
         const chatPaced = CHAT_PACED_TELEGRAM_METHODS.has(method);
+        const priority: TelegramPriority =
+            priorityOverride ??
+            (P0_TELEGRAM_METHODS.has(method)
+                ? "p0"
+                : P2_TELEGRAM_METHODS.has(method)
+                  ? "p2"
+                  : "p1");
 
         for (let attempt = 0; attempt < 2; attempt += 1) {
             if (globalPaced) {
-                await this.#rateLimiter.acquire(chatPaced ? chatId : null, signal);
+                const admitted = await this.#rateLimiter.acquire({
+                    chatId,
+                    chatPaced,
+                    priority,
+                    ...(signal !== undefined ? { signal } : {}),
+                });
+                if (!admitted) {
+                    return { ok: true, result: true as unknown as T };
+                }
             }
             let response: Response;
             try {
@@ -1879,8 +2190,9 @@ export default class TelegramClient implements TelegramTransport {
         method: string,
         body: Record<string, unknown>,
         signal?: AbortSignal,
+        priorityOverride?: TelegramPriority,
     ): Promise<T> {
-        const outcome = await this.#postRaw<T>(method, body, signal);
+        const outcome = await this.#postRaw<T>(method, body, signal, priorityOverride);
         if (!outcome.ok) {
             throw new Error(
                 `Telegram Bot API ${method} failed (HTTP ${outcome.status}): ${outcome.description}`,

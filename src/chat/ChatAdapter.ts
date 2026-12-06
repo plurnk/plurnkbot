@@ -130,6 +130,11 @@ export interface ChatSendOptions {
     readonly threadId?: string;
     readonly format?: "plain" | "markdown";
     readonly buttons?: ChatButtonGrid;
+    readonly urgent?: boolean;
+}
+
+export interface ChatReactOptions {
+    readonly cosmetic?: boolean;
 }
 
 export interface ChatEditOptions {
@@ -286,10 +291,18 @@ export interface ChatAdapter {
     ): Promise<void>;
     fitInlineMessage?(text: string, format?: "plain" | "markdown"): ChatInlineFitResult;
     sendTyping?(roomId: string, options?: { readonly threadId?: string }): Promise<void>;
-    react?(roomId: string, messageId: string, emoji: string): Promise<void>;
+    react?(
+        roomId: string,
+        messageId: string,
+        emoji: string,
+        options?: ChatReactOptions,
+    ): Promise<void>;
+    deleteMessage?(roomId: string, messageId: string): Promise<void>;
+    deleteMessages?(roomId: string, messageIds: readonly string[]): Promise<void>;
     downloadMedia?(mediaRef: string, options?: ChatDownloadOptions): Promise<ChatDownloadedMedia>;
     registerCommands?(commands: readonly ChatCommand[], scope?: ChatCommandScope): Promise<void>;
     isValidMessageId?(messageId: string): boolean;
+    close?(): Promise<void> | void;
     formatJoinDisclosure?(context: ChatJoinDisclosureContext): string;
     formatBotRoleChangeNotice?(
         botHandle: string,

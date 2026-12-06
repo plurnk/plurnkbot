@@ -22,6 +22,7 @@ import type {
     ChatMediaItem,
     ChatMemberRole,
     ChatParticipant,
+    ChatReactOptions,
     ChatRoomProfile,
     ChatSendOptions,
     ChatSentMessage,
@@ -179,6 +180,10 @@ export default class TelegramAdapter implements ChatAdapter {
         this.#canReadAllGroupMessages = canReadAll;
     }
 
+    async close(): Promise<void> {
+        await this.#telegram.close?.();
+    }
+
     isValidMessageId(messageId: string): boolean {
         return NUMERIC_ID_PATTERN.test(messageId);
     }
@@ -207,6 +212,7 @@ export default class TelegramAdapter implements ChatAdapter {
                 : {}),
             ...(threadId !== undefined ? { threadId } : {}),
             ...(inlineKeyboard !== undefined ? { inlineKeyboard } : {}),
+            ...(options.urgent === true ? { priority: "p0" } : {}),
         });
     }
 
@@ -297,8 +303,38 @@ export default class TelegramAdapter implements ChatAdapter {
         );
     }
 
-    async react(roomId: string, messageId: string, emoji: string): Promise<void> {
-        await this.#telegram.setMessageReaction(roomId, messageId, emoji);
+    async react(
+        roomId: string,
+        messageId: string,
+        emoji: string,
+        options?: ChatReactOptions,
+    ): Promise<void> {
+        await this.#telegram.setMessageReaction(
+            roomId,
+            messageId,
+            emoji,
+            options?.cosmetic === true ? { cosmetic: true } : undefined,
+        );
+    }
+
+    async deleteMessage(roomId: string, messageId: string): Promise<void> {
+        if (this.#telegram.deleteMessage === undefined) {
+            throw new Error("Telegram message deletion is unavailable on this transport.");
+        }
+        await this.#telegram.deleteMessage(roomId, messageId);
+    }
+
+    async deleteMessages(roomId: string, messageIds: readonly string[]): Promise<void> {
+        if (this.#telegram.deleteMessages !== undefined) {
+            await this.#telegram.deleteMessages(roomId, messageIds);
+            return;
+        }
+        if (this.#telegram.deleteMessage === undefined) {
+            throw new Error("Telegram message deletion is unavailable on this transport.");
+        }
+        for (const id of messageIds) {
+            await this.#telegram.deleteMessage(roomId, id);
+        }
     }
 
     async downloadMedia(
@@ -395,7 +431,21 @@ export default class TelegramAdapter implements ChatAdapter {
         this.#telegram.verifyWebhookSecret(suppliedToken);
 
         const payload = await readJsonBody(req);
-        const result = await this.ingestUpdate(payload, bridge);
+        const { eventId, events } = this.parseUpdate(payload);
+        if (this.#telegram.runWithWebhookReplySlot !== undefined) {
+            const waitMs = events.some((ev) => ev.kind === "interaction") ? 25 : 0;
+            const { value: result, webhookReply } = await this.#telegram.runWithWebhookReplySlot(
+                () => bridge.ingestEvents(TELEGRAM_ENGINE, eventId, events),
+                waitMs,
+            );
+            if (!result.duplicate && webhookReply !== null) {
+                writeJson(res, 200, webhookReply);
+                return;
+            }
+            writeJson(res, 200, { ok: true, ...result });
+            return;
+        }
+        const result = await bridge.ingestEvents(TELEGRAM_ENGINE, eventId, events);
         writeJson(res, 200, { ok: true, ...result });
     }
 

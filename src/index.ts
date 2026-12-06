@@ -46,6 +46,7 @@ export {
     type TelegramMediaItem,
     type TelegramMediaKind,
     type TelegramParticipant,
+    type TelegramReactionOptions,
     type TelegramSendOptions,
     type TelegramTransport,
 } from "./adapters/telegram/TelegramClient.ts";
@@ -56,11 +57,17 @@ export {
     type FittedTelegramHtml,
 } from "./adapters/telegram/TelegramFormatting.ts";
 export {
+    default as TelegramHttp2Pool,
+    type TelegramHttp2PoolOptions,
+} from "./adapters/telegram/TelegramHttp2Pool.ts";
+export {
     default as TelegramPoller,
     type TelegramPollerOptions,
 } from "./adapters/telegram/TelegramPoller.ts";
 export {
     default as TelegramRateLimiter,
+    type TelegramAcquireOptions,
+    type TelegramPriority,
     type TelegramRateLimitOptions,
 } from "./adapters/telegram/TelegramRateLimiter.ts";
 export {
@@ -89,6 +96,7 @@ export {
     type ChatMediaKind,
     type ChatMemberRole,
     type ChatParticipant,
+    type ChatReactOptions,
     type ChatRoomProfile,
     type ChatSendOptions,
     type ChatSentMessage,
