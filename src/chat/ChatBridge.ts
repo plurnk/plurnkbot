@@ -114,6 +114,7 @@ export interface ChatBridgeOptions {
     readonly storageWarningCooldownMs?: number;
     readonly mcpAlias?: string | null;
     readonly maxMediaBytes?: number;
+    readonly allowPublicRooms?: boolean;
     readonly allowPublicGroups?: boolean;
     readonly groupWake?: GroupWakePolicy;
     readonly groupProposals?: GroupProposalPolicy;
@@ -561,7 +562,8 @@ export default class ChatBridge {
                 ? options.mcpAlias.trim().toLowerCase()
                 : null;
         this.#maxMediaBytes = options.maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
-        this.#allowPublicGroups = options.allowPublicGroups ?? false;
+        this.#allowPublicGroups =
+            options.allowPublicRooms ?? options.allowPublicGroups ?? false;
         this.#groupWake = options.groupWake ?? "all";
         this.#groupProposals = options.groupProposals ?? "review";
         this.#now = options.now ?? (() => Date.now());
@@ -680,6 +682,9 @@ export default class ChatBridge {
             case "room_message":
                 await this.#onRoomMessage(event);
                 return;
+            case "join_request":
+                await this.#onJoinRequest(event);
+                return;
             case "direct_message":
                 await this.#onDirectMessage(event);
                 return;
@@ -778,12 +783,21 @@ export default class ChatBridge {
                     () => this.#onInlineChosen(event),
                 );
                 return;
+            case "join_request": {
+                const roomSessionKey = `room:${event.room.engine}:${event.room.roomId}:${GROUP_SESSION_NAME}`;
+                this.#enqueue(roomSessionKey, "join-request", () => this.#onJoinRequest(event));
+                return;
+            }
             case "room_message": {
                 const sessionKey = sessionNameForThread(event.threadId);
                 const roomSessionKey = `room:${event.room.engine}:${event.room.roomId}:${sessionKey}`;
-                const slash = parseSlashCommand(event.rawText, this.#botHandleLower);
+                const slash =
+                    event.edited === true || event.isAutomaticForward === true
+                        ? null
+                        : parseSlashCommand(event.rawText, this.#botHandleLower);
                 if (
                     slash !== null &&
+                    event.room.roomType !== "channel" &&
                     (slash.command === "bind" ||
                         slash.command === "status" ||
                         slash.command === "help")
@@ -795,7 +809,12 @@ export default class ChatBridge {
                     return;
                 }
 
-                if (this.#wakeDebounceMs > 0 && !event.isCommand) {
+                if (
+                    this.#wakeDebounceMs > 0 &&
+                    !event.isCommand &&
+                    event.edited !== true &&
+                    event.isAutomaticForward !== true
+                ) {
                     const speakerWakeKey = `${roomSessionKey}:${event.sender.userId}`;
                     const isExplicitWake = event.isMention || event.isReplyToBot;
                     if (isExplicitWake || this.#pendingRoomWakes.has(speakerWakeKey)) {
@@ -1172,21 +1191,19 @@ export default class ChatBridge {
         const rawWebUrl =
             this.#backend.buildWebSessionUrl?.(proposal.workspaceId, proposal.sessionName) ?? null;
         const webUrl = rawWebUrl !== null && isSafeHttpsUrl(rawWebUrl) ? rawWebUrl : null;
-        const buttons: ChatButtonGrid =
-            webUrl !== null
+        const actionRow =
+            proposal.allowAlwaysAvailable === true
                 ? [
-                      [
-                          { text: "✅ Approve", callbackData: `prop:a:${proposal.requestId}` },
-                          { text: "❌ Reject", callbackData: `prop:r:${proposal.requestId}` },
-                      ],
-                      [{ text: "🌐 Review in Web", url: webUrl }],
+                      { text: "✅ Approve", callbackData: `prop:a:${proposal.requestId}` },
+                      { text: "🔓 Always", callbackData: `prop:aa:${proposal.requestId}` },
+                      { text: "❌ Reject", callbackData: `prop:r:${proposal.requestId}` },
                   ]
                 : [
-                      [
-                          { text: "✅ Approve", callbackData: `prop:a:${proposal.requestId}` },
-                          { text: "❌ Reject", callbackData: `prop:r:${proposal.requestId}` },
-                      ],
+                      { text: "✅ Approve", callbackData: `prop:a:${proposal.requestId}` },
+                      { text: "❌ Reject", callbackData: `prop:r:${proposal.requestId}` },
                   ];
+        const buttons: ChatButtonGrid =
+            webUrl !== null ? [actionRow, [{ text: "🌐 Review in Web", url: webUrl }]] : [actionRow];
 
         // Approval cards and Approve/Reject buttons are sent exclusively to the owner's private DM.
         let dmSent: { readonly roomId: string; readonly messageId: string | null };
@@ -1604,11 +1621,55 @@ export default class ChatBridge {
         }
     }
 
+    async #refreshWorkspaceMcpCatalog(workspace: BoundWorkspace): Promise<void> {
+        if (this.#mcpAlias === null || this.#acpBridge.refreshWorkspaceMcpCatalog === undefined) {
+            return;
+        }
+        try {
+            const service = await this.#backend.ensureService(
+                workspace.ownerId,
+                workspace.workspaceId,
+            );
+            await this.#acpBridge.refreshWorkspaceMcpCatalog({
+                ...this.#serviceTarget(workspace.ownerId, service),
+                workspaceId: workspace.workspaceId,
+                ...(workspace.daemonWorkspaceId !== null
+                    ? { daemonWorkspaceId: workspace.daemonWorkspaceId }
+                    : {}),
+                alias: this.#mcpAlias,
+            });
+        } catch (error) {
+            this.#onError?.("mcp-catalog-refresh", error);
+        }
+    }
+
+    async #notifyOwnerOrRoom(
+        ownerId: string | null,
+        room: ChatRoomProfile,
+        text: string,
+    ): Promise<void> {
+        const adapter = this.#adapterFor(room.engine);
+        if (adapter === null) return;
+        if (room.roomType === "channel") {
+            if (ownerId === null) return;
+            const ownerChatUserId = await this.#resolveOwnerChatUserId(
+                ownerId,
+                room.engine,
+            ).catch(() => null);
+            if (ownerChatUserId !== null) {
+                await adapter.sendDirectMessage(ownerChatUserId, text).catch(() => undefined);
+            }
+            return;
+        }
+        await adapter.sendMessage(room.roomId, text).catch(() => undefined);
+    }
+
     async #onBotRoomJoined(
         event: Extract<ChatInboundEvent, { readonly kind: "bot_room_joined" }>,
     ): Promise<void> {
         const adapter = this.#adapterFor(event.room.engine);
         if (adapter === null) return;
+        adapter.invalidateRoomCache?.(event.room.roomId);
 
         const existingRoomRow = await this.#store.getWorkspaceByRoom(
             event.room.engine,
@@ -1623,7 +1684,9 @@ export default class ChatBridge {
                 await this.#pauseRoomForPublicVisibility(event.room);
                 return;
             }
+            await this.#refreshWorkspaceMcpCatalog(existingRoomRow);
             if (
+                event.room.roomType !== "channel" &&
                 event.botRole !== undefined &&
                 event.botRole !== event.previousBotRole &&
                 adapter.formatBotRoleChangeNotice !== undefined
@@ -1640,31 +1703,49 @@ export default class ChatBridge {
             return;
         }
 
-        if (event.actor === null) return;
-
-        const ownerId = await this.#backend.authorizeOwner(event.actor);
-        if (ownerId === null) {
-            if (this.#backend.announceRefusal !== false) {
-                await adapter.sendMessage(
-                    event.room.roomId,
-                    `@${this.#botHandle} is a private instance and only its configured owner can link rooms.`,
-                );
+        let ownerId: string | null = null;
+        if (event.actor !== null) {
+            ownerId = await this.#backend.authorizeOwner(event.actor);
+            if (ownerId === null) {
+                if (this.#backend.announceRefusal !== false && event.room.roomType !== "channel") {
+                    await adapter.sendMessage(
+                        event.room.roomId,
+                        `@${this.#botHandle} is a private instance and only its configured owner can link rooms.`,
+                    );
+                }
+                return;
             }
-            return;
-        }
-
-        const role = await adapter.getMemberRole(event.room.roomId, event.actor.userId);
-        if (role !== "admin") {
-            await adapter.sendMessage(
-                event.room.roomId,
-                `Only a room administrator can link @${this.#botHandle} to a Plurnk workspace.`,
-            );
-            return;
+            const role = await adapter.getMemberRole(event.room.roomId, event.actor.userId);
+            if (role !== "admin") {
+                if (event.room.roomType !== "channel") {
+                    await adapter.sendMessage(
+                        event.room.roomId,
+                        `Only a room administrator can link @${this.#botHandle} to a Plurnk workspace.`,
+                    );
+                }
+                return;
+            }
+        } else {
+            // Broadcast channel / anonymous promotion fallback: verify via listRoomAdmins.
+            const admins = await adapter.listRoomAdmins(event.room.roomId).catch(() => []);
+            const matchedOwners = new Set<string>();
+            for (const admin of admins) {
+                const candidateOwner = await this.#backend.authorizeOwner(admin);
+                if (candidateOwner !== null) {
+                    matchedOwners.add(candidateOwner);
+                }
+            }
+            if (matchedOwners.size !== 1) {
+                return;
+            }
+            ownerId = matchedOwners.values().next().value ?? null;
+            if (ownerId === null) return;
         }
 
         if (this.#isDisallowedPublicRoom(event.room)) {
-            await adapter.sendMessage(
-                event.room.roomId,
+            await this.#notifyOwnerOrRoom(
+                ownerId,
+                event.room,
                 this.#publicRoomRefusalMessage(this.#publicRoomHandle(event.room)),
             );
             return;
@@ -1692,7 +1773,7 @@ export default class ChatBridge {
             );
         }
 
-        await this.#store.upsertWorkspace({
+        const boundWs = await this.#store.upsertWorkspace({
             ownerId,
             workspaceId,
             label: event.room.title,
@@ -1702,6 +1783,16 @@ export default class ChatBridge {
             active: true,
         });
         this.#markOwnerAdminVerified(event.room.engine, event.room.roomId, ownerId);
+        await this.#refreshWorkspaceMcpCatalog(boundWs);
+
+        if (event.room.roomType === "channel") {
+            const channelNotice =
+                `📢 Broadcast channel "${event.room.title}" is now linked to Plurnk workspace "${workspaceId}". ` +
+                "Channel posts stream into the workspace transcript; use /use " +
+                `${workspaceId} here in DM to draft, publish, or manage the channel.`;
+            await this.#notifyOwnerOrRoom(ownerId, event.room, channelNotice);
+            return;
+        }
 
         const disclosure =
             adapter.formatJoinDisclosure !== undefined
@@ -1740,18 +1831,35 @@ export default class ChatBridge {
         this.#clearOwnerAdminCacheForRoom(engine, roomId);
     }
 
-    async #pauseRoomForOwnerDemotion(engine: ChatEngine, roomId: string): Promise<void> {
+    async #pauseRoomForOwnerDemotion(
+        engine: ChatEngine,
+        roomId: string,
+        roomType?: ChatRoomProfile["roomType"],
+    ): Promise<void> {
+        const existing = await this.#store.getWorkspaceByRoom(engine, roomId);
         await this.#store.deactivateWorkspaceByRoom(engine, roomId);
         this.#clearOwnerAdminCacheForRoom(engine, roomId);
+        if (existing !== null) {
+            await this.#refreshWorkspaceMcpCatalog(existing);
+        }
 
         const adapter = this.#adapterFor(engine);
         if (adapter !== null) {
-            await adapter.sendMessage(
-                roomId,
-                `The deploying admin is no longer an administrator here, so @${this.#botHandle} ` +
-                    "has paused live delivery for this room (the previous workspace remains safely preserved). " +
-                    `Another room admin may remove and re-add @${this.#botHandle} to link a fresh workspace.`,
-            );
+            const text =
+                `The deploying admin is no longer an administrator in "${existing?.label ?? roomId}", so @${this.#botHandle} ` +
+                "has paused live delivery for this room (the previous workspace remains safely preserved). " +
+                `Another room admin may remove and re-add @${this.#botHandle} to link a fresh workspace.`;
+            if (roomType === "channel") {
+                if (existing !== null) {
+                    await this.#notifyOwnerOrRoom(
+                        existing.ownerId,
+                        { engine, roomId, title: existing.label, roomType: "channel" },
+                        text,
+                    );
+                }
+                return;
+            }
+            await adapter.sendMessage(roomId, text);
         }
     }
 
@@ -1774,7 +1882,11 @@ export default class ChatBridge {
             this.#markOwnerAdminVerified(event.room.engine, event.room.roomId, workspace.ownerId);
             return;
         }
-        await this.#pauseRoomForOwnerDemotion(event.room.engine, event.room.roomId);
+        await this.#pauseRoomForOwnerDemotion(
+            event.room.engine,
+            event.room.roomId,
+            event.room.roomType,
+        );
     }
 
     #roomSessionReference(
@@ -2095,7 +2207,7 @@ export default class ChatBridge {
         const remote = await this.#discoverRemoteWorkspaces(ownerId);
         const matchedRemote = remote.find((ws) => ws.name === workspaceId);
 
-        await this.#store.upsertWorkspace({
+        const boundWs = await this.#store.upsertWorkspace({
             ownerId,
             workspaceId,
             ...(matchedRemote !== undefined ? { daemonWorkspaceId: matchedRemote.id } : {}),
@@ -2106,6 +2218,7 @@ export default class ChatBridge {
             active: true,
         });
         this.#markOwnerAdminVerified(engine, roomId, ownerId);
+        await this.#refreshWorkspaceMcpCatalog(boundWs);
         return null;
     }
 
@@ -2243,12 +2356,53 @@ export default class ChatBridge {
         return { attachments, notes };
     }
 
+    async #onJoinRequest(
+        event: Extract<ChatInboundEvent, { readonly kind: "join_request" }>,
+    ): Promise<void> {
+        const workspace = await this.#store.getWorkspaceByRoom(
+            event.room.engine,
+            event.room.roomId,
+        );
+        if (workspace === null || !workspace.active) return;
+        if (this.#isDisallowedPublicRoom(event.room)) {
+            await this.#pauseRoomForPublicVisibility(event.room);
+            return;
+        }
+        const parts = [`Join request from ${event.applicant.displayName}`];
+        if (event.inviteLinkName !== undefined && event.inviteLinkName !== null) {
+            parts.push(`via "${event.inviteLinkName}"`);
+        }
+        if (event.bio !== undefined && event.bio !== null) {
+            parts.push(`— bio: ${event.bio}`);
+        }
+        const line = formatTranscriptRecord({
+            messageId: null,
+            dateSec: event.dateSec,
+            sender: event.applicant,
+            text: parts.join(" "),
+            event: "join_request",
+        });
+        try {
+            const service = await this.#backend.ensureService(
+                workspace.ownerId,
+                workspace.workspaceId,
+            );
+            await this.#appendPassiveStreamLine(workspace, service, GROUP_SESSION_NAME, line);
+        } catch (error) {
+            this.#onError?.("passive-stream-append", error);
+        }
+    }
+
     async #onRoomMessage(
         event: Extract<ChatInboundEvent, { readonly kind: "room_message" }>,
     ): Promise<void> {
-        const slash = parseSlashCommand(event.rawText, this.#botHandleLower);
+        const slash =
+            event.edited === true || event.isAutomaticForward === true
+                ? null
+                : parseSlashCommand(event.rawText, this.#botHandleLower);
         if (
             slash !== null &&
+            event.room.roomType !== "channel" &&
             (slash.command === "bind" || slash.command === "status" || slash.command === "help")
         ) {
             await this.#onRoomCommand(event, slash.command, slash.args);
@@ -2296,11 +2450,15 @@ export default class ChatBridge {
             sender: event.sender,
             text: event.rawText,
             ...(transcriptMedia.length > 0 ? { media: transcriptMedia } : {}),
+            ...(event.edited === true ? { edited: true } : {}),
+            ...(event.isAutomaticForward === true ? { autoForward: true } : {}),
         });
 
-        // Ordinary untagged chatter streams directly into plurnk-service Passive Streams over ?passive=1
-        // with zero LLM inference and without breaking daemon quiescence.
+        // Ordinary untagged chatter, edits, and linked-channel auto-forwards stream directly into
+        // plurnk-service Passive Streams over ?passive=1 with zero LLM inference.
         const shouldWake =
+            event.edited !== true &&
+            event.isAutomaticForward !== true &&
             (event.isMention || event.isReplyToBot || event.isCommand) &&
             (await this.#canWakeRoom(workspace, event.sender));
 
@@ -2623,7 +2781,7 @@ export default class ChatBridge {
             const parts = event.data.split(":");
             const action = parts[1];
             const requestId = parts[2];
-            if ((action !== "a" && action !== "r") || !requestId) {
+            if ((action !== "a" && action !== "aa" && action !== "r") || !requestId) {
                 await adapter.answerInteraction?.(event.interactionId, {
                     text: "Invalid proposal action.",
                 });
@@ -2655,7 +2813,8 @@ export default class ChatBridge {
             }
             record.settled = true;
             this.#pendingProposals.delete(requestId);
-            const decision = action === "a" ? "allow" : "reject";
+            const decision =
+                action === "aa" ? "allow_always" : action === "a" ? "allow" : "reject";
             const resolved = record.proposal.resolve(decision);
             if (!resolved) {
                 await adapter.answerInteraction?.(event.interactionId, {
@@ -2664,9 +2823,19 @@ export default class ChatBridge {
                 return;
             }
             await adapter.answerInteraction?.(event.interactionId, {
-                text: decision === "allow" ? "Approved." : "Rejected.",
+                text:
+                    decision === "allow_always"
+                        ? "Always allowed."
+                        : decision === "allow"
+                          ? "Approved."
+                          : "Rejected.",
             });
-            const statusLine = decision === "allow" ? "✅ **Approved**" : "❌ **Rejected**";
+            const statusLine =
+                decision === "allow_always"
+                    ? "🔓 **Always allowed**"
+                    : decision === "allow"
+                      ? "✅ **Approved**"
+                      : "❌ **Rejected**";
             await adapter
                 .editMessage?.(
                     record.roomId,
@@ -2677,7 +2846,7 @@ export default class ChatBridge {
                 .catch(() => undefined);
             if (record.groupNotice !== undefined) {
                 const groupStatus =
-                    decision === "allow" ? "✅ Approved by owner." : "❌ Rejected by owner.";
+                    decision === "reject" ? "❌ Rejected by owner." : "✅ Approved by owner.";
                 await adapter
                     .editMessage?.(
                         record.groupNotice.roomId,
@@ -3840,20 +4009,18 @@ export default class ChatBridge {
     }
 
     async #pauseRoomForPublicVisibility(room: ChatRoomProfile): Promise<void> {
+        const existing = await this.#store.getWorkspaceByRoom(room.engine, room.roomId);
         await this.#store.deactivateWorkspaceByRoom(room.engine, room.roomId);
         this.#clearOwnerAdminCacheForRoom(room.engine, room.roomId);
-        const adapter = this.#adapterFor(room.engine);
-        if (adapter !== null) {
-            const handle = this.#publicRoomHandle(room);
-            const label = handle !== null ? ` (@${handle})` : "";
-            await adapter
-                .sendMessage(
-                    room.roomId,
-                    `This room now has a public handle${label}, so @${this.#botHandle} has paused live delivery ` +
-                        "(PLURNKBOT_ALLOW_PUBLIC_GROUPS=0). Remove the public handle or opt in explicitly on a hardened daemon to resume.",
-                )
-                .catch(() => undefined);
+        if (existing !== null) {
+            await this.#refreshWorkspaceMcpCatalog(existing);
         }
+        const handle = this.#publicRoomHandle(room);
+        const label = handle !== null ? ` (@${handle})` : "";
+        const text =
+            `This room now has a public handle${label}, so @${this.#botHandle} has paused live delivery ` +
+            "(PLURNKBOT_ALLOW_PUBLIC_GROUPS=0). Remove the public handle or opt in explicitly on a hardened daemon to resume.";
+        await this.#notifyOwnerOrRoom(existing?.ownerId ?? null, room, text);
     }
 
     async #canWakeRoom(workspace: BoundWorkspace, sender: ChatParticipant): Promise<boolean> {

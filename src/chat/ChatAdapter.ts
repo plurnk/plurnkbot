@@ -6,6 +6,7 @@ import { isBinaryMimetype, stripMimetypeParameters } from "@plurnk/plurnk-contra
 
 export type ChatEngine = string;
 export type ChatMemberRole = "admin" | "member";
+export type ChatRoomType = "group" | "supergroup" | "channel";
 
 export type ChatMediaKind =
     | "photo"
@@ -48,8 +49,146 @@ export interface ChatRoomProfile {
     readonly engine: ChatEngine;
     readonly roomId: string;
     readonly title: string;
+    readonly roomType?: ChatRoomType;
     readonly handle?: string | null;
     readonly isPublic?: boolean;
+}
+
+export interface ChatBotPermissions {
+    readonly isAdmin: boolean;
+    readonly canManageChat?: boolean;
+    readonly canDeleteMessages?: boolean;
+    readonly canManageVideoChats?: boolean;
+    readonly canRestrictMembers?: boolean;
+    readonly canPromoteMembers?: boolean;
+    readonly canChangeInfo?: boolean;
+    readonly canInviteUsers?: boolean;
+    readonly canPostMessages?: boolean;
+    readonly canEditMessages?: boolean;
+    readonly canPinMessages?: boolean;
+    readonly canManageTopics?: boolean;
+}
+
+export interface ChatDefaultPermissions {
+    readonly canSendMessages?: boolean;
+    readonly canSendAudios?: boolean;
+    readonly canSendDocuments?: boolean;
+    readonly canSendPhotos?: boolean;
+    readonly canSendVideos?: boolean;
+    readonly canSendVideoNotes?: boolean;
+    readonly canSendVoiceNotes?: boolean;
+    readonly canSendPolls?: boolean;
+    readonly canSendOtherMessages?: boolean;
+    readonly canAddWebPagePreviews?: boolean;
+    readonly canChangeInfo?: boolean;
+    readonly canInviteUsers?: boolean;
+    readonly canPinMessages?: boolean;
+    readonly canManageTopics?: boolean;
+}
+
+export interface ChatRoomDetails {
+    readonly roomType?: ChatRoomType;
+    readonly title?: string;
+    readonly handle?: string | null;
+    readonly description?: string | null;
+    readonly linkedRoomId?: string | null;
+    readonly isForum?: boolean;
+    readonly slowModeDelaySec?: number | null;
+    readonly memberCount?: number | null;
+    readonly defaultPermissions?: ChatDefaultPermissions | null;
+    readonly botPermissions?: ChatBotPermissions | null;
+}
+
+export type ChatMemberStatus =
+    | "creator"
+    | "administrator"
+    | "member"
+    | "restricted"
+    | "left"
+    | "kicked";
+
+export interface ChatMemberDetails {
+    readonly user: ChatParticipant;
+    readonly status: ChatMemberStatus;
+    readonly customTitle?: string | null;
+    readonly isAnonymous?: boolean;
+    readonly untilDateSec?: number | null;
+    readonly adminRights?: Omit<ChatBotPermissions, "isAdmin"> | null;
+    readonly memberPermissions?: ChatDefaultPermissions | null;
+}
+
+export interface ChatInviteLink {
+    readonly inviteLink: string;
+    readonly name?: string | null;
+    readonly expireDateSec?: number | null;
+    readonly memberLimit?: number | null;
+    readonly createsJoinRequest?: boolean;
+    readonly pendingJoinRequestCount?: number | null;
+    readonly isPrimary?: boolean;
+    readonly isRevoked?: boolean;
+}
+
+export interface ChatPollResult {
+    readonly messageId: string | null;
+    readonly pollId?: string | null;
+}
+
+export interface ChatStoppedPoll {
+    readonly question: string;
+    readonly totalVoterCount: number;
+    readonly isClosed: boolean;
+    readonly options: readonly { readonly text: string; readonly voterCount: number }[];
+}
+
+export interface ChatSendMediaOptions {
+    readonly kind: "photo" | "document" | "audio" | "video";
+    readonly media: string;
+    readonly caption?: string;
+    readonly format?: "plain" | "markdown";
+    readonly threadId?: string;
+    readonly replyToMessageId?: string;
+}
+
+export interface ChatSendPollOptions {
+    readonly question: string;
+    readonly options: readonly string[];
+    readonly isAnonymous?: boolean;
+    readonly allowsMultipleAnswers?: boolean;
+    readonly type?: "regular" | "quiz";
+    readonly correctOptionId?: number;
+    readonly explanation?: string;
+    readonly threadId?: string;
+    readonly replyToMessageId?: string;
+}
+
+export interface ChatCopyMessageOptions {
+    readonly threadId?: string;
+    readonly replyToMessageId?: string;
+    readonly caption?: string;
+    readonly format?: "plain" | "markdown";
+}
+
+export interface ChatInviteLinkOptions {
+    readonly name?: string;
+    readonly expireDateSec?: number;
+    readonly memberLimit?: number;
+    readonly createsJoinRequest?: boolean;
+}
+
+export interface ChatPromoteMemberOptions {
+    readonly isAnonymous?: boolean;
+    readonly canManageChat?: boolean;
+    readonly canDeleteMessages?: boolean;
+    readonly canManageVideoChats?: boolean;
+    readonly canRestrictMembers?: boolean;
+    readonly canPromoteMembers?: boolean;
+    readonly canChangeInfo?: boolean;
+    readonly canInviteUsers?: boolean;
+    readonly canPostMessages?: boolean;
+    readonly canEditMessages?: boolean;
+    readonly canPinMessages?: boolean;
+    readonly canManageTopics?: boolean;
+    readonly customTitle?: string;
 }
 
 export interface ChatMediaItem {
@@ -168,6 +307,7 @@ export type ChatInboundEvent =
           readonly actor: ChatParticipant | null;
           readonly botRole?: ChatMemberRole;
           readonly previousBotRole?: ChatMemberRole | null;
+          readonly botPermissions?: ChatBotPermissions;
       }
     | {
           readonly kind: "bot_room_left";
@@ -210,6 +350,16 @@ export type ChatInboundEvent =
           readonly promptText: string;
           readonly media?: readonly ChatMediaItem[];
           readonly replyToMedia?: readonly ChatMediaItem[];
+          readonly edited?: boolean;
+          readonly isAutomaticForward?: boolean;
+      }
+    | {
+          readonly kind: "join_request";
+          readonly room: ChatRoomProfile;
+          readonly applicant: ChatParticipant;
+          readonly dateSec: number;
+          readonly bio?: string | null;
+          readonly inviteLinkName?: string | null;
       }
     | {
           readonly kind: "direct_message";
@@ -299,6 +449,77 @@ export interface ChatAdapter {
     ): Promise<void>;
     deleteMessage?(roomId: string, messageId: string): Promise<void>;
     deleteMessages?(roomId: string, messageIds: readonly string[]): Promise<void>;
+    copyMessage?(
+        toRoomId: string,
+        fromRoomId: string,
+        messageId: string,
+        options?: ChatCopyMessageOptions,
+    ): Promise<string | null>;
+    forwardMessage?(
+        toRoomId: string,
+        fromRoomId: string,
+        messageId: string,
+        options?: { readonly threadId?: string },
+    ): Promise<string | null>;
+    sendMedia?(roomId: string, options: ChatSendMediaOptions): Promise<string | null>;
+    sendPoll?(roomId: string, options: ChatSendPollOptions): Promise<ChatPollResult>;
+    stopPoll?(roomId: string, messageId: string): Promise<ChatStoppedPoll | null>;
+    pinMessage?(
+        roomId: string,
+        messageId: string,
+        options?: { readonly disableNotification?: boolean },
+    ): Promise<void>;
+    unpinMessage?(roomId: string, messageId?: string): Promise<void>;
+    getRoomDetails?(roomId: string): Promise<ChatRoomDetails | null>;
+    invalidateRoomCache?(roomId: string): void;
+    supportsToolAction?(action: string): boolean;
+    setRoomTitle?(roomId: string, title: string): Promise<void>;
+    setRoomDescription?(roomId: string, description: string): Promise<void>;
+    setRoomPermissions?(roomId: string, permissions: ChatDefaultPermissions): Promise<void>;
+    createTopic?(
+        roomId: string,
+        name: string,
+        options?: { readonly iconColor?: number; readonly iconCustomEmojiId?: string },
+    ): Promise<{ readonly threadId: string; readonly name: string }>;
+    editTopic?(
+        roomId: string,
+        threadId: string,
+        options: { readonly name?: string; readonly iconCustomEmojiId?: string },
+    ): Promise<void>;
+    closeTopic?(roomId: string, threadId: string): Promise<void>;
+    reopenTopic?(roomId: string, threadId: string): Promise<void>;
+    deleteTopic?(roomId: string, threadId: string): Promise<void>;
+    createInviteLink?(roomId: string, options?: ChatInviteLinkOptions): Promise<ChatInviteLink>;
+    editInviteLink?(
+        roomId: string,
+        inviteLink: string,
+        options?: ChatInviteLinkOptions,
+    ): Promise<ChatInviteLink>;
+    revokeInviteLink?(roomId: string, inviteLink: string): Promise<ChatInviteLink>;
+    getMember?(roomId: string, userId: string): Promise<ChatMemberDetails | null>;
+    restrictMember?(
+        roomId: string,
+        userId: string,
+        permissions: ChatDefaultPermissions,
+        options?: { readonly untilDateSec?: number },
+    ): Promise<void>;
+    banMember?(
+        roomId: string,
+        userId: string,
+        options?: { readonly untilDateSec?: number; readonly revokeMessages?: boolean },
+    ): Promise<void>;
+    unbanMember?(
+        roomId: string,
+        userId: string,
+        options?: { readonly onlyIfBanned?: boolean },
+    ): Promise<void>;
+    approveJoinRequest?(roomId: string, userId: string): Promise<void>;
+    declineJoinRequest?(roomId: string, userId: string): Promise<void>;
+    promoteMember?(
+        roomId: string,
+        userId: string,
+        options: ChatPromoteMemberOptions,
+    ): Promise<void>;
     downloadMedia?(mediaRef: string, options?: ChatDownloadOptions): Promise<ChatDownloadedMedia>;
     registerCommands?(commands: readonly ChatCommand[], scope?: ChatCommandScope): Promise<void>;
     isValidMessageId?(messageId: string): boolean;

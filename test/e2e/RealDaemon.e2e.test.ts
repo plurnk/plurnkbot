@@ -68,6 +68,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
             PLURNKBOT_MCP_ALIAS: "plurnkbot",
             PLURNKBOT_GROUP_PROPOSALS: "review",
             PLURNKBOT_TYPING_INITIAL_DELAY_MS: "0",
+            PLURNKBOT_DELETE_BATCH_MS: "0",
             PLURNKBOT_WAKE_DEBOUNCE_MS: "40",
             PLURNKBOT_STREAM_BATCH_MS: "100",
             PLURNKBOT_DB_PATH: ":memory:",
@@ -728,6 +729,278 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
                 },
             ],
         ]);
+
+        // ------------------------------------------------------------------
+        // Scenario 7: Dynamic tools/list + live my_chat_member MCP catalog refresh
+        //             + 🔓 Always (allow_always) standing approval + broadcast channel DM notice
+        // ------------------------------------------------------------------
+        // First read mcp:///plurnkbot.md BEFORE promotion (bot is a regular non-admin member):
+        // must advertise send_message/react/room_info and MUST NOT advertise delete_message or promote_member!
+        let catalogBeforePromote = "";
+        scriptedTurns.push(
+            () => ({
+                toolCalls: [
+                    {
+                        server: "plurnk",
+                        tool: "read",
+                        arguments: { path: "mcp:///plurnkbot.md" },
+                    },
+                ],
+            }),
+            ({ text }) => {
+                catalogBeforePromote = text;
+                return {
+                    toolCalls: [
+                        {
+                            server: "plurnk",
+                            tool: "done",
+                            arguments: { text: "Checked non-admin catalog." },
+                        },
+                    ],
+                };
+            },
+        );
+        fakeTg.pushUpdate({
+            message: {
+                message_id: 89,
+                from: alice,
+                chat: groupChat,
+                date: Math.floor(Date.now() / 1000),
+                text: "@plurnkbot check non-admin tools",
+                entities: [{ type: "mention", offset: 0, length: 10 }],
+            },
+        });
+        await waitFor(
+            () =>
+                fakeTg.sentMessages.some(
+                    (m) =>
+                        m.chatId === String(groupChatId) &&
+                        m.text.includes("Checked non-admin catalog."),
+                ),
+            "Scenario 7 pre-promotion catalog read",
+        );
+        assert.ok(
+            catalogBeforePromote.includes("send_message") &&
+                !catalogBeforePromote.includes("delete_message") &&
+                !catalogBeforePromote.includes("promote_member"),
+            `non-admin room mcp:///plurnkbot.md must omit delete_message & promote_member, got:\n${catalogBeforePromote.slice(-1200)}`,
+        );
+
+        // Promote @plurnkbot in groupChat with ONLY can_delete_messages: true -> triggers workspace.mcp.{disable,enable}
+        fakeTg.botAdminRights.set(String(groupChatId), { can_delete_messages: true });
+        fakeTg.pushUpdate({
+            my_chat_member: {
+                chat: groupChat,
+                from: alice,
+                date: Math.floor(Date.now() / 1000),
+                old_chat_member: {
+                    status: "member",
+                    user: { id: fakeTg.botId, is_bot: true, first_name: "Plurnkbot", username: "plurnkbot" },
+                },
+                new_chat_member: {
+                    status: "administrator",
+                    user: { id: fakeTg.botId, is_bot: true, first_name: "Plurnkbot", username: "plurnkbot" },
+                    can_delete_messages: true,
+                },
+            },
+        });
+        await new Promise((r) => setTimeout(r, 400));
+
+        // First delete_message call: read refreshed mcp:///plurnkbot.md AND invoke gated delete_message!
+        const dmCountBeforeAllowAlways = fakeTg.sentMessages.filter((m) => m.chatId === "1001").length;
+        let catalogAfterPromote = "";
+        let deleteReceiptText = "";
+        scriptedTurns.push(
+            () => ({
+                toolCalls: [
+                    {
+                        server: "plurnk",
+                        tool: "read",
+                        arguments: { path: "mcp:///plurnkbot.md" },
+                    },
+                ],
+            }),
+            ({ text }) => {
+                catalogAfterPromote = text;
+                return {
+                    toolCalls: [
+                        {
+                            server: "plurnkbot",
+                            tool: "delete_message",
+                            arguments: { messageId: "10" },
+                        },
+                    ],
+                };
+            },
+            ({ text }) => {
+                deleteReceiptText = text;
+                return {
+                    toolCalls: [
+                        {
+                            server: "plurnk",
+                            tool: "done",
+                            arguments: { text: "Deleted message #10." },
+                        },
+                    ],
+                };
+            },
+        );
+        fakeTg.pushUpdate({
+            message: {
+                message_id: 90,
+                from: alice,
+                chat: groupChat,
+                date: Math.floor(Date.now() / 1000),
+                text: "@plurnkbot delete message 10",
+                entities: [{ type: "mention", offset: 0, length: 10 }],
+            },
+        });
+        await waitFor(
+            () =>
+                fakeTg.sentMessages
+                    .slice(dmCountBeforeAllowAlways)
+                    .some(
+                        (m) =>
+                            m.chatId === "1001" &&
+                            m.inlineKeyboard !== null &&
+                            m.inlineKeyboard[0].some((b) => b.callback_data?.startsWith("prop:aa:")),
+                    ),
+            "DM proposal card with 🔓 Always button",
+        );
+        const allowAlwaysCard = fakeTg.sentMessages
+            .slice(dmCountBeforeAllowAlways)
+            .find(
+                (m) =>
+                    m.chatId === "1001" &&
+                    m.inlineKeyboard !== null &&
+                    m.inlineKeyboard[0].some((b) => b.callback_data?.startsWith("prop:aa:")),
+            )!;
+        const allowAlwaysBtn = allowAlwaysCard.inlineKeyboard![0].find((b) =>
+            b.callback_data?.startsWith("prop:aa:"),
+        )!;
+        fakeTg.pushUpdate({
+            callback_query: {
+                id: "cb_allow_always_1",
+                from: alice,
+                message: {
+                    message_id: allowAlwaysCard.messageId,
+                    chat: { id: 1001, type: "private" },
+                },
+                data: allowAlwaysBtn.callback_data!,
+            },
+        });
+        await waitFor(
+            () =>
+                fakeTg.sentMessages.some(
+                    (m) => m.chatId === String(groupChatId) && m.text.includes("Deleted message #10."),
+                ),
+            "Scenario 7 first delete_message completion",
+        );
+        assert.ok(
+            catalogAfterPromote.includes("delete_message") &&
+                !catalogAfterPromote.includes("promote_member"),
+            `promoted room mcp:///plurnkbot.md must include delete_message and omit promote_member, got:\n${catalogAfterPromote.slice(-1200)}`,
+        );
+        assert.match(
+            deleteReceiptText,
+            /"messageId":\s*"10"/u,
+            `expected approved delete_message receipt, got:\n${deleteReceiptText.slice(-800)}`,
+        );
+        assert.ok(
+            fakeTg.deletedMessages.some(
+                (d) => d.chatId === String(groupChatId) && d.messageIds.includes(10),
+            ),
+        );
+
+        // Second delete_message call: standing allow_always rule on real plurnk-service auto-accepts under review!
+        const dmCountBeforeAutoDelete = fakeTg.sentMessages.filter((m) => m.chatId === "1001").length;
+        scriptedTurns.push(
+            () => ({
+                toolCalls: [
+                    {
+                        server: "plurnkbot",
+                        tool: "delete_message",
+                        arguments: { messageId: "11" },
+                    },
+                ],
+            }),
+            () => ({
+                toolCalls: [
+                    {
+                        server: "plurnk",
+                        tool: "done",
+                        arguments: { text: "Deleted message #11 autonomously." },
+                    },
+                ],
+            }),
+        );
+        fakeTg.pushUpdate({
+            message: {
+                message_id: 91,
+                from: alice,
+                chat: groupChat,
+                date: Math.floor(Date.now() / 1000),
+                text: "@plurnkbot delete message 11 too",
+                entities: [{ type: "mention", offset: 0, length: 10 }],
+            },
+        });
+        await waitFor(
+            () =>
+                fakeTg.sentMessages.some(
+                    (m) =>
+                        m.chatId === String(groupChatId) &&
+                        m.text.includes("Deleted message #11 autonomously."),
+                ),
+            "Scenario 7 autonomous second delete_message completion",
+        );
+        assert.equal(
+            fakeTg.sentMessages.filter((m) => m.chatId === "1001").length,
+            dmCountBeforeAutoDelete,
+            "standing allow_always rule must execute under PLURNKBOT_GROUP_PROPOSALS=review without sending another DM proposal card",
+        );
+        assert.ok(
+            fakeTg.deletedMessages.some(
+                (d) => d.chatId === String(groupChatId) && d.messageIds.includes(11),
+            ),
+        );
+
+        // Private broadcast channel: linking sends confirmation to Alice's DM (never to channel subscribers)
+        const channelId = -100888999;
+        fakeTg.chatTypes.set(String(channelId), "channel");
+        fakeTg.roles.set(`${channelId}:1001`, "creator");
+        fakeTg.botAdminRights.set(String(channelId), {
+            can_post_messages: true,
+            can_edit_messages: true,
+        });
+        fakeTg.pushUpdate({
+            my_chat_member: {
+                chat: { id: channelId, type: "channel", title: "Release Feed" },
+                from: alice,
+                date: Math.floor(Date.now() / 1000),
+                old_chat_member: {
+                    status: "left",
+                    user: { id: fakeTg.botId, is_bot: true, first_name: "Plurnkbot", username: "plurnkbot" },
+                },
+                new_chat_member: {
+                    status: "administrator",
+                    user: { id: fakeTg.botId, is_bot: true, first_name: "Plurnkbot", username: "plurnkbot" },
+                    can_post_messages: true,
+                    can_edit_messages: true,
+                },
+            },
+        });
+        await waitFor(
+            () =>
+                fakeTg.sentMessages.some(
+                    (m) => m.chatId === "1001" && m.text.includes('Broadcast channel "Release Feed"'),
+                ),
+            "broadcast channel DM link confirmation",
+        );
+        assert.equal(
+            fakeTg.sentMessages.filter((m) => m.chatId === String(channelId)).length,
+            0,
+            "broadcast channel linking must never spam channel subscribers",
+        );
 
         // Verify passive ACP + passive /notifications + passive ACP service.storage.status leave daemon quiescent
         const quiescenceDeadline = Date.now() + 5_000;

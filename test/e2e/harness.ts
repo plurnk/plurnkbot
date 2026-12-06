@@ -470,7 +470,10 @@ export interface FakeTelegramServer {
     readonly chatActions: Array<{ chatId: string; action: string; threadId: number | null }>;
     readonly callbackAnswers: FakeTelegramCallbackAnswer[];
     readonly downloadedFiles: string[];
+    readonly deletedMessages: Array<{ readonly chatId: string; readonly messageIds: readonly number[] }>;
     readonly roles: Map<string, string>;
+    readonly botAdminRights: Map<string, Record<string, boolean>>;
+    readonly chatTypes: Map<string, string>;
     readonly files: Map<string, { readonly filePath: string; readonly bytes: Buffer }>;
     pushUpdate(update: Record<string, unknown>): void;
     close(): Promise<void>;
@@ -498,7 +501,10 @@ export async function startFakeTelegramServer(
     const chatActions: Array<{ chatId: string; action: string; threadId: number | null }> = [];
     const callbackAnswers: FakeTelegramCallbackAnswer[] = [];
     const downloadedFiles: string[] = [];
+    const deletedMessages: Array<{ readonly chatId: string; readonly messageIds: readonly number[] }> = [];
     const roles = new Map<string, string>();
+    const botAdminRights = new Map<string, Record<string, boolean>>();
+    const chatTypes = new Map<string, string>();
     const files = new Map<string, { readonly filePath: string; readonly bytes: Buffer }>();
     const pendingUpdates: Array<Record<string, unknown>> = [];
     const updateWaiters = new Set<() => void>();
@@ -593,14 +599,69 @@ export async function startFakeTelegramServer(
                 }
                 return;
             }
+            if (method === "getChat") {
+                const chatId = String(body.chat_id ?? "");
+                const numId = Number(chatId);
+                sendOk(res, {
+                    id: numId,
+                    type: chatTypes.get(chatId) ?? (numId < 0 ? "supergroup" : "private"),
+                    title: `Chat ${chatId}`,
+                });
+                return;
+            }
+            if (method === "getChatMemberCount") {
+                sendOk(res, 12);
+                return;
+            }
+            if (method === "getChatAdministrators") {
+                const chatId = String(body.chat_id ?? "");
+                const out: Array<Record<string, unknown>> = [];
+                for (const [key, role] of roles.entries()) {
+                    if (key.startsWith(`${chatId}:`) && (role === "creator" || role === "administrator")) {
+                        const uid = Number(key.slice(chatId.length + 1));
+                        out.push({
+                            status: role,
+                            user: { id: uid, is_bot: uid === botId, first_name: `User${uid}` },
+                        });
+                    }
+                }
+                sendOk(res, out);
+                return;
+            }
             if (method === "getChatMember") {
                 const chatId = String(body.chat_id ?? "");
                 const userId = String(body.user_id ?? "");
+                if (Number(userId) === botId && botAdminRights.has(chatId)) {
+                    sendOk(res, {
+                        status: "administrator",
+                        user: { id: botId, is_bot: true, first_name: "Plurnkbot" },
+                        ...botAdminRights.get(chatId)!,
+                    });
+                    return;
+                }
                 const status = roles.get(`${chatId}:${userId}`) ?? "member";
                 sendOk(res, {
                     status,
                     user: { id: Number(userId), is_bot: Number(userId) === botId, first_name: "User" },
                 });
+                return;
+            }
+            if (method === "deleteMessage") {
+                deletedMessages.push({
+                    chatId: String(body.chat_id ?? ""),
+                    messageIds: [Number(body.message_id ?? 0)],
+                });
+                sendOk(res, true);
+                return;
+            }
+            if (method === "deleteMessages") {
+                deletedMessages.push({
+                    chatId: String(body.chat_id ?? ""),
+                    messageIds: Array.isArray(body.message_ids)
+                        ? (body.message_ids as number[]).map(Number)
+                        : [],
+                });
+                sendOk(res, true);
                 return;
             }
             if (method === "sendChatAction") {
@@ -734,7 +795,10 @@ export async function startFakeTelegramServer(
         chatActions,
         callbackAnswers,
         downloadedFiles,
+        deletedMessages,
         roles,
+        botAdminRights,
+        chatTypes,
         files,
         pushUpdate(update: Record<string, unknown>): void {
             const withId =

@@ -21,6 +21,9 @@ export interface ChatTranscriptMessage {
     readonly sender: ChatParticipant;
     readonly text: string;
     readonly media?: readonly TranscriptMediaEntry[];
+    readonly edited?: boolean;
+    readonly autoForward?: boolean;
+    readonly event?: "join_request";
 }
 
 export interface TranscriptRecord {
@@ -31,6 +34,9 @@ export interface TranscriptRecord {
     readonly name: string;
     readonly bot?: true;
     readonly replyTo?: string;
+    readonly edited?: true;
+    readonly autoForward?: true;
+    readonly event?: "join_request";
     readonly text: string;
     readonly media?: readonly TranscriptMediaEntry[];
 }
@@ -65,6 +71,9 @@ export function buildTranscriptRecord(entry: ChatTranscriptMessage): TranscriptR
         name: entry.sender.displayName,
         ...(entry.sender.isBot ? { bot: true as const } : {}),
         ...(replyTo !== undefined ? { replyTo } : {}),
+        ...(entry.edited === true ? { edited: true as const } : {}),
+        ...(entry.autoForward === true ? { autoForward: true as const } : {}),
+        ...(entry.event !== undefined ? { event: entry.event } : {}),
         text: entry.text.trim(),
         ...(media !== undefined ? { media } : {}),
     };

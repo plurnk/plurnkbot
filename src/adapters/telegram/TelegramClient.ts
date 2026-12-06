@@ -9,7 +9,23 @@ import {
     mimetypeForExtension,
     stripMimetypeParameters,
 } from "@plurnk/plurnk-contracts";
-import { DEFAULT_MAX_MEDIA_BYTES } from "../../chat/ChatAdapter.ts";
+import {
+    DEFAULT_MAX_MEDIA_BYTES,
+    type ChatBotPermissions,
+    type ChatCopyMessageOptions,
+    type ChatDefaultPermissions,
+    type ChatInviteLink,
+    type ChatInviteLinkOptions,
+    type ChatMemberDetails,
+    type ChatMemberStatus,
+    type ChatPollResult,
+    type ChatPromoteMemberOptions,
+    type ChatRoomDetails,
+    type ChatRoomType,
+    type ChatSendMediaOptions,
+    type ChatSendPollOptions,
+    type ChatStoppedPoll,
+} from "../../chat/ChatAdapter.ts";
 import HttpError from "../../HttpError.ts";
 import { fitMarkdownForTelegramHtml, markdownToTelegramHtml } from "./TelegramFormatting.ts";
 import TelegramHttp2Pool, { type TelegramHttp2PoolOptions } from "./TelegramHttp2Pool.ts";
@@ -25,8 +41,12 @@ const TELEGRAM_MARKDOWN_CHUNK_LENGTH = 3400;
 
 const TELEGRAM_ALLOWED_UPDATES = Object.freeze([
     "message",
+    "edited_message",
+    "channel_post",
+    "edited_channel_post",
     "my_chat_member",
     "chat_member",
+    "chat_join_request",
     "callback_query",
     "inline_query",
     "chosen_inline_result",
@@ -83,6 +103,7 @@ export interface TelegramParticipant {
 export interface TelegramGroupProfile {
     readonly chatId: string;
     readonly title: string;
+    readonly roomType?: ChatRoomType;
     readonly username?: string | null;
 }
 
@@ -126,6 +147,7 @@ export type TelegramInboundEvent =
           readonly actor: TelegramParticipant | null;
           readonly botRole?: TelegramChatRole;
           readonly previousBotRole?: TelegramChatRole | null;
+          readonly botPermissions?: ChatBotPermissions;
       }
     | {
           readonly kind: "bot_group_left";
@@ -166,6 +188,16 @@ export type TelegramInboundEvent =
           readonly promptText: string;
           readonly media?: readonly TelegramMediaItem[];
           readonly replyToMedia?: readonly TelegramMediaItem[];
+          readonly edited?: boolean;
+          readonly isAutomaticForward?: boolean;
+      }
+    | {
+          readonly kind: "chat_join_request";
+          readonly group: TelegramGroupProfile;
+          readonly applicant: TelegramParticipant;
+          readonly dateSec: number;
+          readonly bio?: string | null;
+          readonly inviteLinkName?: string | null;
       }
     | {
           readonly kind: "direct_message";
@@ -297,6 +329,75 @@ export interface TelegramTransport {
     ): Promise<void>;
     deleteMessage?(chatId: string, messageId: string): Promise<void>;
     deleteMessages?(chatId: string, messageIds: readonly string[]): Promise<void>;
+    copyMessage?(
+        toChatId: string,
+        fromChatId: string,
+        messageId: string,
+        options?: ChatCopyMessageOptions,
+    ): Promise<string | null>;
+    forwardMessage?(
+        toChatId: string,
+        fromChatId: string,
+        messageId: string,
+        options?: { readonly threadId?: string },
+    ): Promise<string | null>;
+    sendMedia?(chatId: string, options: ChatSendMediaOptions): Promise<string | null>;
+    sendPoll?(chatId: string, options: ChatSendPollOptions): Promise<ChatPollResult>;
+    stopPoll?(chatId: string, messageId: string): Promise<ChatStoppedPoll | null>;
+    pinChatMessage?(
+        chatId: string,
+        messageId: string,
+        options?: { readonly disableNotification?: boolean },
+    ): Promise<void>;
+    unpinChatMessage?(chatId: string, messageId?: string): Promise<void>;
+    getRoomDetails?(chatId: string): Promise<ChatRoomDetails>;
+    getChatMemberDetails?(chatId: string, tgid: string): Promise<ChatMemberDetails | null>;
+    setChatTitle?(chatId: string, title: string): Promise<void>;
+    setChatDescription?(chatId: string, description: string): Promise<void>;
+    setChatPermissions?(chatId: string, permissions: ChatDefaultPermissions): Promise<void>;
+    createForumTopic?(
+        chatId: string,
+        name: string,
+        options?: { readonly iconColor?: number; readonly iconCustomEmojiId?: string },
+    ): Promise<{ readonly threadId: string; readonly name: string }>;
+    editForumTopic?(
+        chatId: string,
+        threadId: number,
+        options: { readonly name?: string; readonly iconCustomEmojiId?: string },
+    ): Promise<void>;
+    closeForumTopic?(chatId: string, threadId: number): Promise<void>;
+    reopenForumTopic?(chatId: string, threadId: number): Promise<void>;
+    deleteForumTopic?(chatId: string, threadId: number): Promise<void>;
+    createChatInviteLink?(chatId: string, options?: ChatInviteLinkOptions): Promise<ChatInviteLink>;
+    editChatInviteLink?(
+        chatId: string,
+        inviteLink: string,
+        options?: ChatInviteLinkOptions,
+    ): Promise<ChatInviteLink>;
+    revokeChatInviteLink?(chatId: string, inviteLink: string): Promise<ChatInviteLink>;
+    restrictChatMember?(
+        chatId: string,
+        userId: string,
+        permissions: ChatDefaultPermissions,
+        options?: { readonly untilDateSec?: number },
+    ): Promise<void>;
+    banChatMember?(
+        chatId: string,
+        userId: string,
+        options?: { readonly untilDateSec?: number; readonly revokeMessages?: boolean },
+    ): Promise<void>;
+    unbanChatMember?(
+        chatId: string,
+        userId: string,
+        options?: { readonly onlyIfBanned?: boolean },
+    ): Promise<void>;
+    approveChatJoinRequest?(chatId: string, userId: string): Promise<void>;
+    declineChatJoinRequest?(chatId: string, userId: string): Promise<void>;
+    promoteChatMember?(
+        chatId: string,
+        userId: string,
+        options: ChatPromoteMemberOptions,
+    ): Promise<void>;
     downloadFile?(
         fileId: string,
         options?: TelegramDownloadOptions,
@@ -312,6 +413,7 @@ export interface TelegramClientOptions {
     readonly apiOrigin: string;
     readonly botToken: string;
     readonly botHandle: string;
+    readonly botUserId?: string;
     readonly publicOrigin?: string | null;
     readonly fetchImpl?: typeof globalThis.fetch;
     readonly http2?: boolean;
@@ -329,11 +431,33 @@ interface TelegramUserWire {
     readonly can_read_all_group_messages?: unknown;
 }
 
+interface TelegramChatPermissionsWire {
+    readonly can_send_messages?: unknown;
+    readonly can_send_audios?: unknown;
+    readonly can_send_documents?: unknown;
+    readonly can_send_photos?: unknown;
+    readonly can_send_videos?: unknown;
+    readonly can_send_video_notes?: unknown;
+    readonly can_send_voice_notes?: unknown;
+    readonly can_send_polls?: unknown;
+    readonly can_send_other_messages?: unknown;
+    readonly can_add_web_page_previews?: unknown;
+    readonly can_change_info?: unknown;
+    readonly can_invite_users?: unknown;
+    readonly can_pin_messages?: unknown;
+    readonly can_manage_topics?: unknown;
+}
+
 interface TelegramChatWire {
     readonly id?: unknown;
     readonly type?: unknown;
     readonly title?: unknown;
     readonly username?: unknown;
+    readonly description?: unknown;
+    readonly linked_chat_id?: unknown;
+    readonly is_forum?: unknown;
+    readonly slow_mode_delay?: unknown;
+    readonly permissions?: TelegramChatPermissionsWire;
 }
 
 interface TelegramEntityWire {
@@ -342,10 +466,20 @@ interface TelegramEntityWire {
     readonly length?: unknown;
 }
 
-interface TelegramChatMemberWire {
+interface TelegramChatMemberWire extends TelegramChatPermissionsWire {
     readonly status?: unknown;
     readonly is_member?: unknown;
     readonly user?: TelegramUserWire;
+    readonly is_anonymous?: unknown;
+    readonly custom_title?: unknown;
+    readonly until_date?: unknown;
+    readonly can_manage_chat?: unknown;
+    readonly can_delete_messages?: unknown;
+    readonly can_manage_video_chats?: unknown;
+    readonly can_restrict_members?: unknown;
+    readonly can_promote_members?: unknown;
+    readonly can_post_messages?: unknown;
+    readonly can_edit_messages?: unknown;
 }
 
 interface TelegramChatMemberUpdatedWire {
@@ -422,6 +556,8 @@ interface TelegramMediaBearingWire {
 interface TelegramReplyWire extends TelegramMediaBearingWire {
     readonly message_id?: unknown;
     readonly from?: TelegramUserWire;
+    readonly sender_chat?: TelegramChatWire;
+    readonly author_signature?: unknown;
     readonly forum_topic_created?: TelegramForumTopicWire;
 }
 
@@ -430,7 +566,11 @@ interface TelegramMessageWire extends TelegramMediaBearingWire {
     readonly message_thread_id?: unknown;
     readonly is_topic_message?: unknown;
     readonly date?: unknown;
+    readonly edit_date?: unknown;
     readonly from?: TelegramUserWire;
+    readonly sender_chat?: TelegramChatWire;
+    readonly author_signature?: unknown;
+    readonly is_automatic_forward?: unknown;
     readonly chat?: TelegramChatWire;
     readonly text?: unknown;
     readonly entities?: unknown;
@@ -467,11 +607,48 @@ interface TelegramChosenInlineResultWire {
     readonly query?: unknown;
 }
 
+interface TelegramInviteLinkWire {
+    readonly invite_link?: unknown;
+    readonly name?: unknown;
+    readonly expire_date?: unknown;
+    readonly member_limit?: unknown;
+    readonly creates_join_request?: unknown;
+    readonly pending_join_request_count?: unknown;
+    readonly is_primary?: unknown;
+    readonly is_revoked?: unknown;
+}
+
+interface TelegramChatJoinRequestWire {
+    readonly chat?: TelegramChatWire;
+    readonly from?: TelegramUserWire;
+    readonly user_chat_id?: unknown;
+    readonly date?: unknown;
+    readonly bio?: unknown;
+    readonly invite_link?: TelegramInviteLinkWire;
+}
+
+interface TelegramPollOptionWire {
+    readonly text?: unknown;
+    readonly voter_count?: unknown;
+}
+
+interface TelegramPollWire {
+    readonly id?: unknown;
+    readonly question?: unknown;
+    readonly options?: readonly TelegramPollOptionWire[];
+    readonly total_voter_count?: unknown;
+    readonly is_closed?: unknown;
+}
+
 interface TelegramUpdateWire {
     readonly update_id?: unknown;
     readonly message?: TelegramMessageWire;
+    readonly edited_message?: TelegramMessageWire;
+    readonly channel_post?: TelegramMessageWire;
+    readonly edited_channel_post?: TelegramMessageWire;
     readonly my_chat_member?: TelegramChatMemberUpdatedWire;
     readonly chat_member?: TelegramChatMemberUpdatedWire;
+    readonly chat_join_request?: TelegramChatJoinRequestWire;
     readonly callback_query?: TelegramCallbackQueryWire;
     readonly inline_query?: TelegramInlineQueryWire;
     readonly chosen_inline_result?: TelegramChosenInlineResultWire;
@@ -494,31 +671,67 @@ const GLOBAL_PACED_TELEGRAM_METHODS = new Set([
     "editMessageText",
     "deleteMessage",
     "deleteMessages",
+    "copyMessage",
+    "forwardMessage",
+    "sendPhoto",
+    "sendDocument",
+    "sendAudio",
+    "sendVideo",
+    "sendPoll",
+    "stopPoll",
+    "pinChatMessage",
+    "unpinChatMessage",
     "sendChatAction",
     "setMessageReaction",
     "answerCallbackQuery",
     "answerInlineQuery",
+    "setChatTitle",
+    "setChatDescription",
+    "setChatPermissions",
+    "createForumTopic",
+    "editForumTopic",
+    "closeForumTopic",
+    "reopenForumTopic",
+    "deleteForumTopic",
+    "createChatInviteLink",
+    "editChatInviteLink",
+    "revokeChatInviteLink",
     "restrictChatMember",
     "banChatMember",
     "unbanChatMember",
     "approveChatJoinRequest",
     "declineChatJoinRequest",
     "promoteChatMember",
+    "setChatAdministratorCustomTitle",
 ]);
 
-const CHAT_PACED_TELEGRAM_METHODS = new Set(["sendMessage", "editMessageText"]);
+const CHAT_PACED_TELEGRAM_METHODS = new Set([
+    "sendMessage",
+    "editMessageText",
+    "copyMessage",
+    "forwardMessage",
+    "sendPhoto",
+    "sendDocument",
+    "sendAudio",
+    "sendVideo",
+    "sendPoll",
+]);
 
 const P0_TELEGRAM_METHODS = new Set([
     "answerCallbackQuery",
     "answerInlineQuery",
     "deleteMessage",
     "deleteMessages",
+    "setChatPermissions",
+    "deleteForumTopic",
+    "revokeChatInviteLink",
     "restrictChatMember",
     "banChatMember",
     "unbanChatMember",
     "approveChatJoinRequest",
     "declineChatJoinRequest",
     "promoteChatMember",
+    "setChatAdministratorCustomTitle",
 ]);
 
 const P2_TELEGRAM_METHODS = new Set(["sendChatAction"]);
@@ -803,16 +1016,238 @@ function parseGroup(chat: TelegramChatWire | undefined): TelegramGroupProfile | 
     if (!chat || !isSafeInt(chat.id)) {
         return null;
     }
-    if (chat.type !== "group" && chat.type !== "supergroup") {
+    if (chat.type !== "group" && chat.type !== "supergroup" && chat.type !== "channel") {
         return null;
     }
     const rawTitle = typeof chat.title === "string" ? chat.title.trim() : "";
-    const title = (rawTitle || `Telegram Group ${chat.id}`).slice(0, 160);
+    const fallbackLabel = chat.type === "channel" ? "Telegram Channel" : "Telegram Group";
+    const title = (rawTitle || `${fallbackLabel} ${chat.id}`).slice(0, 160);
     const username = parseChatUsername(chat);
     return {
         chatId: String(chat.id),
         title,
+        roomType: chat.type,
         ...(username !== null ? { username } : {}),
+    };
+}
+
+function parseSenderChatParticipant(
+    senderChat: TelegramChatWire | undefined,
+    authorSignature?: unknown,
+): TelegramParticipant | null {
+    if (!senderChat || !isSafeInt(senderChat.id)) {
+        return null;
+    }
+    const username = parseChatUsername(senderChat);
+    const rawTitle = typeof senderChat.title === "string" ? senderChat.title.trim() : "";
+    const baseName = rawTitle || username || `Telegram Chat ${senderChat.id}`;
+    const sig = typeof authorSignature === "string" ? authorSignature.trim() : "";
+    const displayName = (sig.length > 0 ? `${baseName} (${sig})` : baseName).slice(0, 128);
+    return {
+        tgid: `chat:${senderChat.id}`,
+        username,
+        displayName,
+        isBot: false,
+    };
+}
+
+function resolveMessageParticipant(
+    from: TelegramUserWire | undefined,
+    senderChat: TelegramChatWire | undefined,
+    fallbackChannelChat: TelegramChatWire | undefined,
+    authorSignature: unknown,
+    isAutomaticForward: boolean,
+): TelegramParticipant | null {
+    const rawFrom = parseParticipant(from);
+    if (senderChat && isSafeInt(senderChat.id)) {
+        const fromLower = rawFrom?.username?.toLowerCase() ?? "";
+        if (
+            rawFrom === null ||
+            isAutomaticForward ||
+            fromLower === "groupanonymousbot" ||
+            fromLower === "channel_bot" ||
+            rawFrom.tgid === "777000"
+        ) {
+            return parseSenderChatParticipant(senderChat, authorSignature);
+        }
+    }
+    if (rawFrom !== null) {
+        return rawFrom;
+    }
+    if (fallbackChannelChat?.type === "channel") {
+        return parseSenderChatParticipant(fallbackChannelChat, authorSignature);
+    }
+    return null;
+}
+
+function parseBotPermissions(member: TelegramChatMemberWire | undefined): ChatBotPermissions | undefined {
+    if (!member || typeof member.status !== "string") {
+        return undefined;
+    }
+    if (member.status === "creator") {
+        return {
+            isAdmin: true,
+            canManageChat: true,
+            canDeleteMessages: true,
+            canManageVideoChats: true,
+            canRestrictMembers: true,
+            canPromoteMembers: true,
+            canChangeInfo: true,
+            canInviteUsers: true,
+            canPostMessages: true,
+            canEditMessages: true,
+            canPinMessages: true,
+            canManageTopics: true,
+        };
+    }
+    if (member.status === "administrator") {
+        return {
+            isAdmin: true,
+            canManageChat: member.can_manage_chat === true,
+            canDeleteMessages: member.can_delete_messages === true,
+            canManageVideoChats: member.can_manage_video_chats === true,
+            canRestrictMembers: member.can_restrict_members === true,
+            canPromoteMembers: member.can_promote_members === true,
+            canChangeInfo: member.can_change_info === true,
+            canInviteUsers: member.can_invite_users === true,
+            canPostMessages: member.can_post_messages === true,
+            canEditMessages: member.can_edit_messages === true,
+            canPinMessages: member.can_pin_messages === true,
+            canManageTopics: member.can_manage_topics === true,
+        };
+    }
+    if (member.status === "member" || (member.status === "restricted" && member.is_member === true)) {
+        return { isAdmin: false };
+    }
+    return undefined;
+}
+
+function parseDefaultPermissions(
+    perms: TelegramChatPermissionsWire | undefined,
+): ChatDefaultPermissions | null {
+    if (!perms || typeof perms !== "object") {
+        return null;
+    }
+    const out: Record<string, boolean> = {};
+    if (typeof perms.can_send_messages === "boolean") out.canSendMessages = perms.can_send_messages;
+    if (typeof perms.can_send_audios === "boolean") out.canSendAudios = perms.can_send_audios;
+    if (typeof perms.can_send_documents === "boolean") out.canSendDocuments = perms.can_send_documents;
+    if (typeof perms.can_send_photos === "boolean") out.canSendPhotos = perms.can_send_photos;
+    if (typeof perms.can_send_videos === "boolean") out.canSendVideos = perms.can_send_videos;
+    if (typeof perms.can_send_video_notes === "boolean") out.canSendVideoNotes = perms.can_send_video_notes;
+    if (typeof perms.can_send_voice_notes === "boolean") out.canSendVoiceNotes = perms.can_send_voice_notes;
+    if (typeof perms.can_send_polls === "boolean") out.canSendPolls = perms.can_send_polls;
+    if (typeof perms.can_send_other_messages === "boolean") {
+        out.canSendOtherMessages = perms.can_send_other_messages;
+    }
+    if (typeof perms.can_add_web_page_previews === "boolean") {
+        out.canAddWebPagePreviews = perms.can_add_web_page_previews;
+    }
+    if (typeof perms.can_change_info === "boolean") out.canChangeInfo = perms.can_change_info;
+    if (typeof perms.can_invite_users === "boolean") out.canInviteUsers = perms.can_invite_users;
+    if (typeof perms.can_pin_messages === "boolean") out.canPinMessages = perms.can_pin_messages;
+    if (typeof perms.can_manage_topics === "boolean") out.canManageTopics = perms.can_manage_topics;
+    return Object.keys(out).length > 0 ? (out as ChatDefaultPermissions) : null;
+}
+
+function serializeDefaultPermissions(perms: ChatDefaultPermissions): Record<string, boolean> {
+    const out: Record<string, boolean> = {};
+    if (perms.canSendMessages !== undefined) out.can_send_messages = perms.canSendMessages;
+    if (perms.canSendAudios !== undefined) out.can_send_audios = perms.canSendAudios;
+    if (perms.canSendDocuments !== undefined) out.can_send_documents = perms.canSendDocuments;
+    if (perms.canSendPhotos !== undefined) out.can_send_photos = perms.canSendPhotos;
+    if (perms.canSendVideos !== undefined) out.can_send_videos = perms.canSendVideos;
+    if (perms.canSendVideoNotes !== undefined) out.can_send_video_notes = perms.canSendVideoNotes;
+    if (perms.canSendVoiceNotes !== undefined) out.can_send_voice_notes = perms.canSendVoiceNotes;
+    if (perms.canSendPolls !== undefined) out.can_send_polls = perms.canSendPolls;
+    if (perms.canSendOtherMessages !== undefined) {
+        out.can_send_other_messages = perms.canSendOtherMessages;
+    }
+    if (perms.canAddWebPagePreviews !== undefined) {
+        out.can_add_web_page_previews = perms.canAddWebPagePreviews;
+    }
+    if (perms.canChangeInfo !== undefined) out.can_change_info = perms.canChangeInfo;
+    if (perms.canInviteUsers !== undefined) out.can_invite_users = perms.canInviteUsers;
+    if (perms.canPinMessages !== undefined) out.can_pin_messages = perms.canPinMessages;
+    if (perms.canManageTopics !== undefined) out.can_manage_topics = perms.canManageTopics;
+    return out;
+}
+
+function parseInviteLink(wire: TelegramInviteLinkWire | undefined): ChatInviteLink {
+    const link = typeof wire?.invite_link === "string" ? wire.invite_link.trim() : "";
+    if (link.length === 0) {
+        throw new Error("Telegram Bot API returned an empty invite_link.");
+    }
+    return {
+        inviteLink: link,
+        name: typeof wire?.name === "string" && wire.name.trim().length > 0 ? wire.name.trim() : null,
+        expireDateSec: isSafeInt(wire?.expire_date) && wire.expire_date > 0 ? wire.expire_date : null,
+        memberLimit: isSafeInt(wire?.member_limit) && wire.member_limit > 0 ? wire.member_limit : null,
+        ...(typeof wire?.creates_join_request === "boolean"
+            ? { createsJoinRequest: wire.creates_join_request }
+            : {}),
+        pendingJoinRequestCount:
+            isSafeInt(wire?.pending_join_request_count) && wire.pending_join_request_count >= 0
+                ? wire.pending_join_request_count
+                : null,
+        ...(typeof wire?.is_primary === "boolean" ? { isPrimary: wire.is_primary } : {}),
+        ...(typeof wire?.is_revoked === "boolean" ? { isRevoked: wire.is_revoked } : {}),
+    };
+}
+
+function parseMemberDetails(member: TelegramChatMemberWire | undefined): ChatMemberDetails | null {
+    if (!member || typeof member.status !== "string") {
+        return null;
+    }
+    const status = member.status;
+    if (
+        status !== "creator" &&
+        status !== "administrator" &&
+        status !== "member" &&
+        status !== "restricted" &&
+        status !== "left" &&
+        status !== "kicked"
+    ) {
+        return null;
+    }
+    const participant = parseParticipant(member.user);
+    if (participant === null) {
+        return null;
+    }
+    const botPerms = parseBotPermissions(member);
+    const adminRights =
+        botPerms !== undefined && botPerms.isAdmin
+            ? {
+                  canManageChat: botPerms.canManageChat,
+                  canDeleteMessages: botPerms.canDeleteMessages,
+                  canManageVideoChats: botPerms.canManageVideoChats,
+                  canRestrictMembers: botPerms.canRestrictMembers,
+                  canPromoteMembers: botPerms.canPromoteMembers,
+                  canChangeInfo: botPerms.canChangeInfo,
+                  canInviteUsers: botPerms.canInviteUsers,
+                  canPostMessages: botPerms.canPostMessages,
+                  canEditMessages: botPerms.canEditMessages,
+                  canPinMessages: botPerms.canPinMessages,
+                  canManageTopics: botPerms.canManageTopics,
+              }
+            : null;
+    return {
+        user: {
+            engine: "telegram",
+            userId: participant.tgid,
+            username: participant.username,
+            displayName: participant.displayName,
+            isBot: participant.isBot,
+        },
+        status: status as ChatMemberStatus,
+        customTitle:
+            typeof member.custom_title === "string" && member.custom_title.trim().length > 0
+                ? member.custom_title.trim()
+                : null,
+        ...(typeof member.is_anonymous === "boolean" ? { isAnonymous: member.is_anonymous } : {}),
+        untilDateSec: isSafeInt(member.until_date) && member.until_date > 0 ? member.until_date : null,
+        adminRights,
+        memberPermissions: status === "restricted" ? parseDefaultPermissions(member) : null,
     };
 }
 
@@ -957,11 +1392,19 @@ export default class TelegramClient implements TelegramTransport {
     readonly #deleteBatchMs: number;
     readonly #deleteBatches = new Map<string, PendingDeleteBatch>();
     readonly #webhookReplyContext = new AsyncLocalStorage<WebhookReplySlot>();
+    #botUserId: string | null;
 
     constructor(options: TelegramClientOptions) {
         this.#apiOrigin = options.apiOrigin.replace(/\/+$/u, "");
         this.#botToken = options.botToken;
         this.#botHandleLower = options.botHandle.toLowerCase();
+        const tokenPrefix = /^([1-9]\d{0,19}):/u.exec(options.botToken);
+        this.#botUserId =
+            options.botUserId !== undefined && /^[1-9]\d{0,19}$/u.test(options.botUserId)
+                ? options.botUserId
+                : tokenPrefix !== null
+                  ? tokenPrefix[1]
+                  : null;
         this.#webhookSecret =
             typeof options.publicOrigin === "string" && options.publicOrigin.length > 0
                 ? deriveTelegramWebhookSecret(options.botToken, options.publicOrigin)
@@ -1101,6 +1544,7 @@ export default class TelegramClient implements TelegramTransport {
         ) {
             throw new Error("Telegram Bot API getMe returned an incomplete bot profile.");
         }
+        this.#botUserId = String(user.id);
         return {
             id: String(user.id),
             username: user.username.trim(),
@@ -1162,12 +1606,14 @@ export default class TelegramClient implements TelegramTransport {
                         update.my_chat_member.old_chat_member !== undefined
                             ? mapMemberRole(update.my_chat_member.old_chat_member)
                             : undefined;
+                    const botPermissions = parseBotPermissions(update.my_chat_member.new_chat_member);
                     events.push({
                         kind: "bot_group_joined",
                         group,
                         actor: actor !== null && !actor.isBot ? actor : null,
                         botRole: nextRole,
                         ...(prevRole !== undefined ? { previousBotRole: prevRole } : {}),
+                        ...(botPermissions !== undefined ? { botPermissions } : {}),
                     });
                 } else {
                     events.push({
@@ -1175,6 +1621,34 @@ export default class TelegramClient implements TelegramTransport {
                         chatId: group.chatId,
                     });
                 }
+            }
+        }
+
+        if (update.chat_join_request) {
+            const jr = update.chat_join_request;
+            const group = parseGroup(jr.chat);
+            const applicant = parseParticipant(jr.from);
+            if (group !== null && applicant !== null && !applicant.isBot) {
+                const dateSec = isSafeInt(jr.date) ? jr.date : Math.floor(Date.now() / 1000);
+                const bio =
+                    typeof jr.bio === "string" && jr.bio.trim().length > 0
+                        ? jr.bio.trim().slice(0, 256)
+                        : null;
+                const rawInviteName =
+                    typeof jr.invite_link?.name === "string" && jr.invite_link.name.trim().length > 0
+                        ? jr.invite_link.name.trim()
+                        : typeof jr.invite_link?.invite_link === "string" &&
+                            jr.invite_link.invite_link.trim().length > 0
+                          ? jr.invite_link.invite_link.trim()
+                          : null;
+                events.push({
+                    kind: "chat_join_request",
+                    group,
+                    applicant,
+                    dateSec,
+                    ...(bio !== null ? { bio } : {}),
+                    ...(rawInviteName !== null ? { inviteLinkName: rawInviteName.slice(0, 128) } : {}),
+                });
             }
         }
 
@@ -1272,9 +1746,25 @@ export default class TelegramClient implements TelegramTransport {
             }
         }
 
+        const messageEnvelopes: Array<{
+            readonly msg: TelegramMessageWire;
+            readonly edited: boolean;
+        }> = [];
         if (update.message) {
-            const msg = update.message;
-            if (msg.chat && isSafeInt(msg.chat.id) && isSafeInt(msg.migrate_to_chat_id)) {
+            messageEnvelopes.push({ msg: update.message, edited: false });
+        }
+        if (update.edited_message) {
+            messageEnvelopes.push({ msg: update.edited_message, edited: true });
+        }
+        if (update.channel_post) {
+            messageEnvelopes.push({ msg: update.channel_post, edited: false });
+        }
+        if (update.edited_channel_post) {
+            messageEnvelopes.push({ msg: update.edited_channel_post, edited: true });
+        }
+
+        for (const { msg, edited } of messageEnvelopes) {
+            if (!edited && msg.chat && isSafeInt(msg.chat.id) && isSafeInt(msg.migrate_to_chat_id)) {
                 events.push({
                     kind: "group_migrated",
                     oldChatId: String(msg.chat.id),
@@ -1283,7 +1773,7 @@ export default class TelegramClient implements TelegramTransport {
                 return events;
             }
 
-            const groupForService = parseGroup(msg.chat);
+            const groupForService = !edited ? parseGroup(msg.chat) : null;
             if (
                 groupForService !== null &&
                 isSafeInt(msg.message_thread_id) &&
@@ -1323,8 +1813,18 @@ export default class TelegramClient implements TelegramTransport {
                 }
             }
 
-            const sender = parseParticipant(msg.from);
-            const dateSec = isSafeInt(msg.date) ? msg.date : Math.floor(Date.now() / 1000);
+            const isAutoForward = msg.is_automatic_forward === true;
+            const sender = resolveMessageParticipant(
+                msg.from,
+                msg.sender_chat,
+                msg.chat,
+                msg.author_signature,
+                isAutoForward,
+            );
+            const effectiveDate = edited && isSafeInt(msg.edit_date) ? msg.edit_date : msg.date;
+            const dateSec = isSafeInt(effectiveDate)
+                ? effectiveDate
+                : Math.floor(Date.now() / 1000);
             if (sender !== null && !sender.isBot && msg.chat && isSafeInt(msg.chat.id)) {
                 const rawText =
                     typeof msg.text === "string"
@@ -1336,7 +1836,11 @@ export default class TelegramClient implements TelegramTransport {
                 const media = extractMessageMedia(msg);
 
                 if (msg.chat.type === "private") {
-                    if ((rawText.trim().length > 0 || media.length > 0) && isSafeInt(msg.message_id)) {
+                    if (
+                        !edited &&
+                        (rawText.trim().length > 0 || media.length > 0) &&
+                        isSafeInt(msg.message_id)
+                    ) {
                         const replyToMessageId = isSafeInt(msg.reply_to_message?.message_id)
                             ? String(msg.reply_to_message.message_id)
                             : null;
@@ -1392,7 +1896,13 @@ export default class TelegramClient implements TelegramTransport {
                         const replyToMessageId = isSafeInt(explicitReply?.message_id)
                             ? String(explicitReply.message_id)
                             : null;
-                        const replyToSender = parseParticipant(replyFrom);
+                        const replyToSender = resolveMessageParticipant(
+                            replyFrom,
+                            explicitReply?.sender_chat,
+                            undefined,
+                            explicitReply?.author_signature,
+                            false,
+                        );
                         const replyToMedia = extractMessageMedia(explicitReply);
 
                         events.push({
@@ -1412,6 +1922,8 @@ export default class TelegramClient implements TelegramTransport {
                             promptText: strippedText,
                             ...(media.length > 0 ? { media } : {}),
                             ...(replyToMedia.length > 0 ? { replyToMedia } : {}),
+                            ...(edited ? { edited: true } : {}),
+                            ...(isAutoForward ? { isAutomaticForward: true } : {}),
                         });
                     }
                 }
@@ -1465,6 +1977,536 @@ export default class TelegramClient implements TelegramTransport {
             }
         }
         return admins;
+    }
+
+    async getChatMemberDetails(chatId: string, tgid: string): Promise<ChatMemberDetails | null> {
+        if (!/^[1-9]\d{0,19}$/u.test(tgid)) {
+            return null;
+        }
+        const userId = Number(tgid);
+        if (!Number.isSafeInteger(userId) || userId <= 0) {
+            return null;
+        }
+        const response = await this.#postRaw<TelegramChatMemberWire>("getChatMember", {
+            chat_id: chatId,
+            user_id: userId,
+        });
+        if (!response.ok) {
+            const lower = response.description.toLowerCase();
+            if (
+                response.status === 400 &&
+                ABSENT_MEMBER_DESCRIPTIONS.some((marker) => lower.includes(marker))
+            ) {
+                return null;
+            }
+            throw new Error(
+                `Telegram Bot API getChatMember failed (HTTP ${response.status}): ${response.description}`,
+            );
+        }
+        return parseMemberDetails(response.result);
+    }
+
+    async getRoomDetails(chatId: string): Promise<ChatRoomDetails> {
+        if (this.#botUserId === null) {
+            await this.getMe().catch(() => undefined);
+        }
+        const chatPromise = this.#callApi<TelegramChatWire>("getChat", { chat_id: chatId });
+        const countPromise = this.#postRaw<number>("getChatMemberCount", { chat_id: chatId });
+        const botMemberPromise =
+            this.#botUserId !== null
+                ? this.#postRaw<TelegramChatMemberWire>("getChatMember", {
+                      chat_id: chatId,
+                      user_id: Number(this.#botUserId),
+                  })
+                : Promise.resolve(null);
+
+        const [chat, countOutcome, botMemberOutcome] = await Promise.all([
+            chatPromise,
+            countPromise,
+            botMemberPromise,
+        ]);
+
+        const roomType: ChatRoomType | undefined =
+            chat.type === "group" || chat.type === "supergroup" || chat.type === "channel"
+                ? chat.type
+                : undefined;
+        const rawTitle = typeof chat.title === "string" ? chat.title.trim() : "";
+        const handle = parseChatUsername(chat);
+        const description =
+            typeof chat.description === "string" && chat.description.trim().length > 0
+                ? chat.description.trim()
+                : null;
+        const linkedRoomId = isSafeInt(chat.linked_chat_id) ? String(chat.linked_chat_id) : null;
+        const memberCount =
+            countOutcome.ok && isSafeInt(countOutcome.result) && countOutcome.result >= 0
+                ? countOutcome.result
+                : null;
+        const botPermissions =
+            botMemberOutcome !== null && botMemberOutcome.ok
+                ? (parseBotPermissions(botMemberOutcome.result) ?? { isAdmin: false })
+                : null;
+
+        return {
+            ...(roomType !== undefined ? { roomType } : {}),
+            ...(rawTitle.length > 0 ? { title: rawTitle } : {}),
+            handle,
+            description,
+            linkedRoomId,
+            ...(typeof chat.is_forum === "boolean" ? { isForum: chat.is_forum } : {}),
+            slowModeDelaySec:
+                isSafeInt(chat.slow_mode_delay) && chat.slow_mode_delay >= 0
+                    ? chat.slow_mode_delay
+                    : null,
+            memberCount,
+            defaultPermissions: parseDefaultPermissions(chat.permissions),
+            botPermissions,
+        };
+    }
+
+    #requirePositiveNumericId(raw: string, label: string): number {
+        const trimmed = raw.trim();
+        if (!/^[1-9]\d{0,19}$/u.test(trimmed)) {
+            throw new HttpError(400, "invalid-params", "Bad Request", `Invalid Telegram ${label}.`);
+        }
+        const parsed = Number(trimmed);
+        if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+            throw new HttpError(400, "invalid-params", "Bad Request", `Invalid Telegram ${label}.`);
+        }
+        return parsed;
+    }
+
+    async copyMessage(
+        toChatId: string,
+        fromChatId: string,
+        messageId: string,
+        options?: ChatCopyMessageOptions,
+    ): Promise<string | null> {
+        const numericId = this.#requirePositiveNumericId(messageId, "messageId");
+        const threadId =
+            options?.threadId !== undefined ? this.#requirePositiveNumericId(options.threadId, "threadId") : null;
+        const replyId =
+            options?.replyToMessageId !== undefined
+                ? this.#requirePositiveNumericId(options.replyToMessageId, "replyToMessageId")
+                : null;
+        const body: Record<string, unknown> = {
+            chat_id: toChatId,
+            from_chat_id: fromChatId,
+            message_id: numericId,
+            ...(threadId !== null ? { message_thread_id: threadId } : {}),
+            ...(replyId !== null
+                ? { reply_parameters: { message_id: replyId, allow_sending_without_reply: true } }
+                : {}),
+        };
+        if (options?.caption !== undefined) {
+            const format = options.format ?? "markdown";
+            if (format === "markdown") {
+                body.caption = markdownToTelegramHtml(options.caption).slice(0, 1024);
+                body.parse_mode = "HTML";
+            } else {
+                body.caption = options.caption.slice(0, 1024);
+            }
+        }
+        const sent = await this.#callApi<{ readonly message_id?: unknown }>("copyMessage", body);
+        return typeof sent === "object" && sent !== null && isSafeInt(sent.message_id)
+            ? String(sent.message_id)
+            : null;
+    }
+
+    async forwardMessage(
+        toChatId: string,
+        fromChatId: string,
+        messageId: string,
+        options?: { readonly threadId?: string },
+    ): Promise<string | null> {
+        const numericId = this.#requirePositiveNumericId(messageId, "messageId");
+        const threadId =
+            options?.threadId !== undefined ? this.#requirePositiveNumericId(options.threadId, "threadId") : null;
+        const sent = await this.#callApi<{ readonly message_id?: unknown }>("forwardMessage", {
+            chat_id: toChatId,
+            from_chat_id: fromChatId,
+            message_id: numericId,
+            ...(threadId !== null ? { message_thread_id: threadId } : {}),
+        });
+        return typeof sent === "object" && sent !== null && isSafeInt(sent.message_id)
+            ? String(sent.message_id)
+            : null;
+    }
+
+    async sendMedia(chatId: string, options: ChatSendMediaOptions): Promise<string | null> {
+        const mediaRef = options.media.trim();
+        if (mediaRef.length === 0) {
+            throw new HttpError(400, "invalid-params", "Bad Request", "media reference is required.");
+        }
+        const methodMap = {
+            photo: { method: "sendPhoto", field: "photo" },
+            document: { method: "sendDocument", field: "document" },
+            audio: { method: "sendAudio", field: "audio" },
+            video: { method: "sendVideo", field: "video" },
+        } as const;
+        const spec = methodMap[options.kind];
+        const threadId =
+            options.threadId !== undefined ? this.#requirePositiveNumericId(options.threadId, "threadId") : null;
+        const replyId =
+            options.replyToMessageId !== undefined
+                ? this.#requirePositiveNumericId(options.replyToMessageId, "replyToMessageId")
+                : null;
+        const body: Record<string, unknown> = {
+            chat_id: chatId,
+            [spec.field]: mediaRef,
+            ...(threadId !== null ? { message_thread_id: threadId } : {}),
+            ...(replyId !== null
+                ? { reply_parameters: { message_id: replyId, allow_sending_without_reply: true } }
+                : {}),
+        };
+        if (options.caption !== undefined && options.caption.trim().length > 0) {
+            const format = options.format ?? "markdown";
+            if (format === "markdown") {
+                body.caption = markdownToTelegramHtml(options.caption).slice(0, 1024);
+                body.parse_mode = "HTML";
+            } else {
+                body.caption = options.caption.slice(0, 1024);
+            }
+        }
+        const sent = await this.#callApi<{ readonly message_id?: unknown }>(spec.method, body);
+        return typeof sent === "object" && sent !== null && isSafeInt(sent.message_id)
+            ? String(sent.message_id)
+            : null;
+    }
+
+    async sendPoll(chatId: string, options: ChatSendPollOptions): Promise<ChatPollResult> {
+        const question = options.question.trim().slice(0, 300);
+        const pollOptions = options.options
+            .map((opt) => opt.trim().slice(0, 100))
+            .filter((opt) => opt.length > 0);
+        if (question.length === 0 || pollOptions.length < 2 || pollOptions.length > 12) {
+            throw new HttpError(
+                400,
+                "invalid-params",
+                "Bad Request",
+                "Poll requires a non-empty question and 2..12 options.",
+            );
+        }
+        const threadId =
+            options.threadId !== undefined ? this.#requirePositiveNumericId(options.threadId, "threadId") : null;
+        const replyId =
+            options.replyToMessageId !== undefined
+                ? this.#requirePositiveNumericId(options.replyToMessageId, "replyToMessageId")
+                : null;
+        const sent = await this.#callApi<{
+            readonly message_id?: unknown;
+            readonly poll?: TelegramPollWire;
+        }>("sendPoll", {
+            chat_id: chatId,
+            question,
+            options: pollOptions.map((text) => ({ text })),
+            ...(options.isAnonymous !== undefined ? { is_anonymous: options.isAnonymous } : {}),
+            ...(options.allowsMultipleAnswers !== undefined
+                ? { allows_multiple_answers: options.allowsMultipleAnswers }
+                : {}),
+            ...(options.type !== undefined ? { type: options.type } : {}),
+            ...(options.correctOptionId !== undefined
+                ? { correct_option_id: options.correctOptionId }
+                : {}),
+            ...(options.explanation !== undefined
+                ? { explanation: options.explanation.slice(0, 200) }
+                : {}),
+            ...(threadId !== null ? { message_thread_id: threadId } : {}),
+            ...(replyId !== null
+                ? { reply_parameters: { message_id: replyId, allow_sending_without_reply: true } }
+                : {}),
+        });
+        return {
+            messageId: isSafeInt(sent?.message_id) ? String(sent.message_id) : null,
+            pollId: typeof sent?.poll?.id === "string" ? sent.poll.id : null,
+        };
+    }
+
+    async stopPoll(chatId: string, messageId: string): Promise<ChatStoppedPoll | null> {
+        const numericId = this.#requirePositiveNumericId(messageId, "messageId");
+        const poll = await this.#callApi<TelegramPollWire>("stopPoll", {
+            chat_id: chatId,
+            message_id: numericId,
+        });
+        if (!poll || typeof poll !== "object") {
+            return null;
+        }
+        return {
+            question: typeof poll.question === "string" ? poll.question : "",
+            totalVoterCount: isSafeInt(poll.total_voter_count) ? poll.total_voter_count : 0,
+            isClosed: poll.is_closed !== false,
+            options: Array.isArray(poll.options)
+                ? poll.options.map((opt) => ({
+                      text: typeof opt?.text === "string" ? opt.text : "",
+                      voterCount: isSafeInt(opt?.voter_count) ? opt.voter_count : 0,
+                  }))
+                : [],
+        };
+    }
+
+    async pinChatMessage(
+        chatId: string,
+        messageId: string,
+        options?: { readonly disableNotification?: boolean },
+    ): Promise<void> {
+        const numericId = this.#requirePositiveNumericId(messageId, "messageId");
+        await this.#callApi<boolean>("pinChatMessage", {
+            chat_id: chatId,
+            message_id: numericId,
+            ...(options?.disableNotification !== undefined
+                ? { disable_notification: options.disableNotification }
+                : {}),
+        });
+    }
+
+    async unpinChatMessage(chatId: string, messageId?: string): Promise<void> {
+        const numericId =
+            messageId !== undefined ? this.#requirePositiveNumericId(messageId, "messageId") : null;
+        await this.#callApi<boolean>("unpinChatMessage", {
+            chat_id: chatId,
+            ...(numericId !== null ? { message_id: numericId } : {}),
+        });
+    }
+
+    async setChatTitle(chatId: string, title: string): Promise<void> {
+        const clean = title.trim().slice(0, 128);
+        if (clean.length === 0) {
+            throw new HttpError(400, "invalid-params", "Bad Request", "Room title must be non-empty.");
+        }
+        await this.#callApi<boolean>("setChatTitle", { chat_id: chatId, title: clean });
+    }
+
+    async setChatDescription(chatId: string, description: string): Promise<void> {
+        await this.#callApi<boolean>("setChatDescription", {
+            chat_id: chatId,
+            description: description.trim().slice(0, 255),
+        });
+    }
+
+    async setChatPermissions(chatId: string, permissions: ChatDefaultPermissions): Promise<void> {
+        await this.#callApi<boolean>("setChatPermissions", {
+            chat_id: chatId,
+            permissions: serializeDefaultPermissions(permissions),
+        });
+    }
+
+    async createForumTopic(
+        chatId: string,
+        name: string,
+        options?: { readonly iconColor?: number; readonly iconCustomEmojiId?: string },
+    ): Promise<{ readonly threadId: string; readonly name: string }> {
+        const cleanName = name.trim().slice(0, 128);
+        if (cleanName.length === 0) {
+            throw new HttpError(400, "invalid-params", "Bad Request", "Topic name must be non-empty.");
+        }
+        const topic = await this.#callApi<{
+            readonly message_thread_id?: unknown;
+            readonly name?: unknown;
+        }>("createForumTopic", {
+            chat_id: chatId,
+            name: cleanName,
+            ...(options?.iconColor !== undefined ? { icon_color: options.iconColor } : {}),
+            ...(options?.iconCustomEmojiId !== undefined
+                ? { icon_custom_emoji_id: options.iconCustomEmojiId }
+                : {}),
+        });
+        if (!topic || !isSafeInt(topic.message_thread_id) || topic.message_thread_id <= 0) {
+            throw new Error("Telegram Bot API createForumTopic omitted message_thread_id.");
+        }
+        return {
+            threadId: String(topic.message_thread_id),
+            name: typeof topic.name === "string" && topic.name.trim().length > 0 ? topic.name.trim() : cleanName,
+        };
+    }
+
+    async editForumTopic(
+        chatId: string,
+        threadId: number,
+        options: { readonly name?: string; readonly iconCustomEmojiId?: string },
+    ): Promise<void> {
+        await this.#callApi<boolean>("editForumTopic", {
+            chat_id: chatId,
+            message_thread_id: threadId,
+            ...(options.name !== undefined ? { name: options.name.trim().slice(0, 128) } : {}),
+            ...(options.iconCustomEmojiId !== undefined
+                ? { icon_custom_emoji_id: options.iconCustomEmojiId }
+                : {}),
+        });
+    }
+
+    async closeForumTopic(chatId: string, threadId: number): Promise<void> {
+        await this.#callApi<boolean>("closeForumTopic", {
+            chat_id: chatId,
+            message_thread_id: threadId,
+        });
+    }
+
+    async reopenForumTopic(chatId: string, threadId: number): Promise<void> {
+        await this.#callApi<boolean>("reopenForumTopic", {
+            chat_id: chatId,
+            message_thread_id: threadId,
+        });
+    }
+
+    async deleteForumTopic(chatId: string, threadId: number): Promise<void> {
+        await this.#callApi<boolean>("deleteForumTopic", {
+            chat_id: chatId,
+            message_thread_id: threadId,
+        });
+    }
+
+    async createChatInviteLink(
+        chatId: string,
+        options?: ChatInviteLinkOptions,
+    ): Promise<ChatInviteLink> {
+        const wire = await this.#callApi<TelegramInviteLinkWire>("createChatInviteLink", {
+            chat_id: chatId,
+            ...(options?.name !== undefined ? { name: options.name.trim().slice(0, 32) } : {}),
+            ...(options?.expireDateSec !== undefined ? { expire_date: options.expireDateSec } : {}),
+            ...(options?.memberLimit !== undefined ? { member_limit: options.memberLimit } : {}),
+            ...(options?.createsJoinRequest !== undefined
+                ? { creates_join_request: options.createsJoinRequest }
+                : {}),
+        });
+        return parseInviteLink(wire);
+    }
+
+    async editChatInviteLink(
+        chatId: string,
+        inviteLink: string,
+        options?: ChatInviteLinkOptions,
+    ): Promise<ChatInviteLink> {
+        const wire = await this.#callApi<TelegramInviteLinkWire>("editChatInviteLink", {
+            chat_id: chatId,
+            invite_link: inviteLink.trim(),
+            ...(options?.name !== undefined ? { name: options.name.trim().slice(0, 32) } : {}),
+            ...(options?.expireDateSec !== undefined ? { expire_date: options.expireDateSec } : {}),
+            ...(options?.memberLimit !== undefined ? { member_limit: options.memberLimit } : {}),
+            ...(options?.createsJoinRequest !== undefined
+                ? { creates_join_request: options.createsJoinRequest }
+                : {}),
+        });
+        return parseInviteLink(wire);
+    }
+
+    async revokeChatInviteLink(chatId: string, inviteLink: string): Promise<ChatInviteLink> {
+        const wire = await this.#callApi<TelegramInviteLinkWire>("revokeChatInviteLink", {
+            chat_id: chatId,
+            invite_link: inviteLink.trim(),
+        });
+        return parseInviteLink(wire);
+    }
+
+    async restrictChatMember(
+        chatId: string,
+        userId: string,
+        permissions: ChatDefaultPermissions,
+        options?: { readonly untilDateSec?: number },
+    ): Promise<void> {
+        const numericUserId = this.#requirePositiveNumericId(userId, "userId");
+        await this.#callApi<boolean>("restrictChatMember", {
+            chat_id: chatId,
+            user_id: numericUserId,
+            permissions: serializeDefaultPermissions(permissions),
+            ...(options?.untilDateSec !== undefined ? { until_date: options.untilDateSec } : {}),
+        });
+    }
+
+    async banChatMember(
+        chatId: string,
+        userId: string,
+        options?: { readonly untilDateSec?: number; readonly revokeMessages?: boolean },
+    ): Promise<void> {
+        const numericUserId = this.#requirePositiveNumericId(userId, "userId");
+        await this.#callApi<boolean>("banChatMember", {
+            chat_id: chatId,
+            user_id: numericUserId,
+            ...(options?.untilDateSec !== undefined ? { until_date: options.untilDateSec } : {}),
+            ...(options?.revokeMessages !== undefined
+                ? { revoke_messages: options.revokeMessages }
+                : {}),
+        });
+    }
+
+    async unbanChatMember(
+        chatId: string,
+        userId: string,
+        options?: { readonly onlyIfBanned?: boolean },
+    ): Promise<void> {
+        const numericUserId = this.#requirePositiveNumericId(userId, "userId");
+        await this.#callApi<boolean>("unbanChatMember", {
+            chat_id: chatId,
+            user_id: numericUserId,
+            only_if_banned: options?.onlyIfBanned ?? true,
+        });
+    }
+
+    async approveChatJoinRequest(chatId: string, userId: string): Promise<void> {
+        const numericUserId = this.#requirePositiveNumericId(userId, "userId");
+        await this.#callApi<boolean>("approveChatJoinRequest", {
+            chat_id: chatId,
+            user_id: numericUserId,
+        });
+    }
+
+    async declineChatJoinRequest(chatId: string, userId: string): Promise<void> {
+        const numericUserId = this.#requirePositiveNumericId(userId, "userId");
+        await this.#callApi<boolean>("declineChatJoinRequest", {
+            chat_id: chatId,
+            user_id: numericUserId,
+        });
+    }
+
+    async promoteChatMember(
+        chatId: string,
+        userId: string,
+        options: ChatPromoteMemberOptions,
+    ): Promise<void> {
+        const numericUserId = this.#requirePositiveNumericId(userId, "userId");
+        await this.#callApi<boolean>("promoteChatMember", {
+            chat_id: chatId,
+            user_id: numericUserId,
+            ...(options.isAnonymous !== undefined ? { is_anonymous: options.isAnonymous } : {}),
+            ...(options.canManageChat !== undefined
+                ? { can_manage_chat: options.canManageChat }
+                : {}),
+            ...(options.canDeleteMessages !== undefined
+                ? { can_delete_messages: options.canDeleteMessages }
+                : {}),
+            ...(options.canManageVideoChats !== undefined
+                ? { can_manage_video_chats: options.canManageVideoChats }
+                : {}),
+            ...(options.canRestrictMembers !== undefined
+                ? { can_restrict_members: options.canRestrictMembers }
+                : {}),
+            ...(options.canPromoteMembers !== undefined
+                ? { can_promote_members: options.canPromoteMembers }
+                : {}),
+            ...(options.canChangeInfo !== undefined
+                ? { can_change_info: options.canChangeInfo }
+                : {}),
+            ...(options.canInviteUsers !== undefined
+                ? { can_invite_users: options.canInviteUsers }
+                : {}),
+            ...(options.canPostMessages !== undefined
+                ? { can_post_messages: options.canPostMessages }
+                : {}),
+            ...(options.canEditMessages !== undefined
+                ? { can_edit_messages: options.canEditMessages }
+                : {}),
+            ...(options.canPinMessages !== undefined
+                ? { can_pin_messages: options.canPinMessages }
+                : {}),
+            ...(options.canManageTopics !== undefined
+                ? { can_manage_topics: options.canManageTopics }
+                : {}),
+        });
+        if (options.customTitle !== undefined && options.customTitle.trim().length > 0) {
+            await this.#callApi<boolean>("setChatAdministratorCustomTitle", {
+                chat_id: chatId,
+                user_id: numericUserId,
+                custom_title: options.customTitle.trim().slice(0, 16),
+            });
+        }
     }
 
     async sendMessage(

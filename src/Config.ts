@@ -51,6 +51,7 @@ export interface PlurnkbotConfig {
     readonly mcpEnabled: boolean;
     readonly mcpAlias: string;
     readonly maxMediaBytes: number;
+    readonly allowPublicRooms: boolean;
     readonly allowPublicGroups: boolean;
     readonly groupWake: GroupWakePolicy;
     readonly groupProposals: GroupProposalPolicy;
@@ -232,7 +233,10 @@ export function readConfig(env: Environment = process.env): PlurnkbotConfig {
     const mcpEnabled = Knob.flag("PLURNKBOT_MCP_ENABLED", env);
     const mcpAlias = readMcpAlias("PLURNKBOT_MCP_ALIAS", env);
     const maxMediaBytes = readMaxMediaBytes("PLURNKBOT_MAX_MEDIA_BYTES", env);
-    const allowPublicGroups = Knob.flag("PLURNKBOT_ALLOW_PUBLIC_GROUPS", env);
+    const allowPublicRooms =
+        Knob.flag("PLURNKBOT_ALLOW_PUBLIC_ROOMS", env) ||
+        Knob.flag("PLURNKBOT_ALLOW_PUBLIC_GROUPS", env);
+    const allowPublicGroups = allowPublicRooms;
     const groupWake = Knob.choice("PLURNKBOT_GROUP_WAKE", GROUP_WAKE_POLICIES, env);
     const groupProposals = Knob.choice("PLURNKBOT_GROUP_PROPOSALS", GROUP_PROPOSAL_POLICIES, env);
     const typingInitialDelayMs = readBoundedInt(
@@ -310,6 +314,7 @@ export function readConfig(env: Environment = process.env): PlurnkbotConfig {
         mcpEnabled,
         mcpAlias,
         maxMediaBytes,
+        allowPublicRooms,
         allowPublicGroups,
         groupWake,
         groupProposals,

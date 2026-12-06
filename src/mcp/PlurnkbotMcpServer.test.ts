@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type {
-    TelegramChatRole,
-    TelegramDownloadedFile,
-    TelegramDownloadOptions,
-    TelegramInboundEvent,
-    TelegramParticipant,
-    TelegramSendOptions,
-    TelegramTransport,
+import TelegramAdapter from "../adapters/telegram/TelegramAdapter.ts";
+import TelegramClient, {
+    type TelegramChatRole,
+    type TelegramDownloadedFile,
+    type TelegramDownloadOptions,
+    type TelegramInboundEvent,
+    type TelegramParticipant,
+    type TelegramSendOptions,
+    type TelegramTransport,
 } from "../adapters/telegram/TelegramClient.ts";
 import { SqliteChatStateStore } from "../chat/ChatStateStore.ts";
 import type { AcpBridgePort } from "../chat/PlurnkAcpBridge.ts";
@@ -563,5 +564,535 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
             ((await traversalUriRes.json()) as { error?: { code: number } }).error?.code,
             -32602,
         );
+    });
+
+    it("{§plurnkbot-mcp} dynamically filters tools/list per workspace and executes full room, forum, channel, and moderation tools over TelegramClient", async (t) => {
+        const store = await SqliteChatStateStore.open(":memory:");
+        t.after(() => store.close());
+
+        const botId = 999000;
+        const apiCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+        const roomMeta = new Map<string, Record<string, unknown>>([
+            [
+                "-100301",
+                {
+                    id: -100301,
+                    type: "supergroup",
+                    title: "Non-Admin Group",
+                    is_forum: false,
+                    permissions: { can_send_messages: true },
+                },
+            ],
+            [
+                "-100302",
+                {
+                    id: -100302,
+                    type: "supergroup",
+                    title: "Forum Mod Group",
+                    linked_chat_id: -100303,
+                    is_forum: true,
+                    slow_mode_delay: 10,
+                    description: "Engineering forum",
+                    permissions: { can_send_messages: true, can_send_polls: true },
+                },
+            ],
+            [
+                "-100303",
+                {
+                    id: -100303,
+                    type: "channel",
+                    title: "Announcements Channel",
+                    username: "ann_chan",
+                    linked_chat_id: -100302,
+                    description: "Official broadcasts",
+                },
+            ],
+        ]);
+        const botMemberByRoom = new Map<string, Record<string, unknown>>([
+            ["-100301", { status: "member", user: { id: botId, is_bot: true, first_name: "Bot" } }],
+            [
+                "-100302",
+                {
+                    status: "administrator",
+                    user: { id: botId, is_bot: true, first_name: "Bot" },
+                    can_delete_messages: true,
+                    can_restrict_members: true,
+                    can_manage_topics: true,
+                },
+            ],
+            [
+                "-100303",
+                {
+                    status: "administrator",
+                    user: { id: botId, is_bot: true, first_name: "Bot" },
+                    can_post_messages: true,
+                    can_edit_messages: true,
+                    can_pin_messages: true,
+                    can_change_info: true,
+                    can_invite_users: true,
+                    can_promote_members: true,
+                },
+            ],
+        ]);
+
+        const client = new TelegramClient({
+            apiOrigin: "http://127.0.0.1:1",
+            botToken: `${botId}:test-full-mcp-token`,
+            botHandle: "plurnkbot",
+            botUserId: String(botId),
+            deleteBatchMs: 0,
+            rateLimit: { enabled: false },
+            fetchImpl: async (input, init) => {
+                const url = String(input);
+                const method = url.slice(url.lastIndexOf("/") + 1);
+                const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+                apiCalls.push({ method, body });
+
+                if (method === "getUpdates") {
+                    await new Promise<void>((resolve) => {
+                        if (init?.signal?.aborted) {
+                            resolve();
+                            return;
+                        }
+                        init?.signal?.addEventListener("abort", () => resolve(), { once: true });
+                    });
+                    return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+                }
+                if (method === "getChat") {
+                    const chat = roomMeta.get(String(body.chat_id));
+                    return new Response(
+                        JSON.stringify({ ok: true, result: chat ?? { id: Number(body.chat_id), type: "supergroup" } }),
+                        { status: 200 },
+                    );
+                }
+                if (method === "getChatMemberCount") {
+                    return new Response(JSON.stringify({ ok: true, result: 42 }), { status: 200 });
+                }
+                if (method === "getChatAdministrators") {
+                    return new Response(
+                        JSON.stringify({
+                            ok: true,
+                            result: [
+                                {
+                                    status: "creator",
+                                    user: { id: 1001, is_bot: false, first_name: "Alice", username: "alice" },
+                                },
+                            ],
+                        }),
+                        { status: 200 },
+                    );
+                }
+                if (method === "getChatMember") {
+                    if (Number(body.user_id) === botId) {
+                        return new Response(
+                            JSON.stringify({
+                                ok: true,
+                                result:
+                                    botMemberByRoom.get(String(body.chat_id)) ?? {
+                                        status: "member",
+                                        user: { id: botId, is_bot: true, first_name: "Bot" },
+                                    },
+                            }),
+                            { status: 200 },
+                        );
+                    }
+                    return new Response(
+                        JSON.stringify({
+                            ok: true,
+                            result: {
+                                status: "restricted",
+                                is_member: true,
+                                until_date: 1_800_000_000,
+                                can_send_messages: false,
+                                user: { id: Number(body.user_id), is_bot: false, first_name: "Bob", username: "bob" },
+                            },
+                        }),
+                        { status: 200 },
+                    );
+                }
+                if (method === "deleteMessage" && Number(body.message_id) === 9999) {
+                    return new Response(
+                        JSON.stringify({
+                            ok: false,
+                            error_code: 400,
+                            description: "Bad Request: message can't be deleted for everyone",
+                        }),
+                        { status: 400 },
+                    );
+                }
+                if (
+                    method === "sendMessage" ||
+                    method === "copyMessage" ||
+                    method === "forwardMessage" ||
+                    method === "sendPhoto"
+                ) {
+                    return new Response(
+                        JSON.stringify({ ok: true, result: { message_id: 700 + apiCalls.length } }),
+                        { status: 200 },
+                    );
+                }
+                if (method === "sendPoll") {
+                    return new Response(
+                        JSON.stringify({
+                            ok: true,
+                            result: { message_id: 888, poll: { id: "poll_1", question: body.question } },
+                        }),
+                        { status: 200 },
+                    );
+                }
+                if (method === "stopPoll") {
+                    return new Response(
+                        JSON.stringify({
+                            ok: true,
+                            result: {
+                                id: "poll_1",
+                                question: "Ship today?",
+                                total_voter_count: 5,
+                                is_closed: true,
+                                options: [
+                                    { text: "Yes", voter_count: 4 },
+                                    { text: "No", voter_count: 1 },
+                                ],
+                            },
+                        }),
+                        { status: 200 },
+                    );
+                }
+                if (method === "createForumTopic") {
+                    return new Response(
+                        JSON.stringify({
+                            ok: true,
+                            result: { message_thread_id: 77, name: body.name },
+                        }),
+                        { status: 200 },
+                    );
+                }
+                if (
+                    method === "createChatInviteLink" ||
+                    method === "editChatInviteLink" ||
+                    method === "revokeChatInviteLink"
+                ) {
+                    return new Response(
+                        JSON.stringify({
+                            ok: true,
+                            result: {
+                                invite_link: "https://t.me/+invite777",
+                                name: body.name ?? "VIP",
+                                creates_join_request: body.creates_join_request === true,
+                                is_revoked: method === "revokeChatInviteLink",
+                            },
+                        }),
+                        { status: 200 },
+                    );
+                }
+                return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+            },
+        });
+        t.after(() => client.close());
+
+        const adapter = new TelegramAdapter({ telegram: client, botHandle: "plurnkbot" });
+        const mcpToken = "full-mcp-secret-token-0123456789";
+        const config = readConfig({
+            ...process.env,
+            PLURNK_URL: "http://127.0.0.1:1",
+            PLURNKBOT_HOST: "127.0.0.1",
+            PLURNKBOT_PORT: "0",
+            PLURNKBOT_DB_PATH: ":memory:",
+            PLURNKBOT_BOT_HANDLE: "plurnkbot",
+            PLURNKBOT_OWNER_TGIDS: "1001",
+            PLURNKBOT_MCP_ENABLED: "1",
+            PLURNKBOT_MCP_TOKEN: mcpToken,
+            PLURNKBOT_STOP_TIMEOUT_MS: "2000",
+        });
+        const stubAcp: AcpBridgePort = {
+            async promptSession(req) {
+                return {
+                    messageId: req.messageId,
+                    loopId: 1,
+                    acpSessionId: `1#${req.sessionName}`,
+                    daemonWorkspaceId: 1,
+                };
+            },
+            async appendPassiveStream(req) {
+                return {
+                    entryId: 1,
+                    target: req.target,
+                    channel: "",
+                    mimetype: req.mimetype ?? "application/jsonl",
+                    state: "passive",
+                    firstLine: 1,
+                    lines: 1,
+                    retainedBytes: req.content.length,
+                    created: true,
+                };
+            },
+            async stopOwner() {},
+            async stopAll() {},
+        };
+        const app = new Plurnkbot({ config, store, adapter, acpBridge: stubAcp });
+        const summary = await app.start();
+        t.after(() => app.stop());
+
+        await store.upsertWorkspace({
+            ownerId: "1001",
+            workspaceId: "dm-ws",
+            label: "DM",
+            kind: "personal",
+            engine: "telegram",
+            roomId: null,
+            active: true,
+        });
+        await store.upsertWorkspace({
+            ownerId: "1001",
+            workspaceId: "paused-ws",
+            label: "Paused",
+            kind: "group",
+            engine: "telegram",
+            roomId: "-100300",
+            active: false,
+        });
+        await store.upsertWorkspace({
+            ownerId: "1001",
+            workspaceId: "member-ws",
+            label: "Member Group",
+            kind: "group",
+            engine: "telegram",
+            roomId: "-100301",
+            active: true,
+        });
+        const modWs = await store.upsertWorkspace({
+            ownerId: "1001",
+            workspaceId: "mod-ws",
+            label: "Mod Group",
+            kind: "group",
+            engine: "telegram",
+            roomId: "-100302",
+            active: true,
+        });
+        await store.upsertWorkspace({
+            ownerId: "1001",
+            workspaceId: "chan-ws",
+            label: "Channel",
+            kind: "group",
+            engine: "telegram",
+            roomId: "-100303",
+            active: true,
+        });
+        await store.upsertChatMedia({
+            workspaceBindingId: modWs.id,
+            messageId: "55",
+            sessionName: "chat",
+            mediaRef: "tg_photo_file_55",
+            kind: "photo",
+            mimeType: "image/jpeg",
+            fileName: "snap.jpg",
+            sizeBytes: 1024,
+            durationSec: null,
+        });
+
+        const rpc = async (workspace: string, method: string, params: Record<string, unknown> = {}) => {
+            const res = await fetch(`${summary.httpUrl}${MCP_ENDPOINT_PATH}`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${mcpToken}`,
+                    "X-Plurnk-Workspace": workspace,
+                },
+                body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+            });
+            return (await res.json()) as {
+                result?: {
+                    tools?: Array<{ name: string; description: string }>;
+                    resourceTemplates?: Array<{ uriTemplate: string }>;
+                    content?: Array<{ text: string }>;
+                    isError?: boolean;
+                };
+            };
+        };
+
+        // 1. Unbound & paused workspaces return [] tools and [] resourceTemplates!
+        assert.deepEqual((await rpc("unbound-code-repo", "tools/list")).result?.tools, []);
+        assert.deepEqual(
+            (await rpc("unbound-code-repo", "resources/templates/list")).result?.resourceTemplates,
+            [],
+        );
+        assert.deepEqual((await rpc("paused-ws", "tools/list")).result?.tools, []);
+
+        // 2. Personal DM exposes only DM tools (zero moderation/topic/invite tools)
+        const dmTools = (await rpc("dm-ws", "tools/list")).result!.tools!.map((x) => x.name);
+        assert.deepEqual(dmTools, [
+            "send_message",
+            "edit_message",
+            "copy_message",
+            "forward_message",
+            "send_media",
+            "send_poll",
+            "stop_poll",
+            "react",
+            "room_info",
+        ]);
+
+        // 3. Non-admin group exposes base chat + get_member only
+        const memberTools = (await rpc("member-ws", "tools/list")).result!.tools!.map((x) => x.name);
+        assert.deepEqual(memberTools, [
+            "send_message",
+            "edit_message",
+            "copy_message",
+            "forward_message",
+            "send_media",
+            "send_poll",
+            "stop_poll",
+            "react",
+            "room_info",
+            "get_member",
+        ]);
+
+        // 4. Partial-admin forum supergroup exposes granted delete + restrict/ban + topic tools,
+        //    omitting ungranted promote_member / create_invite_link / pin_message
+        const modToolEntries = (await rpc("mod-ws", "tools/list")).result!.tools!;
+        const modTools = modToolEntries.map((x) => x.name);
+        assert.ok(modTools.includes("delete_message"));
+        assert.ok(modTools.includes("delete_messages"));
+        assert.ok(modTools.includes("restrict_member"));
+        assert.ok(modTools.includes("ban_member"));
+        assert.ok(modTools.includes("set_room_permissions"));
+        assert.ok(modTools.includes("create_topic"));
+        assert.ok(!modTools.includes("promote_member"));
+        assert.ok(!modTools.includes("create_invite_link"));
+        assert.ok(!modTools.includes("pin_message"));
+        const deleteDesc = modToolEntries.find((x) => x.name === "delete_message")!.description;
+        assert.ok(deleteDesc.includes("48-hour"), "delete_message must document Telegram 48h wall");
+
+        // 5. Broadcast channel exposes channel publishing + pins + invites + promote,
+        //    omitting supergroup-only restrict_member / set_room_permissions / create_topic
+        const chanTools = (await rpc("chan-ws", "tools/list")).result!.tools!.map((x) => x.name);
+        assert.ok(chanTools.includes("send_message"));
+        assert.ok(chanTools.includes("pin_message"));
+        assert.ok(chanTools.includes("create_invite_link"));
+        assert.ok(chanTools.includes("approve_join_request"));
+        assert.ok(chanTools.includes("promote_member"));
+        assert.ok(!chanTools.includes("restrict_member"));
+        assert.ok(!chanTools.includes("set_room_permissions"));
+        assert.ok(!chanTools.includes("create_topic"));
+
+        // 6. Execute tools across mod-ws and chan-ws
+        const callTool = async (
+            ws: string,
+            name: string,
+            args: Record<string, unknown>,
+        ): Promise<{ isError: boolean; payload: Record<string, unknown> }> => {
+            const out = await rpc(ws, "tools/call", { name, arguments: args });
+            return {
+                isError: out.result?.isError === true,
+                payload: JSON.parse(out.result!.content![0].text) as Record<string, unknown>,
+            };
+        };
+
+        const info = await callTool("mod-ws", "room_info", {});
+        assert.equal(info.isError, false);
+        assert.equal(info.payload.roomType, "supergroup");
+        assert.equal(info.payload.linkedRoomId, "-100303");
+        assert.equal(info.payload.memberCount, 42);
+        assert.equal(
+            (info.payload.botPermissions as Record<string, unknown>).canDeleteMessages,
+            true,
+        );
+
+        assert.equal((await callTool("mod-ws", "edit_message", { messageId: "12", text: "Updated" })).isError, false);
+        assert.equal((await callTool("mod-ws", "delete_message", { messageId: "13" })).isError, false);
+        assert.equal(
+            (await callTool("mod-ws", "delete_messages", { messageIds: ["14", "15"] })).payload.deletedCount,
+            2,
+        );
+
+        // >48h Telegram error surfaces honestly as structured chat-api-error
+        const oldDel = await callTool("mod-ws", "delete_message", { messageId: "9999" });
+        assert.equal(oldDel.isError, true);
+        assert.equal(oldDel.payload.error, "chat-api-error");
+        assert.ok(String(oldDel.payload.detail).includes("message can't be deleted"));
+
+        // copy_message & forward_message allow linked chat (-100303) and reject foreign unowned chat (-100999999)
+        assert.equal(
+            (await callTool("mod-ws", "copy_message", { fromRoomId: "-100303", messageId: "7", caption: "Repost" })).isError,
+            false,
+        );
+        assert.equal(
+            (await callTool("mod-ws", "copy_message", { fromRoomId: "-100999999", messageId: "7" })).payload.error,
+            "forbidden-source-room",
+        );
+        assert.equal(
+            (await callTool("mod-ws", "forward_message", { fromRoomId: "-100303", messageId: "8" })).isError,
+            false,
+        );
+
+        // send_media resolves chat://media/55 -> tg_photo_file_55 and blocks loopback http:// URLs
+        assert.equal(
+            (await callTool("mod-ws", "send_media", { kind: "photo", media: "chat://media/55", caption: "Indexed" })).isError,
+            false,
+        );
+        assert.equal(
+            apiCalls.find((c) => c.method === "sendPhoto")?.body.photo,
+            "tg_photo_file_55",
+        );
+        assert.equal(
+            (await callTool("mod-ws", "send_media", { kind: "photo", media: "http://127.0.0.1:9000/secret.png" })).isError,
+            true,
+        );
+
+        // Polls, pins, room settings, topics, invites, members, joins, promote
+        const poll = await callTool("mod-ws", "send_poll", {
+            question: "Ship today?",
+            options: ["Yes", "No"],
+        });
+        assert.equal(poll.payload.pollId, "poll_1");
+        const stopped = await callTool("mod-ws", "stop_poll", { messageId: "888" });
+        assert.equal((stopped.payload.poll as Record<string, unknown>).totalVoterCount, 5);
+
+        assert.equal((await callTool("chan-ws", "pin_message", { messageId: "21", disableNotification: true })).isError, false);
+        assert.equal((await callTool("chan-ws", "unpin_message", { messageId: "21" })).isError, false);
+        assert.equal((await callTool("chan-ws", "set_room_title", { title: "Plurnk Official" })).isError, false);
+        assert.equal((await callTool("chan-ws", "set_room_description", { description: "Updates" })).isError, false);
+        assert.equal(
+            (await callTool("mod-ws", "set_room_permissions", { canSendMessages: true, canSendPolls: false })).isError,
+            false,
+        );
+
+        const createdTopic = await callTool("mod-ws", "create_topic", { name: "Incidents" });
+        assert.equal(createdTopic.payload.threadId, "77");
+        assert.equal(createdTopic.payload.sessionName, "topic-77");
+        assert.equal((await callTool("mod-ws", "edit_topic", { threadId: "77", name: "Resolved Incidents" })).isError, false);
+        assert.equal((await callTool("mod-ws", "close_topic", { threadId: "77" })).isError, false);
+        assert.equal((await callTool("mod-ws", "reopen_topic", { threadId: "77" })).isError, false);
+        assert.equal((await callTool("mod-ws", "delete_topic", { threadId: "77" })).isError, false);
+
+        const invite = await callTool("chan-ws", "create_invite_link", {
+            name: "Subscribers",
+            createsJoinRequest: true,
+        });
+        assert.equal(invite.payload.inviteLink, "https://t.me/+invite777");
+        assert.equal(
+            (await callTool("chan-ws", "edit_invite_link", { inviteLink: "https://t.me/+invite777", name: "VIP2" })).isError,
+            false,
+        );
+        assert.equal(
+            (await callTool("chan-ws", "revoke_invite_link", { inviteLink: "https://t.me/+invite777" })).payload.isRevoked,
+            true,
+        );
+
+        const memberInfo = await callTool("mod-ws", "get_member", { userId: "2002" });
+        assert.equal((memberInfo.payload.member as Record<string, unknown>).status, "restricted");
+        assert.equal(
+            (await callTool("mod-ws", "restrict_member", { userId: "2002", permissions: { canSendMessages: false }, untilDateSec: 1_800_000_000 })).isError,
+            false,
+        );
+        assert.equal((await callTool("mod-ws", "ban_member", { userId: "2002", revokeMessages: true })).isError, false);
+        assert.equal((await callTool("mod-ws", "unban_member", { userId: "2002" })).isError, false);
+        assert.equal((await callTool("chan-ws", "approve_join_request", { userId: "3003" })).payload.decision, "approved");
+        assert.equal((await callTool("chan-ws", "decline_join_request", { userId: "3004" })).payload.decision, "declined");
+        assert.equal(
+            (await callTool("chan-ws", "promote_member", { userId: "2002", canPostMessages: true, customTitle: "Editor" })).isError,
+            false,
+        );
+        assert.ok(apiCalls.some((c) => c.method === "setChatAdministratorCustomTitle"));
     });
 });

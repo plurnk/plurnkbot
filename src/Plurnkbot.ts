@@ -245,6 +245,7 @@ export default class Plurnkbot {
                 streamBatchMaxLines: this.#config.streamBatchMaxLines,
                 mcpAlias: this.#config.mcpEnabled ? this.#config.mcpAlias : null,
                 maxMediaBytes: this.#config.maxMediaBytes,
+                allowPublicRooms: this.#config.allowPublicRooms,
                 allowPublicGroups: this.#config.allowPublicGroups,
                 groupWake: this.#config.groupWake,
                 groupProposals: this.#config.groupProposals,
@@ -479,6 +480,7 @@ export default class Plurnkbot {
         }
 
         let botHandle = this.#config.botHandle;
+        let botUserId: string | undefined;
         let canReadAllGroupMessages: boolean | undefined;
         if (botHandle === null) {
             const profile = await fetchTelegramBotProfile({
@@ -487,6 +489,7 @@ export default class Plurnkbot {
                 ...(this.#fetchImpl !== undefined ? { fetchImpl: this.#fetchImpl } : {}),
             });
             botHandle = profile.username;
+            botUserId = profile.id;
             canReadAllGroupMessages = profile.canReadAllGroupMessages;
         }
 
@@ -494,6 +497,7 @@ export default class Plurnkbot {
             apiOrigin: this.#config.telegramApiOrigin,
             botToken,
             botHandle,
+            ...(botUserId !== undefined ? { botUserId } : {}),
             publicOrigin: this.#config.publicOrigin,
             http2: this.#config.telegramHttp2,
             deleteBatchMs: this.#config.deleteBatchMs,

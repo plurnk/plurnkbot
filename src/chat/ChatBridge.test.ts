@@ -274,8 +274,12 @@ describe("{§plurnkbot-chat-bridge} Telegram client, SSE parser, opaque thread m
         assert.equal(calls.length, 1);
         assert.deepEqual(calls[0].body.allowed_updates, [
             "message",
+            "edited_message",
+            "channel_post",
+            "edited_channel_post",
             "my_chat_member",
             "chat_member",
+            "chat_join_request",
             "callback_query",
             "inline_query",
             "chosen_inline_result",
@@ -1966,5 +1970,292 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
         assert.equal(frames.length, 1);
         assert.equal(frames[0].event, "ping");
         assert.equal(frames[0].data, "hello-uds");
+    });
+
+    it("{§plurnkbot-chat-bridge} supports broadcast channels (anonymous owner fallback, DM-only notices, channel_post/edit/join_request streaming), @GroupAnonymousBot sender_chat, auto-forwards, and live MCP catalog refresh", async (t) => {
+        const store = await SqliteChatStateStore.open(":memory:");
+        t.after(() => store.close());
+
+        const sentCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+        const client = new TelegramClient({
+            apiOrigin: "http://127.0.0.1:1",
+            botToken: "999000:test-channel-token",
+            botHandle: "plurnkbot",
+            botUserId: "999000",
+            rateLimit: { enabled: false },
+            fetchImpl: async (input, init) => {
+                const url = String(input);
+                const method = url.slice(url.lastIndexOf("/") + 1);
+                const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+                sentCalls.push({ method, body });
+                if (method === "getChatAdministrators") {
+                    return new Response(
+                        JSON.stringify({
+                            ok: true,
+                            result: [
+                                {
+                                    status: "creator",
+                                    user: {
+                                        id: 1001,
+                                        is_bot: false,
+                                        first_name: "Alice",
+                                        username: "alice",
+                                    },
+                                },
+                            ],
+                        }),
+                        { status: 200, headers: { "Content-Type": "application/json" } },
+                    );
+                }
+                if (method === "getChatMember") {
+                    return new Response(
+                        JSON.stringify({
+                            ok: true,
+                            result: {
+                                status: "administrator",
+                                user: { id: Number(body.user_id), is_bot: false, first_name: "Alice" },
+                            },
+                        }),
+                        { status: 200, headers: { "Content-Type": "application/json" } },
+                    );
+                }
+                if (method === "sendMessage") {
+                    return new Response(
+                        JSON.stringify({ ok: true, result: { message_id: 500 + sentCalls.length } }),
+                        { status: 200, headers: { "Content-Type": "application/json" } },
+                    );
+                }
+                return new Response(JSON.stringify({ ok: true, result: true }), {
+                    status: 200,
+                    headers: { "Content-Type": "application/json" },
+                });
+            },
+        });
+
+        const adapter = new TelegramAdapter({ telegram: client, botHandle: "plurnkbot" });
+        const passiveAppends: Array<{ workspaceId: string; target: string; content: string }> = [];
+        const prompts: Array<{ workspaceId: string; text: string }> = [];
+        const refreshedCatalogs: Array<{ workspaceId: string; alias: string }> = [];
+
+        const bridge = new ChatBridge({
+            botHandle: "plurnkbot",
+            store,
+            backend: new SingleServiceBackend({
+                plurnkUrl: "http://127.0.0.1:1066",
+                ownerIds: ["1001"],
+                discoverRemoteWorkspaces: false,
+            }),
+            adapter,
+            acpBridge: {
+                async promptSession(req) {
+                    prompts.push({ workspaceId: req.workspaceId, text: req.text });
+                    return {
+                        messageId: req.messageId,
+                        loopId: 1,
+                        acpSessionId: `1#${req.sessionName}`,
+                        daemonWorkspaceId: 1,
+                    };
+                },
+                async appendPassiveStream(req) {
+                    passiveAppends.push({
+                        workspaceId: req.workspaceId,
+                        target: req.target,
+                        content: req.content,
+                    });
+                    return {
+                        entryId: 1,
+                        target: req.target,
+                        channel: "",
+                        mimetype: req.mimetype ?? "application/jsonl",
+                        state: "passive",
+                        firstLine: 1,
+                        lines: 1,
+                        retainedBytes: Buffer.byteLength(req.content, "utf8"),
+                        created: true,
+                    };
+                },
+                async refreshWorkspaceMcpCatalog(req) {
+                    refreshedCatalogs.push({ workspaceId: req.workspaceId, alias: req.alias });
+                    return true;
+                },
+                async stopOwner() {},
+                async stopAll() {},
+            },
+            mcpAlias: "plurnkbot",
+            allowPublicRooms: true,
+            wakeDebounceMs: 0,
+            streamBatchMs: 0,
+        });
+
+        // 1. Public broadcast channel promoted anonymously (omitting from):
+        //    verifies owner via getChatAdministrators and sends notice to Alice's DM (1001), NEVER to channel (-100555)!
+        await adapter.ingestUpdate(
+            {
+                update_id: 7001,
+                my_chat_member: {
+                    chat: {
+                        id: -100555,
+                        type: "channel",
+                        title: "Plurnk News",
+                        username: "plurnk_news",
+                    },
+                    old_chat_member: {
+                        status: "left",
+                        user: { id: 999000, is_bot: true, first_name: "Bot", username: "plurnkbot" },
+                    },
+                    new_chat_member: {
+                        status: "administrator",
+                        user: { id: 999000, is_bot: true, first_name: "Bot", username: "plurnkbot" },
+                        can_post_messages: true,
+                        can_edit_messages: true,
+                    },
+                },
+            },
+            bridge,
+        );
+        await bridge.drain(2000);
+
+        const channelSends = sentCalls.filter(
+            (c) => c.method === "sendMessage" && String(c.body.chat_id) === "-100555",
+        );
+        assert.equal(channelSends.length, 0, "must never broadcast system disclosure to channel subscribers");
+        const dmSends = sentCalls.filter(
+            (c) => c.method === "sendMessage" && String(c.body.chat_id) === "1001",
+        );
+        assert.equal(dmSends.length, 1);
+        assert.ok(String(dmSends[0].body.text).includes("plurnkbot_plurnk_news"));
+
+        // 2. Unsigned channel_post, edited_channel_post, and chat_join_request stream into Passive Stream without LLM wakes
+        await adapter.ingestUpdate(
+            {
+                update_id: 7002,
+                channel_post: {
+                    message_id: 91,
+                    date: 1_765_000_010,
+                    chat: { id: -100555, type: "channel", title: "Plurnk News", username: "plurnk_news" },
+                    sender_chat: { id: -100555, type: "channel", title: "Plurnk News", username: "plurnk_news" },
+                    author_signature: "Editorial",
+                    text: "Plurnk v11.2 is live!",
+                },
+            },
+            bridge,
+        );
+        await adapter.ingestUpdate(
+            {
+                update_id: 7003,
+                edited_channel_post: {
+                    message_id: 91,
+                    date: 1_765_000_010,
+                    edit_date: 1_765_000_020,
+                    chat: { id: -100555, type: "channel", title: "Plurnk News", username: "plurnk_news" },
+                    text: "@plurnkbot Plurnk v11.2 is live! (edited)",
+                    entities: [{ type: "mention", offset: 0, length: 10 }],
+                },
+            },
+            bridge,
+        );
+        await adapter.ingestUpdate(
+            {
+                update_id: 7004,
+                chat_join_request: {
+                    chat: { id: -100555, type: "channel", title: "Plurnk News" },
+                    from: { id: 3003, is_bot: false, first_name: "Cara", username: "cara" },
+                    date: 1_765_000_030,
+                    bio: "Distributed systems engineer",
+                    invite_link: { invite_link: "https://t.me/+abc", name: "VIPSubscribers" },
+                },
+            },
+            bridge,
+        );
+        await bridge.drain(2000);
+
+        assert.equal(prompts.length, 0, "edited channel posts and join requests must not trigger LLM wakes");
+        assert.equal(passiveAppends.length, 3);
+        const parsedPost = JSON.parse(passiveAppends[0].content.trim()) as Record<string, unknown>;
+        assert.equal(parsedPost.actor, "chat:-100555");
+        assert.equal(parsedPost.name, "Plurnk News (Editorial)");
+        const parsedEdit = JSON.parse(passiveAppends[1].content.trim()) as Record<string, unknown>;
+        assert.equal(parsedEdit.edited, true);
+        const parsedJoin = JSON.parse(passiveAppends[2].content.trim()) as Record<string, unknown>;
+        assert.equal(parsedJoin.event, "join_request");
+        assert.ok(String(parsedJoin.text).includes("VIPSubscribers"));
+
+        // 3. Discussion supergroup: @GroupAnonymousBot (sender_chat) is NOT dropped on is_bot,
+        //    linked-channel is_automatic_forward records passively without waking,
+        //    and in-place my_chat_member checkbox updates trigger refreshWorkspaceMcpCatalog!
+        await adapter.ingestUpdate(
+            {
+                update_id: 7005,
+                my_chat_member: {
+                    chat: { id: -100666, type: "supergroup", title: "Plurnk Discussion" },
+                    from: { id: 1001, is_bot: false, first_name: "Alice", username: "alice" },
+                    old_chat_member: { status: "left", user: { id: 999000, is_bot: true, first_name: "Bot" } },
+                    new_chat_member: { status: "member", user: { id: 999000, is_bot: true, first_name: "Bot" } },
+                },
+            },
+            bridge,
+        );
+        await adapter.ingestUpdate(
+            {
+                update_id: 7006,
+                message: {
+                    message_id: 201,
+                    date: 1_765_000_040,
+                    chat: { id: -100666, type: "supergroup", title: "Plurnk Discussion" },
+                    from: { id: 777000, is_bot: false, first_name: "Telegram" },
+                    sender_chat: { id: -100555, type: "channel", title: "Plurnk News", username: "plurnk_news" },
+                    is_automatic_forward: true,
+                    text: "@plurnkbot auto-forwarded channel announcement",
+                    entities: [{ type: "mention", offset: 0, length: 10 }],
+                },
+            },
+            bridge,
+        );
+        await adapter.ingestUpdate(
+            {
+                update_id: 7007,
+                message: {
+                    message_id: 202,
+                    date: 1_765_000_050,
+                    chat: { id: -100666, type: "supergroup", title: "Plurnk Discussion" },
+                    from: {
+                        id: 1087968824,
+                        is_bot: true,
+                        first_name: "Group",
+                        username: "GroupAnonymousBot",
+                    },
+                    sender_chat: { id: -100666, type: "supergroup", title: "Plurnk Discussion" },
+                    text: "@plurnkbot summarize thread",
+                    entities: [{ type: "mention", offset: 0, length: 10 }],
+                },
+            },
+            bridge,
+        );
+        const refreshesBefore = refreshedCatalogs.length;
+        await adapter.ingestUpdate(
+            {
+                update_id: 7008,
+                my_chat_member: {
+                    chat: { id: -100666, type: "supergroup", title: "Plurnk Discussion" },
+                    from: { id: 1001, is_bot: false, first_name: "Alice", username: "alice" },
+                    old_chat_member: { status: "member", user: { id: 999000, is_bot: true, first_name: "Bot" } },
+                    new_chat_member: {
+                        status: "administrator",
+                        user: { id: 999000, is_bot: true, first_name: "Bot" },
+                        can_delete_messages: true,
+                        can_restrict_members: true,
+                    },
+                },
+            },
+            bridge,
+        );
+        await bridge.drain(2000);
+
+        // Auto-forward must NOT wake; anonymous admin @mention MUST wake!
+        assert.equal(prompts.length, 1);
+        assert.equal(prompts[0].workspaceId, "plurnkbot_plurnk_discussion");
+        assert.equal(prompts[0].text, "summarize thread");
+        assert.ok(refreshedCatalogs.length > refreshesBefore);
+        assert.equal(refreshedCatalogs.at(-1)?.workspaceId, "plurnkbot_plurnk_discussion");
     });
 });

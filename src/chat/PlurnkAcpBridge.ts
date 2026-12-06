@@ -175,6 +175,12 @@ export interface ListSessionsRequest extends PlurnkTargetCoords {
     readonly daemonWorkspaceId?: number;
 }
 
+export interface RefreshWorkspaceMcpRequest extends PlurnkTargetCoords {
+    readonly workspaceId: string;
+    readonly daemonWorkspaceId?: number;
+    readonly alias: string;
+}
+
 export interface AgentReplyEvent {
     readonly ownerId: string;
     readonly workspaceId: string;
@@ -196,8 +202,9 @@ export interface AgentProposalRequest {
     readonly target: string | null;
     readonly logEntryId: number | null;
     readonly replyToMessageId?: string;
+    readonly allowAlwaysAvailable?: boolean;
     readonly signal: AbortSignal;
-    resolve(decision: "allow" | "reject"): boolean;
+    resolve(decision: "allow" | "allow_always" | "reject"): boolean;
 }
 
 export interface ElicitationChoiceOption {
@@ -282,6 +289,7 @@ export interface AcpBridgePort {
     listWorkspaces?(target: PlurnkTargetCoords): Promise<readonly RemoteWorkspaceSummary[]>;
     createWorkspace?(request: CreateWorkspaceRequest): Promise<RemoteWorkspaceSummary>;
     listSessions?(request: ListSessionsRequest): Promise<readonly RemoteSessionSummary[]>;
+    refreshWorkspaceMcpCatalog?(request: RefreshWorkspaceMcpRequest): Promise<boolean>;
     getStorageStatus?(
         target: PlurnkTargetCoords,
         options?: { readonly refresh?: boolean },
@@ -823,6 +831,33 @@ class ServiceConnection {
         return res.sessions.map((item) => ({ id: item.id, name: item.name }));
     }
 
+    async refreshWorkspaceMcpCatalog(
+        workspaceName: string,
+        daemonWorkspaceId: number | undefined,
+        alias: string,
+    ): Promise<boolean> {
+        const client = await this.#passiveActionClient();
+        const scope =
+            daemonWorkspaceId !== undefined
+                ? { workspaceId: daemonWorkspaceId }
+                : { workspace: workspaceName };
+        try {
+            await client.action("workspace.mcp.disable", { alias }, scope);
+        } catch (error) {
+            const status = Problems.fromError(error)?.status;
+            if (status === 404 || status === 409) {
+                return false;
+            }
+            throw error;
+        }
+        try {
+            await client.action("workspace.mcp.enable", { alias }, scope);
+        } catch {
+            await client.action("workspace.mcp.enable", { alias }, scope);
+        }
+        return true;
+    }
+
     async getStorageStatus(refresh?: boolean): Promise<ServiceStorageStatus> {
         this.#wakeNotifications();
         const client = await this.#passiveActionClient();
@@ -1042,6 +1077,7 @@ class ServiceConnection {
             throw RequestError.methodNotFound(methods.client.session.requestPermission);
         }
         const allowOption = gate.request.options.find((opt) => opt.kind === "allow_once");
+        const allowAlwaysOption = gate.request.options.find((opt) => opt.kind === "allow_always");
         const rejectOption = gate.request.options.find((opt) => opt.kind === "reject_once");
         if (allowOption === undefined || rejectOption === undefined) {
             gate.abortOnDisconnect();
@@ -1080,9 +1116,16 @@ class ServiceConnection {
             ...(gate.originMessageId !== undefined
                 ? { replyToMessageId: gate.originMessageId }
                 : {}),
+            ...(allowAlwaysOption !== undefined ? { allowAlwaysAvailable: true } : {}),
             signal: abortController.signal,
-            resolve: (decision: "allow" | "reject"): boolean =>
-                gate.select(decision === "allow" ? allowOption.optionId : rejectOption.optionId),
+            resolve: (decision: "allow" | "allow_always" | "reject"): boolean => {
+                if (decision === "allow_always" && allowAlwaysOption !== undefined) {
+                    return gate.select(allowAlwaysOption.optionId);
+                }
+                return gate.select(
+                    decision === "reject" ? rejectOption.optionId : allowOption.optionId,
+                );
+            },
         };
 
         try {
@@ -1563,6 +1606,15 @@ export default class PlurnkAcpBridge implements AcpBridgePort {
     async listSessions(request: ListSessionsRequest): Promise<readonly RemoteSessionSummary[]> {
         const conn = await this.#getOrCreateConnection(request);
         return await conn.listSessions(request.workspaceId, request.daemonWorkspaceId);
+    }
+
+    async refreshWorkspaceMcpCatalog(request: RefreshWorkspaceMcpRequest): Promise<boolean> {
+        const conn = await this.#getOrCreateConnection(request);
+        return await conn.refreshWorkspaceMcpCatalog(
+            request.workspaceId,
+            request.daemonWorkspaceId,
+            request.alias,
+        );
     }
 
     async getStorageStatus(

@@ -24,7 +24,14 @@ describe("{§plurnkbot-configuration} Configuration boundary", () => {
         assert.equal(config.mcpEnabled, false);
         assert.equal(config.mcpAlias, "plurnkbot");
         assert.equal(config.maxMediaBytes, 10 * 1024 * 1024);
+        assert.equal(config.allowPublicRooms, false);
         assert.equal(config.allowPublicGroups, false);
+        const publicConfig = readConfig({
+            ...process.env,
+            PLURNKBOT_ALLOW_PUBLIC_ROOMS: "1",
+        });
+        assert.equal(publicConfig.allowPublicRooms, true);
+        assert.equal(publicConfig.allowPublicGroups, true);
         assert.equal(config.groupWake, "all");
         assert.equal(config.groupProposals, "review");
         assert.equal(config.typingInitialDelayMs, 400);

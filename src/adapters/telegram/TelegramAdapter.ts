@@ -6,10 +6,13 @@ import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type {
     ChatAdapter,
+    ChatBotPermissions,
     ChatButtonGrid,
     ChatCapabilities,
     ChatCommand,
     ChatCommandScope,
+    ChatCopyMessageOptions,
+    ChatDefaultPermissions,
     ChatDownloadedMedia,
     ChatDownloadOptions,
     ChatEditOptions,
@@ -18,14 +21,23 @@ import type {
     ChatInlineArticleResult,
     ChatInlineFitResult,
     ChatInteractionAnswerOptions,
+    ChatInviteLink,
+    ChatInviteLinkOptions,
     ChatJoinDisclosureContext,
     ChatMediaItem,
+    ChatMemberDetails,
     ChatMemberRole,
     ChatParticipant,
+    ChatPollResult,
+    ChatPromoteMemberOptions,
     ChatReactOptions,
+    ChatRoomDetails,
     ChatRoomProfile,
+    ChatSendMediaOptions,
     ChatSendOptions,
+    ChatSendPollOptions,
     ChatSentMessage,
+    ChatStoppedPoll,
 } from "../../chat/ChatAdapter.ts";
 import type ChatBridge from "../../chat/ChatBridge.ts";
 import type { IngestEventsResult } from "../../chat/ChatBridge.ts";
@@ -50,6 +62,8 @@ const MAX_CALLBACK_DATA_BYTES = 64;
 const MAX_CALLBACK_TOKENS = 512;
 const MAX_WEBHOOK_BODY_BYTES = 256 * 1024;
 const NUMERIC_ID_PATTERN = /^[0-9]+$/u;
+const ROOM_DETAILS_CACHE_TTL_MS = 30_000;
+const MAX_ROOM_CACHE_ENTRIES = 256;
 
 export interface TelegramAdapterOptions {
     readonly telegram: TelegramTransport;
@@ -76,6 +90,7 @@ function toChatRoom(group: TelegramGroupProfile): ChatRoomProfile {
         engine: TELEGRAM_ENGINE,
         roomId: group.chatId,
         title: group.title,
+        ...(group.roomType !== undefined ? { roomType: group.roomType } : {}),
         handle: cleanHandle,
         isPublic: cleanHandle !== null,
     };
@@ -164,6 +179,11 @@ export default class TelegramAdapter implements ChatAdapter {
 
     readonly #telegram: TelegramTransport;
     readonly #callbackTokens = new Map<string, string>();
+    readonly #roomDetailsCache = new Map<
+        string,
+        { readonly details: ChatRoomDetails; readonly fetchedAtMs: number }
+    >();
+    readonly #botPermissionsHints = new Map<string, ChatBotPermissions>();
     #canReadAllGroupMessages: boolean;
 
     constructor(options: TelegramAdapterOptions) {
@@ -337,6 +357,347 @@ export default class TelegramAdapter implements ChatAdapter {
         }
     }
 
+    invalidateRoomCache(roomId: string): void {
+        this.#roomDetailsCache.delete(roomId);
+    }
+
+    supportsToolAction(action: string): boolean {
+        switch (action) {
+            case "send_message":
+            case "react":
+            case "room_info":
+                return true;
+            case "edit_message":
+                return this.#telegram.editMessageText !== undefined;
+            case "delete_message":
+                return this.#telegram.deleteMessage !== undefined;
+            case "delete_messages":
+                return (
+                    this.#telegram.deleteMessages !== undefined ||
+                    this.#telegram.deleteMessage !== undefined
+                );
+            case "copy_message":
+                return this.#telegram.copyMessage !== undefined;
+            case "forward_message":
+                return this.#telegram.forwardMessage !== undefined;
+            case "send_media":
+                return this.#telegram.sendMedia !== undefined;
+            case "send_poll":
+                return this.#telegram.sendPoll !== undefined;
+            case "stop_poll":
+                return this.#telegram.stopPoll !== undefined;
+            case "pin_message":
+                return this.#telegram.pinChatMessage !== undefined;
+            case "unpin_message":
+                return this.#telegram.unpinChatMessage !== undefined;
+            case "set_room_title":
+                return this.#telegram.setChatTitle !== undefined;
+            case "set_room_description":
+                return this.#telegram.setChatDescription !== undefined;
+            case "set_room_permissions":
+                return this.#telegram.setChatPermissions !== undefined;
+            case "create_topic":
+                return this.#telegram.createForumTopic !== undefined;
+            case "edit_topic":
+                return this.#telegram.editForumTopic !== undefined;
+            case "close_topic":
+                return this.#telegram.closeForumTopic !== undefined;
+            case "reopen_topic":
+                return this.#telegram.reopenForumTopic !== undefined;
+            case "delete_topic":
+                return this.#telegram.deleteForumTopic !== undefined;
+            case "create_invite_link":
+                return this.#telegram.createChatInviteLink !== undefined;
+            case "edit_invite_link":
+                return this.#telegram.editChatInviteLink !== undefined;
+            case "revoke_invite_link":
+                return this.#telegram.revokeChatInviteLink !== undefined;
+            case "get_member":
+                return this.#telegram.getChatMemberDetails !== undefined;
+            case "restrict_member":
+                return this.#telegram.restrictChatMember !== undefined;
+            case "ban_member":
+                return this.#telegram.banChatMember !== undefined;
+            case "unban_member":
+                return this.#telegram.unbanChatMember !== undefined;
+            case "approve_join_request":
+                return this.#telegram.approveChatJoinRequest !== undefined;
+            case "decline_join_request":
+                return this.#telegram.declineChatJoinRequest !== undefined;
+            case "promote_member":
+                return this.#telegram.promoteChatMember !== undefined;
+            default:
+                return false;
+        }
+    }
+
+    async getRoomDetails(roomId: string): Promise<ChatRoomDetails | null> {
+        const now = Date.now();
+        const cached = this.#roomDetailsCache.get(roomId);
+        if (cached !== undefined && now - cached.fetchedAtMs < ROOM_DETAILS_CACHE_TTL_MS) {
+            return cached.details;
+        }
+        const hint = this.#botPermissionsHints.get(roomId);
+        if (this.#telegram.getRoomDetails === undefined) {
+            return hint !== undefined ? { botPermissions: hint } : null;
+        }
+        const live = await this.#telegram.getRoomDetails(roomId);
+        const merged: ChatRoomDetails =
+            live.botPermissions === null && hint !== undefined
+                ? { ...live, botPermissions: hint }
+                : live;
+        if (merged.botPermissions !== null && merged.botPermissions !== undefined) {
+            this.#botPermissionsHints.set(roomId, merged.botPermissions);
+        }
+        this.#roomDetailsCache.delete(roomId);
+        this.#roomDetailsCache.set(roomId, { details: merged, fetchedAtMs: now });
+        if (this.#roomDetailsCache.size > MAX_ROOM_CACHE_ENTRIES) {
+            const oldest = this.#roomDetailsCache.keys().next().value;
+            if (oldest !== undefined) this.#roomDetailsCache.delete(oldest);
+        }
+        return merged;
+    }
+
+    async copyMessage(
+        toRoomId: string,
+        fromRoomId: string,
+        messageId: string,
+        options?: ChatCopyMessageOptions,
+    ): Promise<string | null> {
+        if (this.#telegram.copyMessage === undefined) {
+            throw new Error("Telegram copyMessage is unavailable on this transport.");
+        }
+        return await this.#telegram.copyMessage(toRoomId, fromRoomId, messageId, options);
+    }
+
+    async forwardMessage(
+        toRoomId: string,
+        fromRoomId: string,
+        messageId: string,
+        options?: { readonly threadId?: string },
+    ): Promise<string | null> {
+        if (this.#telegram.forwardMessage === undefined) {
+            throw new Error("Telegram forwardMessage is unavailable on this transport.");
+        }
+        return await this.#telegram.forwardMessage(toRoomId, fromRoomId, messageId, options);
+    }
+
+    async sendMedia(roomId: string, options: ChatSendMediaOptions): Promise<string | null> {
+        if (this.#telegram.sendMedia === undefined) {
+            throw new Error("Telegram sendMedia is unavailable on this transport.");
+        }
+        return await this.#telegram.sendMedia(roomId, options);
+    }
+
+    async sendPoll(roomId: string, options: ChatSendPollOptions): Promise<ChatPollResult> {
+        if (this.#telegram.sendPoll === undefined) {
+            throw new Error("Telegram sendPoll is unavailable on this transport.");
+        }
+        return await this.#telegram.sendPoll(roomId, options);
+    }
+
+    async stopPoll(roomId: string, messageId: string): Promise<ChatStoppedPoll | null> {
+        if (this.#telegram.stopPoll === undefined) {
+            throw new Error("Telegram stopPoll is unavailable on this transport.");
+        }
+        return await this.#telegram.stopPoll(roomId, messageId);
+    }
+
+    async pinMessage(
+        roomId: string,
+        messageId: string,
+        options?: { readonly disableNotification?: boolean },
+    ): Promise<void> {
+        if (this.#telegram.pinChatMessage === undefined) {
+            throw new Error("Telegram pinChatMessage is unavailable on this transport.");
+        }
+        await this.#telegram.pinChatMessage(roomId, messageId, options);
+    }
+
+    async unpinMessage(roomId: string, messageId?: string): Promise<void> {
+        if (this.#telegram.unpinChatMessage === undefined) {
+            throw new Error("Telegram unpinChatMessage is unavailable on this transport.");
+        }
+        await this.#telegram.unpinChatMessage(roomId, messageId);
+    }
+
+    async setRoomTitle(roomId: string, title: string): Promise<void> {
+        if (this.#telegram.setChatTitle === undefined) {
+            throw new Error("Telegram setChatTitle is unavailable on this transport.");
+        }
+        this.#roomDetailsCache.delete(roomId);
+        await this.#telegram.setChatTitle(roomId, title);
+    }
+
+    async setRoomDescription(roomId: string, description: string): Promise<void> {
+        if (this.#telegram.setChatDescription === undefined) {
+            throw new Error("Telegram setChatDescription is unavailable on this transport.");
+        }
+        this.#roomDetailsCache.delete(roomId);
+        await this.#telegram.setChatDescription(roomId, description);
+    }
+
+    async setRoomPermissions(roomId: string, permissions: ChatDefaultPermissions): Promise<void> {
+        if (this.#telegram.setChatPermissions === undefined) {
+            throw new Error("Telegram setChatPermissions is unavailable on this transport.");
+        }
+        this.#roomDetailsCache.delete(roomId);
+        await this.#telegram.setChatPermissions(roomId, permissions);
+    }
+
+    async createTopic(
+        roomId: string,
+        name: string,
+        options?: { readonly iconColor?: number; readonly iconCustomEmojiId?: string },
+    ): Promise<{ readonly threadId: string; readonly name: string }> {
+        if (this.#telegram.createForumTopic === undefined) {
+            throw new Error("Telegram createForumTopic is unavailable on this transport.");
+        }
+        return await this.#telegram.createForumTopic(roomId, name, options);
+    }
+
+    async editTopic(
+        roomId: string,
+        threadId: string,
+        options: { readonly name?: string; readonly iconCustomEmojiId?: string },
+    ): Promise<void> {
+        if (this.#telegram.editForumTopic === undefined) {
+            throw new Error("Telegram editForumTopic is unavailable on this transport.");
+        }
+        const parsed = parseTelegramThreadId(threadId);
+        if (parsed === undefined) {
+            throw new HttpError(400, "invalid-params", "Bad Request", "Invalid Telegram threadId.");
+        }
+        await this.#telegram.editForumTopic(roomId, parsed, options);
+    }
+
+    async closeTopic(roomId: string, threadId: string): Promise<void> {
+        if (this.#telegram.closeForumTopic === undefined) {
+            throw new Error("Telegram closeForumTopic is unavailable on this transport.");
+        }
+        const parsed = parseTelegramThreadId(threadId);
+        if (parsed === undefined) {
+            throw new HttpError(400, "invalid-params", "Bad Request", "Invalid Telegram threadId.");
+        }
+        await this.#telegram.closeForumTopic(roomId, parsed);
+    }
+
+    async reopenTopic(roomId: string, threadId: string): Promise<void> {
+        if (this.#telegram.reopenForumTopic === undefined) {
+            throw new Error("Telegram reopenForumTopic is unavailable on this transport.");
+        }
+        const parsed = parseTelegramThreadId(threadId);
+        if (parsed === undefined) {
+            throw new HttpError(400, "invalid-params", "Bad Request", "Invalid Telegram threadId.");
+        }
+        await this.#telegram.reopenForumTopic(roomId, parsed);
+    }
+
+    async deleteTopic(roomId: string, threadId: string): Promise<void> {
+        if (this.#telegram.deleteForumTopic === undefined) {
+            throw new Error("Telegram deleteForumTopic is unavailable on this transport.");
+        }
+        const parsed = parseTelegramThreadId(threadId);
+        if (parsed === undefined) {
+            throw new HttpError(400, "invalid-params", "Bad Request", "Invalid Telegram threadId.");
+        }
+        await this.#telegram.deleteForumTopic(roomId, parsed);
+    }
+
+    async createInviteLink(
+        roomId: string,
+        options?: ChatInviteLinkOptions,
+    ): Promise<ChatInviteLink> {
+        if (this.#telegram.createChatInviteLink === undefined) {
+            throw new Error("Telegram createChatInviteLink is unavailable on this transport.");
+        }
+        return await this.#telegram.createChatInviteLink(roomId, options);
+    }
+
+    async editInviteLink(
+        roomId: string,
+        inviteLink: string,
+        options?: ChatInviteLinkOptions,
+    ): Promise<ChatInviteLink> {
+        if (this.#telegram.editChatInviteLink === undefined) {
+            throw new Error("Telegram editChatInviteLink is unavailable on this transport.");
+        }
+        return await this.#telegram.editChatInviteLink(roomId, inviteLink, options);
+    }
+
+    async revokeInviteLink(roomId: string, inviteLink: string): Promise<ChatInviteLink> {
+        if (this.#telegram.revokeChatInviteLink === undefined) {
+            throw new Error("Telegram revokeChatInviteLink is unavailable on this transport.");
+        }
+        return await this.#telegram.revokeChatInviteLink(roomId, inviteLink);
+    }
+
+    async getMember(roomId: string, userId: string): Promise<ChatMemberDetails | null> {
+        if (this.#telegram.getChatMemberDetails === undefined) {
+            throw new Error("Telegram getChatMemberDetails is unavailable on this transport.");
+        }
+        return await this.#telegram.getChatMemberDetails(roomId, userId);
+    }
+
+    async restrictMember(
+        roomId: string,
+        userId: string,
+        permissions: ChatDefaultPermissions,
+        options?: { readonly untilDateSec?: number },
+    ): Promise<void> {
+        if (this.#telegram.restrictChatMember === undefined) {
+            throw new Error("Telegram restrictChatMember is unavailable on this transport.");
+        }
+        await this.#telegram.restrictChatMember(roomId, userId, permissions, options);
+    }
+
+    async banMember(
+        roomId: string,
+        userId: string,
+        options?: { readonly untilDateSec?: number; readonly revokeMessages?: boolean },
+    ): Promise<void> {
+        if (this.#telegram.banChatMember === undefined) {
+            throw new Error("Telegram banChatMember is unavailable on this transport.");
+        }
+        await this.#telegram.banChatMember(roomId, userId, options);
+    }
+
+    async unbanMember(
+        roomId: string,
+        userId: string,
+        options?: { readonly onlyIfBanned?: boolean },
+    ): Promise<void> {
+        if (this.#telegram.unbanChatMember === undefined) {
+            throw new Error("Telegram unbanChatMember is unavailable on this transport.");
+        }
+        await this.#telegram.unbanChatMember(roomId, userId, options);
+    }
+
+    async approveJoinRequest(roomId: string, userId: string): Promise<void> {
+        if (this.#telegram.approveChatJoinRequest === undefined) {
+            throw new Error("Telegram approveChatJoinRequest is unavailable on this transport.");
+        }
+        await this.#telegram.approveChatJoinRequest(roomId, userId);
+    }
+
+    async declineJoinRequest(roomId: string, userId: string): Promise<void> {
+        if (this.#telegram.declineChatJoinRequest === undefined) {
+            throw new Error("Telegram declineChatJoinRequest is unavailable on this transport.");
+        }
+        await this.#telegram.declineChatJoinRequest(roomId, userId);
+    }
+
+    async promoteMember(
+        roomId: string,
+        userId: string,
+        options: ChatPromoteMemberOptions,
+    ): Promise<void> {
+        if (this.#telegram.promoteChatMember === undefined) {
+            throw new Error("Telegram promoteChatMember is unavailable on this transport.");
+        }
+        await this.#telegram.promoteChatMember(roomId, userId, options);
+    }
+
     async downloadMedia(
         mediaRef: string,
         options?: ChatDownloadOptions,
@@ -494,6 +855,10 @@ export default class TelegramAdapter implements ChatAdapter {
     #convertEvent(event: TelegramInboundEvent): ChatInboundEvent {
         switch (event.kind) {
             case "bot_group_joined":
+                this.#roomDetailsCache.delete(event.group.chatId);
+                if (event.botPermissions !== undefined) {
+                    this.#botPermissionsHints.set(event.group.chatId, event.botPermissions);
+                }
                 return {
                     kind: "bot_room_joined",
                     room: toChatRoom(event.group),
@@ -502,8 +867,13 @@ export default class TelegramAdapter implements ChatAdapter {
                     ...(event.previousBotRole !== undefined
                         ? { previousBotRole: event.previousBotRole }
                         : {}),
+                    ...(event.botPermissions !== undefined
+                        ? { botPermissions: event.botPermissions }
+                        : {}),
                 };
             case "bot_group_left":
+                this.#roomDetailsCache.delete(event.chatId);
+                this.#botPermissionsHints.delete(event.chatId);
                 return {
                     kind: "bot_room_left",
                     engine: TELEGRAM_ENGINE,
@@ -517,11 +887,24 @@ export default class TelegramAdapter implements ChatAdapter {
                     role: event.role,
                 };
             case "group_migrated":
+                this.#roomDetailsCache.delete(event.oldChatId);
+                this.#botPermissionsHints.delete(event.oldChatId);
                 return {
                     kind: "room_migrated",
                     engine: TELEGRAM_ENGINE,
                     oldRoomId: event.oldChatId,
                     newRoomId: event.newChatId,
+                };
+            case "chat_join_request":
+                return {
+                    kind: "join_request",
+                    room: toChatRoom(event.group),
+                    applicant: toChatParticipant(event.applicant),
+                    dateSec: event.dateSec,
+                    ...(event.bio !== undefined ? { bio: event.bio } : {}),
+                    ...(event.inviteLinkName !== undefined
+                        ? { inviteLinkName: event.inviteLinkName }
+                        : {}),
                 };
             case "topic_updated":
                 return {
@@ -558,6 +941,8 @@ export default class TelegramAdapter implements ChatAdapter {
                     promptText: event.promptText,
                     ...(media !== undefined ? { media } : {}),
                     ...(replyToMedia !== undefined ? { replyToMedia } : {}),
+                    ...(event.edited === true ? { edited: true } : {}),
+                    ...(event.isAutomaticForward === true ? { isAutomaticForward: true } : {}),
                 };
             }
             case "direct_message": {
