@@ -57,7 +57,7 @@ import {
 } from "./PlurnkAcpBridge.ts";
 import { buildWebSessionUrl, SingleServiceBackend } from "./PlurnkBackend.ts";
 import { formatTranscriptRecord, passiveStreamUri } from "./TranscriptRecord.ts";
-import { createUnixSocketFetch } from "./UnixSocketFetch.ts";
+import { createUnixSocketFetch } from "@plurnk/plurnk-contracts/port";
 
 class MockTelegramTransport implements TelegramTransport {
     readonly #parser: TelegramClient;

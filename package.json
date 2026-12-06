@@ -2,7 +2,14 @@
     "name": "@plurnk/plurnkbot",
     "version": "0.2.0",
     "description": "Self-hosted Telegram bot and embeddable Telegram-to-Plurnk ACP bridge.",
-    "keywords": ["plurnk", "telegram", "acp", "mcp", "bot", "agent"],
+    "keywords": [
+        "plurnk",
+        "telegram",
+        "acp",
+        "mcp",
+        "bot",
+        "agent"
+    ],
     "type": "module",
     "license": "MIT",
     "engines": {
@@ -57,19 +64,23 @@
     },
     "dependencies": {
         "@agentclientprotocol/sdk": "^2.12.1",
-        "@modelcontextprotocol/server": "^2.4.0",
-        "@plurnk/plurnk-acp": "^5.1.0",
-        "@plurnk/plurnk-contracts": "^12.0.0",
-        "@plurnk/plurnk-meta": "^4.2.0",
+        "@modelcontextprotocol/server": "2.4.0",
+        "@plurnk/plurnk-acp": "^5.3.0",
+        "@plurnk/plurnk-contracts": "^12.2.0",
+        "@plurnk/plurnk-meta": "^4.3.0",
         "@possumtech/sqlrite": "^7.0.0"
     },
     "devDependencies": {
-        "@eslint/js": "10.0.1",
-        "@plurnk/plurnk-service": "^11.0.0",
+        "@eslint/js": "^10.0.1",
+        "@plurnk/plurnk-service": "^11.2.0",
         "@plurnk/plurnk-spec-check": "^0.3.0",
         "@types/node": "^26.6.11",
-        "eslint": "10.16.0",
-        "globals": "17.15.0",
+        "eslint": "^10.16.0",
+        "globals": "^17.15.0",
         "typescript": "^7.0.2"
+    },
+    "allowScripts": {
+        "exifreader@4.57.0": false,
+        "protobufjs@7.6.6": false
     }
 }

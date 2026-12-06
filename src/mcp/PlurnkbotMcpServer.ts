@@ -19,7 +19,7 @@ import {
     type McpHttpHandler,
     type Resource,
 } from "@modelcontextprotocol/server";
-import { isLoopbackHost, isRecord } from "@plurnk/plurnk-contracts";
+import { buildMcpResourceUri, isLoopbackHost, isRecord } from "@plurnk/plurnk-contracts";
 import {
     DEFAULT_MAX_MEDIA_BYTES,
     isTextMediaMimeType,
@@ -34,6 +34,7 @@ import {
 } from "../chat/ChatBridge.ts";
 import type { BoundWorkspace, ChatMediaRecord, ChatStateStore } from "../chat/ChatStateStore.ts";
 import HttpError from "../HttpError.ts";
+import { PACKAGE_VERSION } from "../Version.ts";
 
 export const MCP_ENDPOINT_PATH = "/mcp";
 export const DEFAULT_MCP_ALIAS = "plurnkbot";
@@ -50,10 +51,8 @@ export function buildChatMediaResourceUri(messageId: string, fileName?: string):
     return `chat://media/${encodedId}/${encodeURIComponent(cleanName)}`;
 }
 
-export function buildPlurnkMcpResourceUri(mcpAlias: string, resourceUri: string): string {
-    const cleanAlias = mcpAlias.trim().toLowerCase();
-    return `${cleanAlias}:///resources/${encodeURIComponent(resourceUri)}`;
-}
+export const buildPlurnkMcpResourceUri: (mcpAlias: string, resourceUri: string) => string =
+    buildMcpResourceUri;
 
 function isSafeOpaqueSegment(segment: string): boolean {
     if (
@@ -343,7 +342,7 @@ export default class PlurnkbotMcpServer {
 
     #buildServer(): McpServer {
         const server = new McpServer(
-            { name: "plurnkbot", version: "0.1.0" },
+            { name: "plurnkbot", version: PACKAGE_VERSION },
             { capabilities: { tools: {}, resources: {} } },
         );
 

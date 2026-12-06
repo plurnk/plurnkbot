@@ -2,6 +2,8 @@
 // Engine-neutral chat adapter contract separating Plurnk bridge mechanics from
 // any specific messaging platform (Telegram, Discord, Slack, Matrix, Signal, etc.).
 
+import { isBinaryMimetype, stripMimetypeParameters } from "@plurnk/plurnk-contracts";
+
 export type ChatEngine = string;
 export type ChatMemberRole = "admin" | "member";
 
@@ -16,52 +18,22 @@ export type ChatMediaKind =
 
 export const DEFAULT_MAX_MEDIA_BYTES = 10 * 1024 * 1024;
 
-const SUPPORTED_MEDIA_EXACT_TYPES = new Set([
-    "application/pdf",
-    "application/json",
-    "application/jsonl",
-    "application/x-ndjson",
-    "application/xml",
-    "application/yaml",
-    "application/x-yaml",
-    "application/toml",
-    "application/javascript",
-    "application/typescript",
-    "application/sql",
-    "application/csv",
-    "application/xhtml+xml",
-    "application/markdown",
-]);
-
-const TEXT_MEDIA_EXACT_TYPES = new Set([
-    "application/json",
-    "application/jsonl",
-    "application/x-ndjson",
-    "application/xml",
-    "application/yaml",
-    "application/x-yaml",
-    "application/toml",
-    "application/javascript",
-    "application/typescript",
-    "application/sql",
-    "application/csv",
-    "application/xhtml+xml",
-    "application/markdown",
-]);
-
 export function isSupportedMediaMimeType(mimeType: string): boolean {
-    const clean = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+    const clean = stripMimetypeParameters(mimeType);
     if (clean.length === 0) return false;
-    if (clean.startsWith("image/") || clean.startsWith("audio/") || clean.startsWith("text/")) {
+    if (
+        clean.startsWith("image/") ||
+        clean.startsWith("audio/") ||
+        clean === "application/pdf"
+    ) {
         return true;
     }
-    return SUPPORTED_MEDIA_EXACT_TYPES.has(clean);
+    return !isBinaryMimetype(clean);
 }
 
 export function isTextMediaMimeType(mimeType: string): boolean {
-    const clean = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
-    if (clean.startsWith("text/")) return true;
-    return TEXT_MEDIA_EXACT_TYPES.has(clean);
+    const clean = stripMimetypeParameters(mimeType);
+    return clean.length > 0 && !isBinaryMimetype(clean);
 }
 
 export interface ChatParticipant {

@@ -8,8 +8,10 @@ import {
     agent as createAcpAgent,
     methods,
     PROTOCOL_VERSION,
+    RequestError,
     type AgentConnection,
 } from "@agentclientprotocol/sdk/experimental/v2/unstable";
+import { Problems } from "@plurnk/plurnk-contracts";
 import TelegramAdapter, { TELEGRAM_ENGINE } from "../adapters/telegram/TelegramAdapter.ts";
 import TelegramClient, {
     TELEGRAM_WEBHOOK_PATH,
@@ -27,6 +29,7 @@ import TelegramClient, {
 import { markdownToTelegramHtml } from "../adapters/telegram/TelegramFormatting.ts";
 import { readConfig } from "../Config.ts";
 import Plurnkbot from "../Plurnkbot.ts";
+import type { ChatParticipant } from "./ChatAdapter.ts";
 import ChatBridge, {
     DEFAULT_GROUP_BOT_COMMANDS,
     DEFAULT_PRIVATE_BOT_COMMANDS,
@@ -1174,10 +1177,10 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         assert.equal(logReadRequests.length, 1);
         assert.deepEqual(logReadRequests[0], {
             kind: "entry.read",
+            workspaceId: 1,
+            workspace: "alpha-renamed",
+            session: "chat",
             params: {
-                workspaceId: 1,
-                workspace: "alpha-renamed",
-                session: "chat",
                 target: "log:///2/1/3/done",
             },
         });
@@ -1400,38 +1403,6 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                                     workspaces: [],
                                     largest: [],
                                     measuredAt: "2026-12-01T00:00:00.000Z",
-                                };
-                            }
-                            if (params.kind === "service.storage.reclaim") {
-                                return {
-                                    bytesBefore: 85_000_000,
-                                    bytesAfter: 83_951_424,
-                                    reclaimedBytes: 1_048_576,
-                                    retiredPackets: 0,
-                                    retiredResponses: 0,
-                                    collectedItems: 0,
-                                    collectedDerivations: 0,
-                                    collectedContents: 0,
-                                    reclaimedPages: 256,
-                                    status: {
-                                        state: "normal",
-                                        scope: "auto",
-                                        quotaBytes: 104857600,
-                                        pressureThreshold: 0.8,
-                                        headroomBytes: 8_388_608,
-                                        usedBytes: 83_951_424,
-                                        percent: 80,
-                                        reclaimableBytes: 0,
-                                        breakdown: {
-                                            filesBytes: 40_000_000,
-                                            extendedBytes: 15_000_000,
-                                            sessionsBytes: 24_000_000,
-                                            otherBytes: 4_951_424,
-                                        },
-                                        workspaces: [],
-                                        largest: [],
-                                        measuredAt: "2026-12-01T00:00:01.000Z",
-                                    },
                                 };
                             }
                             return { results: [{ status: 200 }] };
@@ -2002,7 +1973,12 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         assert.equal(recordedPromptMeta.at(-1)?.reply, false);
         assert.equal(recordedPromptMeta.at(-1)?.wake, false);
 
-        // 4. Passive ACP service.storage.status + service.storage.reclaim + DM /storage commands + connectOwner
+        // 4. Passive ACP service.storage.status + unlisted read-only DM /storage + connectOwner
+        assert.equal(
+            DEFAULT_PRIVATE_BOT_COMMANDS.some((c) => c.command === "storage"),
+            false,
+            "DEFAULT_PRIVATE_BOT_COMMANDS must omit manual /storage chores",
+        );
         const target = { ownerId: "1001", origin: `http://127.0.0.1:${daemonPort}` };
         const storage = await acpBridge.getStorageStatus(target, { refresh: true });
         assert.ok(storage !== null);
@@ -2039,7 +2015,8 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                     m.text.includes("Files ") &&
                     m.text.includes("Extended ") &&
                     m.text.includes("Sessions ") &&
-                    m.text.includes("Other "),
+                    m.text.includes("Other ") &&
+                    !m.text.includes("/storage reclaim"),
             ),
         );
 
@@ -2053,12 +2030,7 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             text: "/storage reclaim",
         });
         assert.ok(
-            telegram.sent.some(
-                (m) =>
-                    m.chatId === "1001" &&
-                    m.text.includes("Reclaimed 1.0 MiB") &&
-                    m.text.includes("state: normal"),
-            ),
+            telegram.sent.some((m) => m.chatId === "1001" && m.text === "Usage: /storage"),
         );
 
         // 5. External workspace/deleted Watch notification reconciles bound room + DM preference
@@ -2085,5 +2057,418 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         assert.equal(await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100888"), null);
         assert.equal(await store.getDmPreference("1001"), null);
         assert.equal(bridgeErrors.length, 0);
+    });
+
+    it("{§plurnkbot-chat-bridge} handles disconnected gate rebinding, elicitation replyToMessageId, closePassiveStream on topic closure, rate-limited 507 owner warnings, and audience-safe 507 errors", async (t) => {
+        const store = await SqliteChatStateStore.open(":memory:");
+        t.after(() => store.close());
+
+        const telegram = new InteractiveMockTelegram("plurnkbot");
+        telegram.roles.set("-100991:1001", "admin");
+        const adapter = new TelegramAdapter({ telegram, botHandle: "plurnkbot" });
+        const backend = new SingleServiceBackend({
+            plurnkUrl: "http://127.0.0.1:1066",
+            ownerIds: ["1001"],
+            discoverRemoteWorkspaces: true,
+        });
+
+        const closedStreams: Array<{ workspaceId: string; target: string }> = [];
+        const unboundRefs: Array<{ namespace: string; reference: string }> = [];
+        const promptRefs: Array<{ namespace: string; reference: string } | undefined> = [];
+        let failStorageStatus = false;
+        let failPassiveAppend507 = false;
+        let failPrompt507 = false;
+        let clockMs = 1_700_000_000_000;
+
+        const stubAcp: AcpBridgePort = {
+            async promptSession(req: PromptSessionRequest): Promise<PromptSessionReceipt> {
+                promptRefs.push(req.reference);
+                if (failPrompt507) {
+                    const problem = Problems.create(
+                        "storage",
+                        "quota-exceeded",
+                        507,
+                        "Workspace 'plurnkbot' storage usage (10.1 MiB) meets or exceeds the 10.0 MiB quota.",
+                        {
+                            recovery: "Remove unused files or sessions.",
+                            retryable: false,
+                        },
+                        { title: "Storage Quota Exceeded" },
+                    );
+                    throw new RequestError(-32000, "Storage Quota Exceeded", problem);
+                }
+                return {
+                    messageId: req.messageId,
+                    loopId: 1,
+                    acpSessionId: `1#${req.sessionName}`,
+                    daemonWorkspaceId: 1,
+                };
+            },
+            async appendPassiveStream(req: PassiveStreamAppendRequest): Promise<PassiveStreamResult> {
+                if (failPassiveAppend507) {
+                    const problem = Problems.create(
+                        "storage",
+                        "quota-exceeded",
+                        507,
+                        "Quota exceeded.",
+                    );
+                    throw new RequestError(-32000, "Quota exceeded", problem);
+                }
+                return {
+                    entryId: 1,
+                    target: req.target,
+                    channel: "",
+                    mimetype: "application/jsonl",
+                    state: "passive",
+                    firstLine: 1,
+                    lines: 1,
+                    retainedBytes: req.content.length,
+                    created: true,
+                };
+            },
+            async closePassiveStream(req) {
+                closedStreams.push({ workspaceId: req.workspaceId, target: req.target });
+                return {
+                    entryId: 1,
+                    target: req.target,
+                    channel: "",
+                    mimetype: "application/jsonl",
+                    state: "closed",
+                    firstLine: 1,
+                    lines: 1,
+                    retainedBytes: 0,
+                    created: false,
+                };
+            },
+            async unbindSessionReference(req) {
+                unboundRefs.push({ namespace: req.namespace, reference: req.reference });
+                return true;
+            },
+            async listWorkspaces() {
+                return [
+                    { id: 2, name: "repo_ws", projectRoot: null, projectLabel: "Repo" },
+                ];
+            },
+            async getStorageStatus() {
+                if (failStorageStatus) {
+                    throw new Error("daemon offline");
+                }
+                return {
+                    state: "normal",
+                    scope: "auto",
+                    quotaBytes: 10_485_760,
+                    pressureThreshold: 0.8,
+                    headroomBytes: 2_097_152,
+                    usedBytes: 1_048_576,
+                    percent: 10,
+                    reclaimableBytes: 0,
+                    breakdown: {
+                        filesBytes: 512_000,
+                        extendedBytes: 256_000,
+                        sessionsBytes: 128_000,
+                        otherBytes: 152_576,
+                    },
+                    workspaces: [],
+                    largest: [],
+                    measuredAt: "2026-12-05T00:00:00.000Z",
+                };
+            },
+            async stopOwner() {},
+            async stopAll() {},
+        };
+
+        const bridge = new ChatBridge({
+            botHandle: "plurnkbot",
+            store,
+            backend,
+            adapter,
+            acpBridge: stubAcp,
+            storageWarningCooldownMs: 60_000,
+            now: () => clockMs,
+        });
+
+        const alice: ChatParticipant = {
+            engine: TELEGRAM_ENGINE,
+            userId: "1001",
+            username: "alice",
+            displayName: "Alice",
+            isBot: false,
+        };
+
+        // 1. Bind group room -> wake records session.reference -> topic close calls closePassiveStream -> /bind unbinds old reference
+        await bridge.processEvent({
+            kind: "bot_room_joined",
+            room: { engine: TELEGRAM_ENGINE, roomId: "-100991", title: "Ops" },
+            actor: alice,
+            botRole: "admin",
+        });
+        await bridge.processEvent({
+            kind: "room_message",
+            room: { engine: TELEGRAM_ENGINE, roomId: "-100991", title: "Ops" },
+            sender: alice,
+            messageId: "10",
+            threadId: "77",
+            topicTitle: "Incident 77",
+            replyToMessageId: null,
+            dateSec: 1_700_000_001,
+            rawText: "@plurnkbot status",
+            isMention: true,
+            isReplyToBot: false,
+            isCommand: false,
+            promptText: "status",
+        });
+        assert.deepEqual(promptRefs.at(-1), {
+            namespace: "telegram",
+            reference: "-100991#77",
+        });
+
+        await bridge.processEvent({
+            kind: "topic_updated",
+            room: { engine: TELEGRAM_ENGINE, roomId: "-100991", title: "Ops" },
+            threadId: "77",
+            closed: true,
+        });
+        assert.deepEqual(closedStreams, [
+            { workspaceId: "plurnkbot_ops", target: "telegram:///topic-77.jsonl" },
+        ]);
+
+        await bridge.processEvent({
+            kind: "room_message",
+            room: { engine: TELEGRAM_ENGINE, roomId: "-100991", title: "Ops" },
+            sender: alice,
+            messageId: "11",
+            threadId: null,
+            topicTitle: null,
+            replyToMessageId: null,
+            dateSec: 1_700_000_002,
+            rawText: "/bind repo_ws",
+            isMention: false,
+            isReplyToBot: false,
+            isCommand: true,
+            promptText: "/bind repo_ws",
+        });
+        assert.deepEqual(unboundRefs, [{ namespace: "telegram", reference: "-100991" }]);
+
+        // 2. Disconnected proposal gate keeps DM card intact and rebinds cleanly on reconnect
+        const ac1 = new AbortController();
+        let resolvedFirst = false;
+        await bridge.deliverProposal({
+            requestId: "req_disc_1",
+            ownerId: "1001",
+            workspaceId: "repo_ws",
+            sessionName: GROUP_SESSION_NAME,
+            title: "sh: uptime",
+            description: "Check host uptime",
+            op: "sh",
+            target: null,
+            logEntryId: 501,
+            signal: ac1.signal,
+            resolve: () => {
+                resolvedFirst = true;
+                return true;
+            },
+        });
+        const cardCountAfterFirst = telegram.sent.filter((m) => m.chatId === "1001").length;
+        ac1.abort("disconnected");
+        assert.equal(
+            telegram.edits.some((e) => e.text.includes("Resolved elsewhere")),
+            false,
+            "transient disconnect must NOT mark live DM proposal card as resolved/expired",
+        );
+
+        // Tapping while disconnected prompts user to retry without destroying card
+        await bridge.processEvent({
+            kind: "interaction",
+            engine: TELEGRAM_ENGINE,
+            interactionId: "cb_disc_1",
+            actor: alice,
+            roomId: "1001",
+            isDirectMessage: true,
+            messageId: telegram.sent.findLast((m) => m.chatId === "1001")!.messageId,
+            threadId: null,
+            data: "prop:a:req_disc_1",
+        });
+        assert.equal(resolvedFirst, false);
+
+        // Reconnect replays the same logEntryId=501 -> rebinds in place without sending a duplicate DM card!
+        const ac2 = new AbortController();
+        let resolvedSecond: string | null = null;
+        await bridge.deliverProposal({
+            requestId: "req_disc_2",
+            ownerId: "1001",
+            workspaceId: "repo_ws",
+            sessionName: GROUP_SESSION_NAME,
+            title: "sh: uptime",
+            description: "Check host uptime",
+            op: "sh",
+            target: null,
+            logEntryId: 501,
+            signal: ac2.signal,
+            resolve: (decision) => {
+                resolvedSecond = decision;
+                return true;
+            },
+        });
+        assert.equal(
+            telegram.sent.filter((m) => m.chatId === "1001").length,
+            cardCountAfterFirst,
+            "reconnected gate must rebind existing DM card without posting duplicate",
+        );
+        await bridge.processEvent({
+            kind: "interaction",
+            engine: TELEGRAM_ENGINE,
+            interactionId: "cb_disc_2",
+            actor: alice,
+            roomId: "1001",
+            isDirectMessage: true,
+            messageId: telegram.sent.findLast((m) => m.chatId === "1001")!.messageId,
+            threadId: null,
+            data: "prop:a:req_disc_1",
+        });
+        assert.equal(resolvedSecond, "allow");
+
+        // 3. Elicitation threads replyToMessageId in owner DM & remote_cancelled collapses card
+        const acElic = new AbortController();
+        await bridge.deliverElicitation({
+            kind: "form",
+            requestId: "elic_reply_1",
+            ownerId: "1001",
+            workspaceId: "plurnkbot",
+            sessionName: "dm",
+            message: "Choose region:",
+            fieldName: "region",
+            valueType: "string",
+            choices: [{ value: "us", title: "US" }],
+            replyToMessageId: "888",
+            signal: acElic.signal,
+            accept: () => true,
+            decline: () => true,
+            cancel: () => true,
+        });
+        const elicDm = telegram.sent.findLast((m) => m.chatId === "1001");
+        assert.equal(elicDm?.options?.replyToMessageId, "888");
+        acElic.abort("remote_cancelled");
+        assert.ok(telegram.edits.some((e) => e.text.includes("Resolved elsewhere or expired.")));
+
+        // 4. Rate-limited owner DM warning on storage/changed (exceeded) & passive 507 + audience-safe 507 replies
+        const dmBeforeWarn = telegram.sent.filter((m) => m.chatId === "1001").length;
+        await bridge.handleStorageChanged({
+            ownerId: "1001",
+            state: "exceeded",
+            usedBytes: 11_000_000,
+            quotaBytes: 10_485_760,
+            percent: 105,
+            reclaimableBytes: 0,
+            workspaceId: 1,
+        });
+        assert.equal(
+            telegram.sent.filter((m) => m.chatId === "1001").length,
+            dmBeforeWarn + 1,
+            "exceeded storage/changed must DM owner",
+        );
+        // Immediate duplicate passive 507 within cooldown is suppressed
+        failPassiveAppend507 = true;
+        await bridge.processEvent({
+            kind: "room_message",
+            room: { engine: TELEGRAM_ENGINE, roomId: "-100991", title: "Ops" },
+            sender: alice,
+            messageId: "12",
+            threadId: null,
+            topicTitle: null,
+            replyToMessageId: null,
+            dateSec: 1_700_000_010,
+            rawText: "ambient message while over quota",
+            isMention: false,
+            isReplyToBot: false,
+            isCommand: false,
+            promptText: "ambient message while over quota",
+        });
+        assert.equal(
+            telegram.sent.filter((m) => m.chatId === "1001").length,
+            dmBeforeWarn + 1,
+            "rate limiter suppresses duplicate 507 DM warning inside cooldown",
+        );
+        // Resetting to normal clears cooldown so next exceeded warns again
+        await bridge.handleStorageChanged({
+            ownerId: "1001",
+            state: "normal",
+            usedBytes: 2_000_000,
+            quotaBytes: 10_485_760,
+            percent: 19,
+            reclaimableBytes: 0,
+            workspaceId: 1,
+        });
+        await bridge.handleStorageChanged({
+            ownerId: "1001",
+            state: "exceeded",
+            usedBytes: 11_000_000,
+            quotaBytes: 10_485_760,
+            percent: 105,
+            reclaimableBytes: 0,
+            workspaceId: 1,
+        });
+        assert.equal(telegram.sent.filter((m) => m.chatId === "1001").length, dmBeforeWarn + 2);
+        failPassiveAppend507 = false;
+
+        // Audience-safe 507 in room vs detailed unwrapped Problem in owner DM
+        failPrompt507 = true;
+        await bridge.processEvent({
+            kind: "room_message",
+            room: { engine: TELEGRAM_ENGINE, roomId: "-100991", title: "Ops" },
+            sender: alice,
+            messageId: "13",
+            threadId: null,
+            topicTitle: null,
+            replyToMessageId: null,
+            dateSec: 1_700_000_011,
+            rawText: "@plurnkbot write summary",
+            isMention: true,
+            isReplyToBot: false,
+            isCommand: false,
+            promptText: "write summary",
+        });
+        const roomErr = telegram.sent.findLast((m) => m.chatId === "-100991");
+        assert.equal(
+            roomErr?.text,
+            "Storage quota reached for this workspace. Ask the workspace owner to free space.",
+        );
+
+        await bridge.processEvent({
+            kind: "direct_message",
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
+            sender: alice,
+            messageId: "14",
+            dateSec: 1_700_000_012,
+            text: "write note",
+        });
+        const ownerErr = telegram.sent.findLast((m) => m.chatId === "1001");
+        assert.ok(
+            ownerErr !== undefined &&
+                ownerErr.text.includes("10.1 MiB") &&
+                ownerErr.text.includes("Remove unused files or sessions.") &&
+                !ownerErr.text.includes("/storage reclaim"),
+            `expected unwrapped 507 Problem detail + recovery in owner DM, got: ${ownerErr?.text}`,
+        );
+
+        // 5. getStorageStatus failure is caught and replies cleanly
+        failStorageStatus = true;
+        clockMs += 120_000;
+        await bridge.processEvent({
+            kind: "direct_message",
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
+            sender: alice,
+            messageId: "15",
+            dateSec: 1_700_000_015,
+            text: "/storage",
+        });
+        assert.ok(
+            telegram.sent.some(
+                (m) =>
+                    m.chatId === "1001" &&
+                    m.text === "Could not read storage status from Plurnk right now.",
+            ),
+        );
     });
 });

@@ -5,7 +5,11 @@
 // transcripts (<engine>:///<session>.jsonl), DM workspace/session/storage commands, and ACP/Watch reply delivery.
 import { createHash } from "node:crypto";
 import {
+    buildMcpResourceUri,
     formatProblemSummary,
+    formatStorageStatusReport,
+    formatStorageUsageLine,
+    parseStorageSummary,
     Problems,
     sanitizeActorDisplayName,
     sanitizeActorHandle,
@@ -18,10 +22,7 @@ import {
     type GroupWakePolicy,
 } from "../Config.ts";
 import HttpError from "../HttpError.ts";
-import {
-    buildChatMediaResourceUri,
-    buildPlurnkMcpResourceUri,
-} from "../mcp/PlurnkbotMcpServer.ts";
+import { buildChatMediaResourceUri } from "../mcp/PlurnkbotMcpServer.ts";
 import {
     DEFAULT_MAX_MEDIA_BYTES,
     isSupportedMediaMimeType,
@@ -48,6 +49,8 @@ import type {
     PlurnkTargetCoords,
     PromptAttachment,
     RemoteWorkspaceSummary,
+    SessionExternalReference,
+    StorageChangedEvent,
     WorkspaceDeletedEvent,
     WorkspaceRenamedEvent,
 } from "./PlurnkAcpBridge.ts";
@@ -70,7 +73,6 @@ export const DEFAULT_PRIVATE_BOT_COMMANDS: readonly ChatCommand[] = Object.freez
     { command: "sessions", description: "List and switch active DM session" },
     { command: "new", description: "Create a workspace (/new <id> [label])" },
     { command: "status", description: "Show active workspace and session" },
-    { command: "storage", description: "Inspect storage usage or reclaim space" },
     { command: "help", description: "Show Plurnkbot commands and status" },
 ]);
 export const DEFAULT_GROUP_BOT_COMMANDS: readonly ChatCommand[] = Object.freeze([
@@ -92,6 +94,7 @@ const MAX_MEDIA_RECORDS_PER_WORKSPACE = 2000;
 const INLINE_PROGRESS_EDIT_INTERVAL_MS = 1500;
 const MAX_PENDING_INLINE_TURNS = 512;
 const PENDING_INLINE_TTL_MS = 15 * 60 * 1000;
+const DEFAULT_STORAGE_WARNING_COOLDOWN_MS = 15 * 60 * 1000;
 
 export interface ChatBridgeOptions {
     readonly botHandle: string;
@@ -102,6 +105,7 @@ export interface ChatBridgeOptions {
     readonly acpBridge: AcpBridgePort;
     readonly typingIntervalMs?: number;
     readonly ownerAdminCheckTtlMs?: number;
+    readonly storageWarningCooldownMs?: number;
     readonly mcpAlias?: string | null;
     readonly maxMediaBytes?: number;
     readonly allowPublicGroups?: boolean;
@@ -281,7 +285,8 @@ interface PendingProposalRecord {
     readonly messageId: string;
     readonly summaryMarkdown: string;
     readonly groupNotice?: { readonly roomId: string; readonly messageId: string };
-    readonly proposal: AgentProposalRequest;
+    proposal: AgentProposalRequest;
+    disconnected: boolean;
     settled: boolean;
 }
 
@@ -292,8 +297,9 @@ interface PendingElicitationRecord {
     readonly roomId: string;
     readonly messageId: string;
     readonly summaryMarkdown: string;
-    readonly elicitation: AgentElicitationRequest;
+    elicitation: AgentElicitationRequest;
     readonly expectsFreeText: boolean;
+    disconnected: boolean;
     settled: boolean;
 }
 
@@ -360,6 +366,7 @@ export default class ChatBridge {
     readonly #acpBridge: AcpBridgePort;
     readonly #typingIntervalMs: number;
     readonly #ownerAdminCheckTtlMs: number;
+    readonly #storageWarningCooldownMs: number;
     readonly #mcpAlias: string | null;
     readonly #maxMediaBytes: number;
     readonly #allowPublicGroups: boolean;
@@ -376,6 +383,7 @@ export default class ChatBridge {
     readonly #typingHandles = new Map<string, TypingHandle>();
     readonly #ownerAdminVerifiedAt = new Map<string, number>();
     readonly #lastDmEngineByOwner = new Map<string, ChatEngine>();
+    readonly #storageWarningSentAtByOwner = new Map<string, number>();
 
     constructor(options: ChatBridgeOptions) {
         this.#botHandle = options.botHandle.trim().replace(/^@+/u, "");
@@ -394,6 +402,8 @@ export default class ChatBridge {
         this.#typingIntervalMs = options.typingIntervalMs ?? DEFAULT_TYPING_INTERVAL_MS;
         this.#ownerAdminCheckTtlMs =
             options.ownerAdminCheckTtlMs ?? DEFAULT_OWNER_ADMIN_CHECK_TTL_MS;
+        this.#storageWarningCooldownMs =
+            options.storageWarningCooldownMs ?? DEFAULT_STORAGE_WARNING_COOLDOWN_MS;
         this.#mcpAlias =
             typeof options.mcpAlias === "string" && options.mcpAlias.trim().length > 0
                 ? options.mcpAlias.trim().toLowerCase()
@@ -627,6 +637,13 @@ export default class ChatBridge {
         const key = `${event.ownerId}:${event.workspaceId}:${event.sessionName}`;
         if (event.state === "terminated") {
             this.#stopTyping(key);
+            if (event.phase === "idle") {
+                this.#settleDisconnectedGatesForSession(
+                    event.ownerId,
+                    event.workspaceId,
+                    event.sessionName,
+                );
+            }
             return;
         }
         void this.#resolveDeliveryTarget(event.ownerId, event.workspaceId, event.sessionName)
@@ -636,6 +653,116 @@ export default class ChatBridge {
                 }
             })
             .catch(() => undefined);
+    }
+
+    async handleStorageChanged(event: StorageChangedEvent): Promise<void> {
+        const summary = parseStorageSummary(event);
+        if (summary === null) return;
+        if (summary.state === "normal" || summary.state === "unlimited") {
+            this.#storageWarningSentAtByOwner.delete(event.ownerId);
+            return;
+        }
+        if (summary.state === "exceeded") {
+            await this.#notifyOwnerStorageExceeded(
+                event.ownerId,
+                formatStorageUsageLine(summary),
+            );
+        }
+    }
+
+    async #notifyOwnerStorageExceeded(ownerId: string, usageSummary?: string): Promise<void> {
+        const now = this.#now();
+        const lastSentAt = this.#storageWarningSentAtByOwner.get(ownerId);
+        if (
+            lastSentAt !== undefined &&
+            this.#storageWarningCooldownMs > 0 &&
+            now - lastSentAt < this.#storageWarningCooldownMs
+        ) {
+            return;
+        }
+        const engine = this.#lastDmEngineByOwner.get(ownerId) ?? this.#defaultEngine;
+        const adapter = this.#adapterFor(engine);
+        if (adapter === null) return;
+        const ownerChatUserId = await this.#resolveOwnerChatUserId(ownerId, adapter.engine).catch(
+            () => null,
+        );
+        if (ownerChatUserId === null) return;
+        this.#storageWarningSentAtByOwner.set(ownerId, now);
+        const usagePart =
+            usageSummary !== undefined && usageSummary.length > 0 ? ` (${usageSummary})` : "";
+        await adapter
+            .sendDirectMessage(
+                ownerChatUserId,
+                `⚠️ **Storage quota reached**${usagePart} — room stream recording and new workspace writes are paused until space is freed.`,
+                { format: "markdown" },
+            )
+            .catch(() => undefined);
+    }
+
+    #settleDisconnectedGatesForSession(
+        ownerId: string,
+        workspaceId: string,
+        sessionName: string,
+    ): void {
+        for (const [reqId, record] of [...this.#pendingProposals]) {
+            if (
+                !record.settled &&
+                record.disconnected &&
+                record.ownerId === ownerId &&
+                record.proposal.workspaceId === workspaceId &&
+                record.proposal.sessionName === sessionName
+            ) {
+                record.settled = true;
+                this.#pendingProposals.delete(reqId);
+                const adapter = this.#adapterFor(record.engine);
+                void adapter
+                    ?.editMessage?.(
+                        record.roomId,
+                        record.messageId,
+                        `${record.summaryMarkdown}\n\n*Resolved elsewhere or expired.*`,
+                        { format: "markdown", buttons: [] },
+                    )
+                    .catch(() => undefined);
+                if (record.groupNotice !== undefined) {
+                    void adapter
+                        ?.editMessage?.(
+                            record.groupNotice.roomId,
+                            record.groupNotice.messageId,
+                            "*Approval resolved elsewhere or expired.*",
+                            { format: "markdown", buttons: [] },
+                        )
+                        .catch(() => undefined);
+                }
+            }
+        }
+        for (const [reqId, record] of [...this.#pendingElicitations]) {
+            if (
+                !record.settled &&
+                record.disconnected &&
+                record.ownerId === ownerId &&
+                record.elicitation.workspaceId === workspaceId &&
+                record.elicitation.sessionName === sessionName
+            ) {
+                record.settled = true;
+                this.#pendingElicitations.delete(reqId);
+                if (this.#activeTextElicitationByOwner.get(record.ownerId) === record) {
+                    this.#activeTextElicitationByOwner.delete(record.ownerId);
+                }
+                const adapter = this.#adapterFor(record.engine);
+                const statusNote =
+                    record.elicitation.kind === "url"
+                        ? "*Completed or dismissed.*"
+                        : "*Resolved elsewhere or expired.*";
+                void adapter
+                    ?.editMessage?.(
+                        record.roomId,
+                        record.messageId,
+                        `${record.summaryMarkdown}\n\n${statusNote}`,
+                        { format: "markdown", buttons: [] },
+                    )
+                    .catch(() => undefined);
+            }
+        }
     }
 
     async handleWorkspaceDeleted(event: WorkspaceDeletedEvent): Promise<void> {
@@ -712,6 +839,27 @@ export default class ChatBridge {
             );
         }
 
+        for (const [reqId, existing] of this.#pendingProposals) {
+            const sameIdentity =
+                proposal.logEntryId !== null
+                    ? existing.proposal.logEntryId === proposal.logEntryId
+                    : existing.proposal.title === proposal.title &&
+                      existing.proposal.target === proposal.target;
+            if (
+                !existing.settled &&
+                existing.disconnected &&
+                existing.ownerId === proposal.ownerId &&
+                existing.proposal.workspaceId === proposal.workspaceId &&
+                existing.proposal.sessionName === proposal.sessionName &&
+                sameIdentity
+            ) {
+                existing.proposal = proposal;
+                existing.disconnected = false;
+                this.#attachProposalAbort(reqId, existing, adapter);
+                return;
+            }
+        }
+
         const isGroupTarget = target.kind === "group";
         const header = isGroupTarget
             ? `**Approval requested** (*${sanitizeMarkdownInline(workspace?.label ?? proposal.workspaceId)}* · ${formatInlineCode(`#${proposal.sessionName}`)})`
@@ -773,6 +921,7 @@ export default class ChatBridge {
                 .catch(() => null);
             if (fallbackId !== null) {
                 const onFallbackAbort = (): void => {
+                    if (proposal.signal.reason === "disconnected") return;
                     void adapter
                         .editMessage?.(
                             target.roomId,
@@ -818,14 +967,27 @@ export default class ChatBridge {
             summaryMarkdown,
             ...(groupNotice !== undefined ? { groupNotice } : {}),
             proposal,
+            disconnected: false,
             settled: false,
         };
         this.#pendingProposals.set(proposal.requestId, record);
+        this.#attachProposalAbort(proposal.requestId, record, adapter);
+    }
 
+    #attachProposalAbort(
+        requestId: string,
+        record: PendingProposalRecord,
+        adapter: ChatAdapter,
+    ): void {
+        const currentProposal = record.proposal;
         const onAbort = (): void => {
-            if (record.settled) return;
+            if (record.settled || record.proposal !== currentProposal) return;
+            if (currentProposal.signal.reason === "disconnected") {
+                record.disconnected = true;
+                return;
+            }
             record.settled = true;
-            this.#pendingProposals.delete(proposal.requestId);
+            this.#pendingProposals.delete(requestId);
             void adapter
                 .editMessage?.(
                     record.roomId,
@@ -845,10 +1007,10 @@ export default class ChatBridge {
                     .catch(() => undefined);
             }
         };
-        if (proposal.signal.aborted) {
+        if (currentProposal.signal.aborted) {
             onAbort();
         } else {
-            proposal.signal.addEventListener("abort", onAbort, { once: true });
+            currentProposal.signal.addEventListener("abort", onAbort, { once: true });
         }
     }
 
@@ -867,6 +1029,32 @@ export default class ChatBridge {
             throw new Error(
                 `No ${adapter.engine} user identity resolved for owner ${elicitation.ownerId}.`,
             );
+        }
+
+        for (const [reqId, existing] of this.#pendingElicitations) {
+            const sameElicitation =
+                elicitation.kind === "url" && existing.elicitation.kind === "url"
+                    ? existing.elicitation.elicitationId === elicitation.elicitationId
+                    : elicitation.kind === "form" && existing.elicitation.kind === "form"
+                      ? existing.elicitation.fieldName === elicitation.fieldName &&
+                        existing.elicitation.message === elicitation.message
+                      : false;
+            if (
+                !existing.settled &&
+                existing.disconnected &&
+                existing.ownerId === elicitation.ownerId &&
+                existing.elicitation.workspaceId === elicitation.workspaceId &&
+                existing.elicitation.sessionName === elicitation.sessionName &&
+                sameElicitation
+            ) {
+                existing.elicitation = elicitation;
+                existing.disconnected = false;
+                if (existing.expectsFreeText) {
+                    this.#activeTextElicitationByOwner.set(existing.ownerId, existing);
+                }
+                this.#attachElicitationAbort(reqId, existing, adapter);
+                return;
+            }
         }
 
         const contextLabel = formatInlineCode(
@@ -927,9 +1115,16 @@ export default class ChatBridge {
             buttons = [[{ text: "❌ Cancel", callbackData: `elic:x:${elicitation.requestId}` }]];
         }
 
+        const replyToMessageId =
+            !isGroupSessionName(elicitation.sessionName) &&
+            elicitation.replyToMessageId !== undefined &&
+            (adapter.isValidMessageId?.(elicitation.replyToMessageId) ?? true)
+                ? elicitation.replyToMessageId
+                : undefined;
         const dmSent = await adapter.sendDirectMessage(ownerChatUserId, summaryMarkdown, {
             format: "markdown",
             buttons,
+            ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
         });
         if (dmSent.messageId === null) {
             throw new Error("Chat adapter did not return a messageId for elicitation card.");
@@ -944,22 +1139,35 @@ export default class ChatBridge {
             summaryMarkdown,
             elicitation,
             expectsFreeText,
+            disconnected: false,
             settled: false,
         };
         this.#pendingElicitations.set(elicitation.requestId, record);
         if (expectsFreeText) {
             this.#activeTextElicitationByOwner.set(elicitation.ownerId, record);
         }
+        this.#attachElicitationAbort(elicitation.requestId, record, adapter);
+    }
 
+    #attachElicitationAbort(
+        requestId: string,
+        record: PendingElicitationRecord,
+        adapter: ChatAdapter,
+    ): void {
+        const currentElicitation = record.elicitation;
         const onAbort = (): void => {
-            if (record.settled) return;
+            if (record.settled || record.elicitation !== currentElicitation) return;
+            if (currentElicitation.signal.reason === "disconnected") {
+                record.disconnected = true;
+                return;
+            }
             record.settled = true;
-            this.#pendingElicitations.delete(elicitation.requestId);
+            this.#pendingElicitations.delete(requestId);
             if (this.#activeTextElicitationByOwner.get(record.ownerId) === record) {
                 this.#activeTextElicitationByOwner.delete(record.ownerId);
             }
             const statusNote =
-                elicitation.kind === "url"
+                currentElicitation.kind === "url"
                     ? "*Completed or dismissed.*"
                     : "*Resolved elsewhere or expired.*";
             void adapter
@@ -971,10 +1179,10 @@ export default class ChatBridge {
                 )
                 .catch(() => undefined);
         };
-        if (elicitation.signal.aborted) {
+        if (currentElicitation.signal.aborted) {
             onAbort();
         } else {
-            elicitation.signal.addEventListener("abort", onAbort, { once: true });
+            currentElicitation.signal.addEventListener("abort", onAbort, { once: true });
         }
     }
 
@@ -1268,13 +1476,52 @@ export default class ChatBridge {
         await this.#pauseRoomForOwnerDemotion(event.room.engine, event.room.roomId);
     }
 
+    #roomSessionReference(
+        engine: ChatEngine,
+        roomId: string,
+        threadId: string | null,
+    ): SessionExternalReference {
+        return {
+            namespace: engine,
+            reference: threadId !== null ? `${roomId}#${threadId}` : roomId,
+        };
+    }
+
+    async #unbindRoomReference(
+        ownerId: string,
+        workspaceId: string,
+        engine: ChatEngine,
+        roomId: string,
+    ): Promise<void> {
+        if (this.#acpBridge.unbindSessionReference === undefined) return;
+        try {
+            const service = await this.#backend.ensureService(ownerId, workspaceId);
+            await this.#acpBridge.unbindSessionReference({
+                ...this.#serviceTarget(ownerId, service),
+                namespace: engine,
+                reference: roomId,
+            });
+        } catch (error) {
+            this.#onError?.("session-reference-unbind", error);
+        }
+    }
+
     async #onRoomMigrated(
         engine: ChatEngine,
         oldRoomId: string,
         newRoomId: string,
     ): Promise<void> {
+        const existing = await this.#store.getWorkspaceByRoom(engine, oldRoomId);
         this.#clearOwnerAdminCacheForRoom(engine, oldRoomId);
         await this.#store.migrateWorkspaceRoom(engine, oldRoomId, newRoomId);
+        if (existing !== null) {
+            await this.#unbindRoomReference(
+                existing.ownerId,
+                existing.workspaceId,
+                engine,
+                oldRoomId,
+            );
+        }
     }
 
     async #onTopicUpdated(
@@ -1285,6 +1532,7 @@ export default class ChatBridge {
             event.room.roomId,
         );
         if (workspace === null) return;
+        const sessionName = sessionNameForThread(event.threadId);
         if (event.title !== undefined) {
             await this.#store.upsertTopic(workspace.id, event.threadId, event.title, event.closed);
             if (workspace.active && this.#acpBridge.setSessionTitle !== undefined) {
@@ -1302,7 +1550,12 @@ export default class ChatBridge {
                         ...(workspace.daemonWorkspaceId !== null
                             ? { daemonWorkspaceId: workspace.daemonWorkspaceId }
                             : {}),
-                        sessionName: sessionNameForThread(event.threadId),
+                        sessionName,
+                        reference: this.#roomSessionReference(
+                            event.room.engine,
+                            event.room.roomId,
+                            event.threadId,
+                        ),
                         title: event.title,
                     });
                 } catch (error) {
@@ -1311,6 +1564,30 @@ export default class ChatBridge {
             }
         } else if (event.closed !== undefined) {
             await this.#store.updateTopicClosed(workspace.id, event.threadId, event.closed);
+        }
+        if (
+            event.closed === true &&
+            workspace.active &&
+            this.#acpBridge.closePassiveStream !== undefined
+        ) {
+            try {
+                const service = await this.#backend.ensureService(
+                    workspace.ownerId,
+                    workspace.workspaceId,
+                );
+                await this.#acpBridge.closePassiveStream({
+                    ...this.#serviceTarget(workspace.ownerId, service),
+                    workspaceId: workspace.workspaceId,
+                    ...(workspace.daemonWorkspaceId !== null
+                        ? { daemonWorkspaceId: workspace.daemonWorkspaceId }
+                        : {}),
+                    target: passiveStreamUri(event.room.engine, sessionName),
+                });
+            } catch (error) {
+                if (Problems.fromError(error)?.status !== 404) {
+                    this.#onError?.("passive-stream-close", error);
+                }
+            }
         }
     }
 
@@ -1499,6 +1776,12 @@ export default class ChatBridge {
         const currentRoom = await this.#store.getWorkspaceByRoom(engine, roomId);
         if (currentRoom !== null && currentRoom.workspaceId !== workspaceId) {
             await this.#store.detachRoomFromWorkspace(engine, roomId);
+            await this.#unbindRoomReference(
+                currentRoom.ownerId,
+                currentRoom.workspaceId,
+                engine,
+                roomId,
+            );
         }
 
         const remote = await this.#discoverRemoteWorkspaces(ownerId);
@@ -1552,7 +1835,7 @@ export default class ChatBridge {
                 this.#store.getChatMedia !== undefined &&
                 isSupportedMediaMimeType(item.mimeType) &&
                 withinLimit
-                    ? buildPlurnkMcpResourceUri(
+                    ? buildMcpResourceUri(
                           this.#mcpAlias,
                           buildChatMediaResourceUri(messageId, item.fileName),
                       )
@@ -1853,6 +2136,11 @@ export default class ChatBridge {
         }
 
         const proposalPolicy = this.#resolveProposalPolicy(workspace);
+        const roomReference = this.#roomSessionReference(
+            event.room.engine,
+            event.room.roomId,
+            event.threadId,
+        );
         try {
             const receipt = await this.#acpBridge.promptSession({
                 ...this.#serviceTarget(workspace.ownerId, service),
@@ -1864,6 +2152,7 @@ export default class ChatBridge {
                     ? { daemonWorkspaceId: workspace.daemonWorkspaceId }
                     : {}),
                 sessionName,
+                reference: roomReference,
                 actor: formatChatActor(event.sender),
                 text: promptParts.join("\n"),
                 ...(attachments.length > 0 ? { attachments } : {}),
@@ -1893,6 +2182,7 @@ export default class ChatBridge {
                         workspaceId: workspace.workspaceId,
                         daemonWorkspaceId: receipt.daemonWorkspaceId,
                         sessionName,
+                        reference: roomReference,
                         title: topicTitle,
                     })
                     .catch(() => undefined);
@@ -1906,6 +2196,7 @@ export default class ChatBridge {
                     this.#formatUserFailure(
                         error,
                         "Could not dispatch your message to Plurnk right now. Try again shortly.",
+                        "room",
                     ),
                     { replyToMessageId: event.messageId, ...threadSendOpt },
                 )
@@ -1951,6 +2242,12 @@ export default class ChatBridge {
                 await adapter.answerInteraction?.(event.interactionId, {
                     text: "Only the workspace owner can approve or reject proposals from private DM.",
                     showAlert: true,
+                });
+                return;
+            }
+            if (record.disconnected) {
+                await adapter.answerInteraction?.(event.interactionId, {
+                    text: "Reconnecting to Plurnk — please tap again in a moment.",
                 });
                 return;
             }
@@ -2016,6 +2313,12 @@ export default class ChatBridge {
                 await adapter.answerInteraction?.(event.interactionId, {
                     text: "Only the workspace owner can answer from private DM.",
                     showAlert: true,
+                });
+                return;
+            }
+            if (record.disconnected) {
+                await adapter.answerInteraction?.(event.interactionId, {
+                    text: "Reconnecting to Plurnk — please tap again in a moment.",
                 });
                 return;
             }
@@ -2324,7 +2627,6 @@ export default class ChatBridge {
                     "/session <name> — target a specific session (default: dm)\n" +
                     "/new <workspaceId> [label] — create a workspace\n" +
                     "/status — show current DM target\n" +
-                    "/storage [reclaim] — inspect storage usage or reclaim free space\n" +
                     `Inline: type @${this.#botHandle} <question> in any chat` +
                     webLine,
             );
@@ -2467,6 +2769,7 @@ export default class ChatBridge {
                         this.#formatUserFailure(
                             error,
                             `Could not create workspace "${rawId}" on Plurnk right now.`,
+                            "owner",
                         ),
                         { replyToMessageId: event.messageId },
                     );
@@ -2497,6 +2800,14 @@ export default class ChatBridge {
         if (slash !== null && slash.command === "cancel") {
             const pendingText = this.#activeTextElicitationByOwner.get(ownerId);
             if (pendingText !== undefined && !pendingText.settled) {
+                if (pendingText.disconnected) {
+                    await adapter?.sendMessage(
+                        event.roomId,
+                        "Reconnecting to Plurnk — please run /cancel again in a moment.",
+                        { replyToMessageId: event.messageId },
+                    );
+                    return;
+                }
                 pendingText.settled = true;
                 this.#pendingElicitations.delete(pendingText.elicitation.requestId);
                 this.#activeTextElicitationByOwner.delete(ownerId);
@@ -2529,6 +2840,7 @@ export default class ChatBridge {
             if (
                 pendingText !== undefined &&
                 !pendingText.settled &&
+                !pendingText.disconnected &&
                 pendingText.expectsFreeText &&
                 pendingText.elicitation.kind === "form"
             ) {
@@ -2582,6 +2894,7 @@ export default class ChatBridge {
                     this.#formatUserFailure(
                         error,
                         "Could not reach Plurnk right now. Try again shortly.",
+                        "owner",
                     ),
                     { replyToMessageId: event.messageId },
                 )
@@ -2665,6 +2978,7 @@ export default class ChatBridge {
                     this.#formatUserFailure(
                         error,
                         "Could not dispatch your message to Plurnk right now. Try again shortly.",
+                        "owner",
                     ),
                     { replyToMessageId: event.messageId },
                 )
@@ -2846,20 +3160,27 @@ export default class ChatBridge {
         sessionName: string,
         line: string,
     ): Promise<void> {
-        await this.#acpBridge.appendPassiveStream({
-            ...this.#serviceTarget(workspace.ownerId, service),
-            ...(service.workspacePath !== undefined
-                ? { workspacePath: service.workspacePath }
-                : {}),
-            workspaceId: workspace.workspaceId,
-            ...(workspace.daemonWorkspaceId !== null
-                ? { daemonWorkspaceId: workspace.daemonWorkspaceId }
-                : {}),
-            target: passiveStreamUri(workspace.engine, sessionName),
-            content: `${line}\n`,
-            mimetype: "application/jsonl",
-            mode: "append",
-        });
+        try {
+            await this.#acpBridge.appendPassiveStream({
+                ...this.#serviceTarget(workspace.ownerId, service),
+                ...(service.workspacePath !== undefined
+                    ? { workspacePath: service.workspacePath }
+                    : {}),
+                workspaceId: workspace.workspaceId,
+                ...(workspace.daemonWorkspaceId !== null
+                    ? { daemonWorkspaceId: workspace.daemonWorkspaceId }
+                    : {}),
+                target: passiveStreamUri(workspace.engine, sessionName),
+                content: `${line}\n`,
+                mimetype: "application/jsonl",
+                mode: "append",
+            });
+        } catch (error) {
+            if (Problems.fromError(error)?.status === 507) {
+                void this.#notifyOwnerStorageExceeded(workspace.ownerId);
+            }
+            throw error;
+        }
     }
 
     async #resolveDeliveryTarget(
@@ -3072,7 +3393,11 @@ export default class ChatBridge {
         return this.#groupProposals === "inherit" ? undefined : this.#groupProposals;
     }
 
-    #formatUserFailure(error: unknown, fallback: string): string {
+    #formatUserFailure(
+        error: unknown,
+        fallback: string,
+        audience: "owner" | "room" | "inline" = "room",
+    ): string {
         if (
             error instanceof HttpError &&
             (error.status === 429 ||
@@ -3087,7 +3412,17 @@ export default class ChatBridge {
         const problem = Problems.fromError(error);
         if (problem !== null) {
             if (problem.status === 507) {
-                return "Storage quota reached. Run /storage reclaim in DM, ask me to clean up old sessions/workspaces, or open Settings in Web.";
+                if (audience === "room") {
+                    return "Storage quota reached for this workspace. Ask the workspace owner to free space.";
+                }
+                if (audience === "inline") {
+                    return "Storage quota reached. Free space in your Plurnk workspace to continue.";
+                }
+                const summary = formatProblemSummary(problem);
+                if (summary.length > 0) {
+                    return summary;
+                }
+                return "Storage quota reached. Remove unneeded files or sessions in this workspace, or manage storage in Web Settings.";
             }
             const summary = formatProblemSummary(problem);
             if (summary.length > 0) {
@@ -3096,7 +3431,13 @@ export default class ChatBridge {
         }
         const text = error instanceof Error ? error.message : String(error);
         if (/quota-exceeded|insufficient storage|\b507\b/iu.test(text)) {
-            return "Storage quota reached. Run /storage reclaim in DM, ask me to clean up old sessions/workspaces, or open Settings in Web.";
+            if (audience === "room") {
+                return "Storage quota reached for this workspace. Ask the workspace owner to free space.";
+            }
+            if (audience === "inline") {
+                return "Storage quota reached. Free space in your Plurnk workspace to continue.";
+            }
+            return "Storage quota reached. Remove unneeded files or sessions in this workspace, or manage storage in Web Settings.";
         }
         return fallback;
     }
@@ -3109,15 +3450,9 @@ export default class ChatBridge {
         rawArgs: string,
     ): Promise<void> {
         const adapter = this.#adapterFor(engine);
-        const formatBytes = (bytes: number): string => {
-            if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GiB`;
-            if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-            if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-            return `${bytes} B`;
-        };
         const sub = rawArgs.trim().toLowerCase();
-        if (sub !== "" && sub !== "status" && sub !== "reclaim") {
-            await adapter?.sendMessage(roomId, "Usage: /storage or /storage reclaim", {
+        if (sub !== "" && sub !== "status") {
+            await adapter?.sendMessage(roomId, "Usage: /storage", {
                 replyToMessageId,
             });
             return;
@@ -3133,25 +3468,8 @@ export default class ChatBridge {
                 this.#formatUserFailure(
                     error,
                     "Could not reach your Plurnk service for storage telemetry.",
+                    "owner",
                 ),
-                { replyToMessageId },
-            );
-            return;
-        }
-        const target = this.#serviceTarget(ownerId, service);
-        if (sub === "reclaim") {
-            if (this.#acpBridge.reclaimStorage === undefined) {
-                await adapter?.sendMessage(
-                    roomId,
-                    "Storage reclamation is unavailable on this bridge.",
-                    { replyToMessageId },
-                );
-                return;
-            }
-            const result = await this.#acpBridge.reclaimStorage(target);
-            await adapter?.sendMessage(
-                roomId,
-                `Reclaimed ${formatBytes(result.reclaimedBytes)} (${formatBytes(result.bytesAfter)} used, state: ${result.status.state}).`,
                 { replyToMessageId },
             );
             return;
@@ -3164,22 +3482,29 @@ export default class ChatBridge {
             );
             return;
         }
-        const status = await this.#acpBridge.getStorageStatus(target, { refresh: true });
-        const quotaStr =
-            status.quotaBytes !== null
-                ? `${formatBytes(status.usedBytes)} / ${formatBytes(status.quotaBytes)}${status.percent !== null ? ` (${status.percent}%)` : ""}`
-                : `${formatBytes(status.usedBytes)} (unlimited)`;
-        const b = status.breakdown;
-        const lines = [
-            `Storage: ${quotaStr} [${status.state}]`,
-            `Files ${formatBytes(b.filesBytes)} · Extended ${formatBytes(b.extendedBytes)} · Sessions ${formatBytes(b.sessionsBytes)} · Other ${formatBytes(b.otherBytes)}`,
-        ];
-        if (status.reclaimableBytes > 0) {
-            lines.push(
-                `Reclaimable: ${formatBytes(status.reclaimableBytes)} (run /storage reclaim)`,
+        const target = this.#serviceTarget(ownerId, service);
+        let status;
+        try {
+            status = await this.#acpBridge.getStorageStatus(target, { refresh: true });
+        } catch (error) {
+            this.#onError?.("dm-storage", error);
+            await adapter?.sendMessage(
+                roomId,
+                this.#formatUserFailure(
+                    error,
+                    "Could not read storage status from Plurnk right now.",
+                    "owner",
+                ),
+                { replyToMessageId },
             );
+            return;
         }
-        await adapter?.sendMessage(roomId, lines.join("\n"), { replyToMessageId });
+        const report = formatStorageStatusReport(status, {
+            reclaimCommand: null,
+            includeWorkspace: false,
+            includeLargest: false,
+        });
+        await adapter?.sendMessage(roomId, report, { replyToMessageId });
     }
 
     #startTyping(
@@ -3373,6 +3698,7 @@ export default class ChatBridge {
             const failure = this.#formatUserFailure(
                 error,
                 "Could not reach Plurnk right now. Try again shortly.",
+                "inline",
             );
             const raw = `${formatInlineQuote(query)}\n\n🐹 ${failure}`;
             const fitted = adapter.fitInlineMessage?.(raw, "markdown") ?? {

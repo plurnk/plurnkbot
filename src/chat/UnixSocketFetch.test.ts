@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { createUnixSocketFetch, parseUnixSocketUrl } from "./UnixSocketFetch.ts";
+import { createUnixSocketFetch, parseUnixSocketUrl } from "../index.ts";
 
 describe("{§plurnkbot-backend-seam} UnixSocketFetch", () => {
     it("{§plurnkbot-backend-seam} parses http+unix URLs, streams responses, and handles body.cancel() without ERR_INVALID_STATE", async (t) => {

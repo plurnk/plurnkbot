@@ -4,7 +4,7 @@
 // PlurnkbotMcpServer) + loopback Fake Telegram Bot API + deterministic OpenAI SSE server.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Plurnkbot, readConfig, type DiagnosticEvent } from "../../src/index.ts";
+import { PlurnkAcpBridge, Plurnkbot, readConfig, type DiagnosticEvent } from "../../src/index.ts";
 import {
     bootRealPlurnkService,
     flattenChatMessages,
@@ -545,7 +545,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
         );
 
         // ------------------------------------------------------------------
-        // Scenario 5: Real DM /storage domain storage buckets
+        // Scenario 5: Real DM /storage domain storage buckets + quiescent session.reference.read
         // ------------------------------------------------------------------
         const sentBeforeScenario5 = fakeTg.sentMessages.length;
         fakeTg.pushUpdate({
@@ -568,10 +568,26 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
                             m.text.includes("Files ") &&
                             m.text.includes("Extended ") &&
                             m.text.includes("Sessions ") &&
-                            m.text.includes("Other "),
+                            m.text.includes("Other ") &&
+                            !m.text.includes("/storage reclaim"),
                     ),
             "Scenario 5 real /storage domain breakdown",
         );
+
+        // Verify real plurnk-service recorded the room's external session.reference on ensureSession
+        const acpCheckBridge = new PlurnkAcpBridge({ onReply: () => undefined });
+        t.after(() => acpCheckBridge.stopAll());
+        const boundRoomRef = await acpCheckBridge.readSessionReference({
+            ownerId: "1001",
+            origin: svc.origin,
+            namespace: "telegram",
+            reference: String(groupChatId),
+        });
+        assert.ok(
+            boundRoomRef !== null && boundRoomRef.workspaceId > 0 && boundRoomRef.sessionId > 0,
+            `expected external session.reference for telegram:${groupChatId}, got ${JSON.stringify(boundRoomRef)}`,
+        );
+        await acpCheckBridge.stopAll();
 
         // ------------------------------------------------------------------
         // Scenario 6: Inline Mode (@plurnkbot <query>) — zero-wake inline_query,

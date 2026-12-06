@@ -3,23 +3,10 @@
 // Standalone CLI entrypoint for @plurnk/plurnkbot.
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { parseEnv } from "node:util";
 import { readConfig, type Environment } from "./Config.ts";
 import Plurnkbot from "./Plurnkbot.ts";
-
-const PACKAGE_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
-
-function readPackageVersion(): string {
-    try {
-        const pkg = JSON.parse(readFileSync(resolve(PACKAGE_ROOT, "package.json"), "utf8")) as {
-            version?: unknown;
-        };
-        return typeof pkg.version === "string" ? pkg.version : "0.0.0";
-    } catch {
-        return "0.0.0";
-    }
-}
+import { PACKAGE_ROOT, PACKAGE_VERSION } from "./Version.ts";
 
 function assembleCliEnvironment(): Environment {
     const merged: Record<string, string | undefined> = {};
@@ -47,14 +34,14 @@ function assembleCliEnvironment(): Environment {
 }
 
 if (process.argv.includes("--version") || process.argv.includes("-v")) {
-    process.stdout.write(`@plurnk/plurnkbot@${readPackageVersion()}\n`);
+    process.stdout.write(`@plurnk/plurnkbot@${PACKAGE_VERSION}\n`);
     process.exit(0);
 }
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
     process.stdout.write(
         [
-            `plurnkbot (${readPackageVersion()}) — Self-hosted Telegram bot for Plurnk`,
+            `plurnkbot (${PACKAGE_VERSION}) — Self-hosted Telegram bot for Plurnk`,
             "",
             "Required environment variables:",
             "  TELEGRAM_BOT_TOKEN      Bot token from @BotFather",

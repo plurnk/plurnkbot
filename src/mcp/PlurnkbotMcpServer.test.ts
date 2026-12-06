@@ -236,9 +236,10 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
         });
         assert.equal(initRes.status, 200);
         const initJson = (await initRes.json()) as {
-            result: { protocolVersion: string; serverInfo: { name: string } };
+            result: { protocolVersion: string; serverInfo: { name: string; version: string } };
         };
         assert.equal(initJson.result.serverInfo.name, "plurnkbot");
+        assert.notEqual(initJson.result.serverInfo.version, "0.1.0");
 
         const listRes = await callMcp(mcpToken, "tg-111", {
             jsonrpc: "2.0",

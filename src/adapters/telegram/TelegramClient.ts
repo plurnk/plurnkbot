@@ -3,6 +3,11 @@
 // full-chat message parsing (Privacy Mode OFF), mention/reply/command wake detection,
 // reactions, inline keyboards, HTML formatting, and 4,096-char chunking.
 import { hkdfSync, timingSafeEqual } from "node:crypto";
+import {
+    extensionForMimetype,
+    mimetypeForExtension,
+    stripMimetypeParameters,
+} from "@plurnk/plurnk-contracts";
 import { DEFAULT_MAX_MEDIA_BYTES } from "../../chat/ChatAdapter.ts";
 import HttpError from "../../HttpError.ts";
 import { fitMarkdownForTelegramHtml, markdownToTelegramHtml } from "./TelegramFormatting.ts";
@@ -525,69 +530,15 @@ function isSafeInt(value: unknown): value is number {
 
 const MIME_TYPE_PATTERN = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/u;
 
-const EXTENSION_MIME_MAP: Readonly<Record<string, string>> = Object.freeze({
-    jpg: "image/jpeg",
-    jpeg: "image/jpeg",
-    png: "image/png",
-    webp: "image/webp",
-    gif: "image/gif",
-    pdf: "application/pdf",
-    ogg: "audio/ogg",
-    oga: "audio/ogg",
-    opus: "audio/ogg",
-    mp3: "audio/mpeg",
-    wav: "audio/wav",
-    flac: "audio/flac",
-    m4a: "audio/mp4",
-    aac: "audio/aac",
-    webm: "audio/webm",
-    txt: "text/plain",
-    md: "text/markdown",
-    json: "application/json",
-    jsonl: "application/jsonl",
-    ndjson: "application/jsonl",
-    csv: "text/csv",
-    xml: "application/xml",
-});
-
-const MIME_EXTENSION_MAP: Readonly<Record<string, string>> = Object.freeze({
-    "image/jpeg": ".jpg",
-    "image/png": ".png",
-    "image/webp": ".webp",
-    "image/gif": ".gif",
-    "application/pdf": ".pdf",
-    "audio/ogg": ".ogg",
-    "audio/opus": ".opus",
-    "audio/mpeg": ".mp3",
-    "audio/mp3": ".mp3",
-    "audio/wav": ".wav",
-    "audio/x-wav": ".wav",
-    "audio/flac": ".flac",
-    "audio/mp4": ".m4a",
-    "audio/x-m4a": ".m4a",
-    "audio/aac": ".aac",
-    "audio/webm": ".webm",
-    "text/plain": ".txt",
-    "text/markdown": ".md",
-    "application/json": ".json",
-    "application/jsonl": ".jsonl",
-    "application/x-ndjson": ".jsonl",
-    "text/csv": ".csv",
-    "application/xml": ".xml",
-});
-
 function normalizeMimeType(raw: unknown): string | null {
     if (typeof raw !== "string") return null;
-    const essence = (raw.split(";", 1)[0] ?? "").trim().toLowerCase();
+    const essence = stripMimetypeParameters(raw);
     return MIME_TYPE_PATTERN.test(essence) ? essence : null;
 }
 
 function inferMimeTypeFromFileName(fileName: string | null): string | null {
     if (fileName === null) return null;
-    const dot = fileName.lastIndexOf(".");
-    if (dot <= 0 || dot === fileName.length - 1) return null;
-    const ext = fileName.slice(dot + 1).toLowerCase();
-    return EXTENSION_MIME_MAP[ext] ?? null;
+    return mimetypeForExtension(fileName);
 }
 
 function sanitizeMediaFileName(raw: unknown): string | null {
@@ -603,7 +554,7 @@ function sanitizeMediaFileName(raw: unknown): string | null {
 }
 
 function defaultFileNameForMime(prefix: string, mimeType: string, fallbackExt: string): string {
-    const ext = MIME_EXTENSION_MAP[mimeType] ?? fallbackExt;
+    const ext = extensionForMimetype(mimeType) || fallbackExt;
     return `${prefix}${ext}`;
 }
 

@@ -152,11 +152,14 @@ export {
     type ServiceHibernatingEvent,
     type ServiceHibernatingNotification,
     type ServiceStorageQuotaState,
-    type ServiceStorageReclaimResult,
     type ServiceStorageStatus,
+    type SessionExternalReference,
     type SessionPhase,
+    type SessionReferenceRequest,
     type SetSessionTitleRequest,
     type StorageBreakdown,
+    type StorageChangedEvent,
+    type StorageChangedNotification,
     type WorkspaceDeletedEvent,
     type WorkspaceRenamedEvent,
 } from "./chat/PlurnkAcpBridge.ts";
@@ -180,7 +183,8 @@ export {
 export {
     createUnixSocketFetch,
     parseUnixSocketUrl,
-} from "./chat/UnixSocketFetch.ts";
+    type ParsedUnixSocketUrl,
+} from "@plurnk/plurnk-contracts/port";
 export {
     isValidWorkspaceId,
     readConfig,

@@ -29,25 +29,31 @@ import {
     type NotificationsConnectionState,
     type PassiveStreamResult,
     type ServiceHibernatingNotification,
-    type ServiceStorageReclaimResult,
     type ServiceStorageStatus,
     type SessionPhase,
     type SessionRepliedNotification,
     type StorageBreakdown,
+    type StorageChangedNotification,
 } from "@plurnk/plurnk-contracts";
+import { createUnixSocketFetch } from "@plurnk/plurnk-contracts/port";
+import { PACKAGE_VERSION } from "../Version.ts";
 import { isTextMediaMimeType } from "./ChatAdapter.ts";
-import { createUnixSocketFetch } from "./UnixSocketFetch.ts";
 
 export type {
     AcpSessionReferenceBinding,
     PassiveStreamResult,
     ServiceHibernatingNotification,
-    ServiceStorageReclaimResult,
     ServiceStorageStatus,
     SessionPhase,
     StorageBreakdown,
+    StorageChangedNotification,
 };
 export type ServiceStorageQuotaState = ServiceStorageStatus["state"];
+
+export interface SessionExternalReference {
+    readonly namespace: string;
+    readonly reference: string;
+}
 
 export const SUBSCRIBED_NOTIFICATION_EVENTS: readonly DaemonNotificationEvent[] = Object.freeze([
     "workspace/created",
@@ -63,6 +69,7 @@ export const SUBSCRIBED_NOTIFICATION_EVENTS: readonly DaemonNotificationEvent[] 
     "loop/interaction",
     "loop/gate-settled",
     "loop/terminated",
+    "storage/changed",
     "service/hibernating",
 ]);
 
@@ -109,6 +116,7 @@ export interface PromptSessionRequest extends PlurnkTargetCoords {
     readonly daemonWorkspaceId?: number;
     readonly workspacePath?: string;
     readonly sessionName: string;
+    readonly reference?: SessionExternalReference;
     readonly actor: ExteriorActorPayload;
     readonly text: string;
     readonly attachments?: readonly PromptAttachment[];
@@ -148,7 +156,13 @@ export interface SetSessionTitleRequest extends PlurnkTargetCoords {
     readonly daemonWorkspaceId?: number;
     readonly workspacePath?: string;
     readonly sessionName: string;
+    readonly reference?: SessionExternalReference;
     readonly title: string;
+}
+
+export interface SessionReferenceRequest extends PlurnkTargetCoords {
+    readonly namespace: string;
+    readonly reference: string;
 }
 
 export interface CreateWorkspaceRequest extends PlurnkTargetCoords {
@@ -248,6 +262,10 @@ export interface WorkspaceRenamedEvent {
     readonly newName: string;
 }
 
+export interface StorageChangedEvent extends StorageChangedNotification {
+    readonly ownerId: string;
+}
+
 export interface ServiceHibernatingEvent extends ServiceHibernatingNotification {
     readonly ownerId: string;
 }
@@ -257,6 +275,10 @@ export interface AcpBridgePort {
     appendPassiveStream(request: PassiveStreamAppendRequest): Promise<PassiveStreamResult>;
     closePassiveStream?(request: PassiveStreamCloseRequest): Promise<PassiveStreamResult>;
     setSessionTitle?(request: SetSessionTitleRequest): Promise<void>;
+    readSessionReference?(
+        request: SessionReferenceRequest,
+    ): Promise<AcpSessionReferenceBinding | null>;
+    unbindSessionReference?(request: SessionReferenceRequest): Promise<boolean>;
     listWorkspaces?(target: PlurnkTargetCoords): Promise<readonly RemoteWorkspaceSummary[]>;
     createWorkspace?(request: CreateWorkspaceRequest): Promise<RemoteWorkspaceSummary>;
     listSessions?(request: ListSessionsRequest): Promise<readonly RemoteSessionSummary[]>;
@@ -264,7 +286,6 @@ export interface AcpBridgePort {
         target: PlurnkTargetCoords,
         options?: { readonly refresh?: boolean },
     ): Promise<ServiceStorageStatus>;
-    reclaimStorage?(target: PlurnkTargetCoords): Promise<ServiceStorageReclaimResult>;
     connectOwner?(target: PlurnkTargetCoords): Promise<void>;
     stopOwner(ownerId: string): Promise<void>;
     stopAll(): Promise<void>;
@@ -278,6 +299,7 @@ export interface PlurnkAcpBridgeOptions {
     readonly onLoopState?: (event: AgentLoopStateEvent) => void;
     readonly onWorkspaceDeleted?: (event: WorkspaceDeletedEvent) => Promise<void> | void;
     readonly onWorkspaceRenamed?: (event: WorkspaceRenamedEvent) => Promise<void> | void;
+    readonly onStorageChanged?: (event: StorageChangedEvent) => Promise<void> | void;
     readonly onHibernating?: (event: ServiceHibernatingEvent) => Promise<void> | void;
     readonly onError?: (ownerId: string, stage: string, error: unknown) => void;
     readonly fetchImpl?: typeof globalThis.fetch;
@@ -292,6 +314,7 @@ interface BoundSession {
     readonly sessionName: string;
     readonly acpSessionId: string;
     readonly systemPrompt: string;
+    readonly referenceKey: string;
 }
 
 function isSafeHttpsUrl(rawUrl: string): boolean {
@@ -304,22 +327,13 @@ function isSafeHttpsUrl(rawUrl: string): boolean {
 
 function isWorkspaceNotFoundError(error: unknown): boolean {
     const problem = Problems.fromError(error);
-    if (problem !== null && problem.status === 404) {
-        return true;
+    if (problem !== null) {
+        return problem.status === 404;
     }
-    if (isRecord(error)) {
-        const data = isRecord(error.data) ? error.data : null;
-        if (data !== null) {
-            if (data.status === 404) return true;
-            if (typeof data.type === "string" && data.type.includes("workspace-not-found")) {
-                return true;
-            }
-        }
-        if (typeof error.message === "string" && /workspace-not-found|workspace .* not found/iu.test(error.message)) {
-            return true;
-        }
-    }
-    return false;
+    return (
+        error instanceof Error &&
+        /workspace-not-found|workspace .* not found/iu.test(error.message)
+    );
 }
 
 function parseTelegramSingleFieldForm(
@@ -398,6 +412,7 @@ class ServiceConnection {
     readonly #onLoopState: PlurnkAcpBridgeOptions["onLoopState"];
     readonly #onWorkspaceDeleted: PlurnkAcpBridgeOptions["onWorkspaceDeleted"];
     readonly #onWorkspaceRenamed: PlurnkAcpBridgeOptions["onWorkspaceRenamed"];
+    readonly #onStorageChanged: PlurnkAcpBridgeOptions["onStorageChanged"];
     readonly #onHibernating: PlurnkAcpBridgeOptions["onHibernating"];
     readonly #onError: PlurnkAcpBridgeOptions["onError"];
     readonly #notifications: NotificationsClient;
@@ -433,6 +448,7 @@ class ServiceConnection {
         this.#onLoopState = options.onLoopState;
         this.#onWorkspaceDeleted = options.onWorkspaceDeleted;
         this.#onWorkspaceRenamed = options.onWorkspaceRenamed;
+        this.#onStorageChanged = options.onStorageChanged;
         this.#onHibernating = options.onHibernating;
         this.#onError = options.onError;
 
@@ -489,7 +505,7 @@ class ServiceConnection {
             replayOnReconnect: "cursor",
             fetch: this.#fetchImpl,
             ...(this.#getAuthToken !== undefined ? { getToken: this.#getAuthToken } : {}),
-            clientInfo: { name: "plurnkbot", version: "0.2.0" },
+            clientInfo: { name: "plurnkbot", version: PACKAGE_VERSION },
             onSessionUpdate: async (notification) => {
                 await this.#handleSessionUpdate(notification);
             },
@@ -516,7 +532,7 @@ class ServiceConnection {
             replayOnReconnect: "none",
             fetch: this.#fetchImpl,
             ...(this.#getAuthToken !== undefined ? { getToken: this.#getAuthToken } : {}),
-            clientInfo: { name: "plurnkbot-passive", version: "0.2.0" },
+            clientInfo: { name: "plurnkbot-passive", version: PACKAGE_VERSION },
         });
     }
 
@@ -585,6 +601,7 @@ class ServiceConnection {
             request.sessionName,
             interactive,
             request.systemPrompt,
+            request.reference,
         );
         const client = await this.#activeClient();
         const promptBlocks: ContentBlock[] = [];
@@ -606,7 +623,7 @@ class ServiceConnection {
                     },
                 });
             } else if (attachment.kind === "audio") {
-                // Native ACP AudioContent with _meta.plurnk identity (#1642).
+                // Native ACP AudioContent with _meta.plurnk identity (plurnk/plurnk-service#1642).
                 promptBlocks.push({
                     type: "audio",
                     data: Buffer.from(attachment.bytes).toString("base64"),
@@ -728,12 +745,30 @@ class ServiceConnection {
             request.workspacePath,
             request.sessionName,
             false,
+            undefined,
+            request.reference,
         );
         const client = await this.#activeClient();
         await client.setSessionTitle({
             sessionId: bound.acpSessionId,
             title: request.title,
         });
+    }
+
+    async readSessionReference(
+        namespace: string,
+        reference: string,
+    ): Promise<AcpSessionReferenceBinding | null> {
+        this.#wakeNotifications();
+        const client = await this.#passiveActionClient();
+        return await client.action("session.reference.read", { namespace, reference });
+    }
+
+    async unbindSessionReference(namespace: string, reference: string): Promise<boolean> {
+        this.#wakeNotifications();
+        const client = await this.#activeClient();
+        const res = await client.action("session.reference.unbind", { namespace, reference });
+        return res.unbound;
     }
 
     async listWorkspaces(): Promise<readonly RemoteWorkspaceSummary[]> {
@@ -798,13 +833,6 @@ class ServiceConnection {
         return Validator.assertServiceStorageStatus(raw);
     }
 
-    async reclaimStorage(): Promise<ServiceStorageReclaimResult> {
-        this.#wakeNotifications();
-        const client = await this.#activeClient();
-        const raw = await client.action("service.storage.reclaim", {});
-        return Validator.assertServiceStorageReclaimResult(raw);
-    }
-
     async connect(): Promise<void> {
         await this.#waitNotificationsConnected(500);
         await this.#activeClient();
@@ -833,14 +861,18 @@ class ServiceConnection {
         sessionName: string,
         interactive: boolean,
         systemPrompt?: string,
+        reference?: SessionExternalReference,
     ): Promise<BoundSession> {
         const trimmedSystemPrompt = systemPrompt?.trim() ?? "";
-        const key = `${daemonWorkspaceId ?? workspaceName}#${sessionName}`;
-        const existing = this.#boundSessions.get(key);
+        const refKey =
+            reference !== undefined ? `|ref:${reference.namespace}:${reference.reference}` : "";
+        const key = `${daemonWorkspaceId ?? workspaceName}#${sessionName}${refKey}`;
+        const existing = this.#boundSessions.get(`${daemonWorkspaceId ?? workspaceName}#${sessionName}`);
         if (
             existing !== undefined &&
             this.#client.connected &&
-            (trimmedSystemPrompt.length === 0 || existing.systemPrompt === trimmedSystemPrompt)
+            (trimmedSystemPrompt.length === 0 || existing.systemPrompt === trimmedSystemPrompt) &&
+            (reference === undefined || existing.referenceKey === refKey)
         ) {
             return existing;
         }
@@ -850,23 +882,67 @@ class ServiceConnection {
         }
         const task = (async () => {
             const client = await this.#activeClient();
-            const created = await client.ensureSession({
-                cwd: workspacePath ?? "/",
-                ...(daemonWorkspaceId !== undefined
-                    ? { workspaceId: daemonWorkspaceId }
-                    : { workspaceName }),
-                sessionName,
-                ...(workspacePath !== undefined ? { projectRoot: workspacePath } : {}),
-                interactive,
-                ...(trimmedSystemPrompt.length > 0
-                    ? {
-                          systemPrompt: {
-                              mode: "append" as const,
-                              content: [{ type: "text" as const, text: trimmedSystemPrompt }],
-                          },
-                      }
-                    : {}),
-            });
+            const runEnsure = async () =>
+                await client.ensureSession({
+                    cwd: workspacePath ?? "/",
+                    ...(daemonWorkspaceId !== undefined
+                        ? { workspaceId: daemonWorkspaceId }
+                        : { workspaceName }),
+                    sessionName,
+                    ...(workspacePath !== undefined ? { projectRoot: workspacePath } : {}),
+                    ...(reference !== undefined ? { reference } : {}),
+                    interactive,
+                    ...(trimmedSystemPrompt.length > 0
+                        ? {
+                              systemPrompt: {
+                                  mode: "append" as const,
+                                  content: [{ type: "text" as const, text: trimmedSystemPrompt }],
+                              },
+                          }
+                        : {}),
+                });
+
+            let created;
+            try {
+                created = await runEnsure();
+            } catch (error) {
+                if (reference !== undefined && Problems.fromError(error)?.status === 409) {
+                    await client
+                        .action("session.reference.unbind", {
+                            namespace: reference.namespace,
+                            reference: reference.reference,
+                        })
+                        .catch(() => undefined);
+                    created = await runEnsure();
+                } else {
+                    throw error;
+                }
+            }
+
+            if (reference !== undefined && daemonWorkspaceId === undefined) {
+                const firstMeta =
+                    isRecord(created._meta) && isRecord(created._meta.plurnk)
+                        ? created._meta.plurnk
+                        : null;
+                const firstWs =
+                    firstMeta !== null && isRecord(firstMeta.workspace)
+                        ? firstMeta.workspace
+                        : null;
+                if (
+                    typeof firstWs?.name === "string" &&
+                    firstWs.name.length > 0 &&
+                    firstWs.name !== workspaceName
+                ) {
+                    await client
+                        .action("session.reference.unbind", {
+                            namespace: reference.namespace,
+                            reference: reference.reference,
+                        })
+                        .catch(() => undefined);
+                    created = await runEnsure();
+                }
+            }
+
             const meta =
                 isRecord(created._meta) && isRecord(created._meta.plurnk)
                     ? created._meta.plurnk
@@ -912,6 +988,7 @@ class ServiceConnection {
                 sessionName: resolvedSessionName,
                 acpSessionId: sessionIdStr,
                 systemPrompt: trimmedSystemPrompt,
+                referenceKey: refKey,
             };
             this.#workspaceNamesById.set(resolvedWsId, resolvedWsName);
             this.#boundSessions.set(`${resolvedWsId}#${resolvedSessionName}`, bound);
@@ -977,9 +1054,9 @@ class ServiceConnection {
         }
 
         const abortController = new AbortController();
-        gate.onCancelled(() => {
+        gate.onCancelled((reason) => {
             if (!abortController.signal.aborted) {
-                abortController.abort();
+                abortController.abort(reason);
             }
         });
 
@@ -1031,9 +1108,9 @@ class ServiceConnection {
         }
 
         const abortController = new AbortController();
-        gate.onCancelled(() => {
+        gate.onCancelled((reason) => {
             if (!abortController.signal.aborted) {
-                abortController.abort();
+                abortController.abort(reason);
             }
         });
 
@@ -1106,6 +1183,16 @@ class ServiceConnection {
     }
 
     async #handleNotification(envelope: DaemonNotification): Promise<void> {
+        if (envelope.event === "storage/changed") {
+            if (this.#onStorageChanged !== undefined) {
+                await this.#onStorageChanged({
+                    ownerId: this.#ownerId,
+                    ...envelope.data,
+                });
+            }
+            return;
+        }
+
         if (envelope.event === "workspace/created") {
             if (envelope.data.name.length > 0) {
                 this.#workspaceNamesById.set(envelope.data.id, envelope.data.name);
@@ -1451,6 +1538,18 @@ export default class PlurnkAcpBridge implements AcpBridgePort {
         await conn.setSessionTitle(request);
     }
 
+    async readSessionReference(
+        request: SessionReferenceRequest,
+    ): Promise<AcpSessionReferenceBinding | null> {
+        const conn = await this.#getOrCreateConnection(request);
+        return await conn.readSessionReference(request.namespace, request.reference);
+    }
+
+    async unbindSessionReference(request: SessionReferenceRequest): Promise<boolean> {
+        const conn = await this.#getOrCreateConnection(request);
+        return await conn.unbindSessionReference(request.namespace, request.reference);
+    }
+
     async listWorkspaces(target: PlurnkTargetCoords): Promise<readonly RemoteWorkspaceSummary[]> {
         const conn = await this.#getOrCreateConnection(target);
         return await conn.listWorkspaces();
@@ -1472,11 +1571,6 @@ export default class PlurnkAcpBridge implements AcpBridgePort {
     ): Promise<ServiceStorageStatus> {
         const conn = await this.#getOrCreateConnection(target);
         return await conn.getStorageStatus(options?.refresh);
-    }
-
-    async reclaimStorage(target: PlurnkTargetCoords): Promise<ServiceStorageReclaimResult> {
-        const conn = await this.#getOrCreateConnection(target);
-        return await conn.reclaimStorage();
     }
 
     async connectOwner(target: PlurnkTargetCoords): Promise<void> {

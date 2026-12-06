@@ -219,6 +219,9 @@ export default class Plurnkbot {
                     onWorkspaceRenamed: async (event) => {
                         await this.#chatBridge?.handleWorkspaceRenamed(event);
                     },
+                    onStorageChanged: async (event) => {
+                        await this.#chatBridge?.handleStorageChanged(event);
+                    },
                     onError: (ownerId, stage, error) => {
                         this.#onDiagnostic?.({
                             level: "warn",
