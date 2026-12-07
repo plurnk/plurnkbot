@@ -1199,6 +1199,91 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             state: "terminated",
         });
 
+        // 5b. Deleting workspace 2 ("beta") purges its reply-dedup ledger and never suppresses
+        //     SQLite-reused log_entry_rows.id (201) on workspace 1 or a re-created workspace 2!
+        sse.write(
+            `id: ep-1:16\nevent: workspace/deleted\ndata: ${JSON.stringify({
+                id: 16,
+                event: "workspace/deleted",
+                timestamp: Date.now(),
+                workspaceId: 2,
+                sessionId: null,
+                data: { id: 2, name: "beta", deletedFiles: true, reclaimedBytes: 4096 },
+            })}\n\n`,
+        );
+        sse.write(
+            `id: ep-1:17\nevent: session/replied\ndata: ${JSON.stringify({
+                id: 17,
+                event: "session/replied",
+                timestamp: Date.now(),
+                workspaceId: 1,
+                sessionId: 7,
+                data: {
+                    sessionId: 7,
+                    workspaceName: "alpha-renamed",
+                    sessionName: "chat",
+                    loopId: 45,
+                    loopSeq: 3,
+                    op: "done",
+                    uri: "log:///3/1/2/done",
+                    originMessageId: "79",
+                    reply: {
+                        id: 201,
+                        coordinate: "3/1/2",
+                        completion: 200,
+                        at: Date.now(),
+                        excerpt: "Reply reusing SQLite entry id 201 on workspace 1.",
+                        continued: false,
+                    },
+                },
+            })}\n\n`,
+        );
+        sse.write(
+            `id: ep-1:18\nevent: workspace/created\ndata: ${JSON.stringify({
+                id: 18,
+                event: "workspace/created",
+                timestamp: Date.now(),
+                workspaceId: 2,
+                sessionId: null,
+                data: { id: 2, name: "gamma", projectRoot: null, projectLabel: null },
+            })}\n\n`,
+        );
+        sse.write(
+            `id: ep-1:19\nevent: session/replied\ndata: ${JSON.stringify({
+                id: 19,
+                event: "session/replied",
+                timestamp: Date.now(),
+                workspaceId: 2,
+                sessionId: 8,
+                data: {
+                    sessionId: 8,
+                    workspaceName: "gamma",
+                    sessionName: "dm",
+                    loopId: 50,
+                    loopSeq: 1,
+                    op: "done",
+                    uri: "log:///1/1/1/done",
+                    reply: {
+                        id: 201,
+                        coordinate: "1/1/1",
+                        completion: 200,
+                        at: Date.now(),
+                        excerpt: "Reply reusing both workspaceId 2 and entry id 201 after delete.",
+                        continued: false,
+                    },
+                },
+            })}\n\n`,
+        );
+        await waitFor(
+            () => replies.length === 4,
+            "SQLite-reused reply id 201 delivered after workspace/deleted",
+        );
+        assert.equal(replies[2]?.text, "Reply reusing SQLite entry id 201 on workspace 1.");
+        assert.equal(
+            replies[3]?.text,
+            "Reply reusing both workspaceId 2 and entry id 201 after delete.",
+        );
+
         // 6. Multimodal ACP session/prompt wire encoding: image (with uri), audio (with & without uri), PDF blob resource, and UTF-8 text resource
         const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
         const oggBytes = new Uint8Array([0x4f, 0x67, 0x67, 0x53]);

@@ -430,9 +430,9 @@ class ServiceConnection {
     readonly #workspaceNamesById = new Map<number, string>();
     readonly #boundSessions = new Map<string, BoundSession>();
     readonly #ensureInFlight = new Map<string, Promise<BoundSession>>();
-    readonly #deliveredReplyIds = new Set<number>();
+    readonly #deliveredReplyIds = new Set<string>();
     readonly #deliveredReplyCoords = new Set<string>();
-    readonly #inFlightReplyIds = new Set<number>();
+    readonly #inFlightReplyIds = new Set<string>();
     readonly #connectWaiters = new Set<() => void>();
 
     #stopped = false;
@@ -1038,11 +1038,16 @@ class ServiceConnection {
 
     async #resolveSessionFromAcpId(
         acpSessionId: string,
-    ): Promise<{ readonly workspaceName: string; readonly sessionName: string } | null> {
+    ): Promise<{
+        readonly workspaceId: number | null;
+        readonly workspaceName: string;
+        readonly sessionName: string;
+    } | null> {
         for (const bound of this.#boundSessions.values()) {
             if (bound.acpSessionId === acpSessionId) {
                 const liveWs = this.#notifications.watchState.workspaces.get(bound.workspaceId);
                 return {
+                    workspaceId: bound.workspaceId,
                     workspaceName: liveWs?.name ?? bound.workspaceName,
                     sessionName: bound.sessionName,
                 };
@@ -1059,15 +1064,17 @@ class ServiceConnection {
         }
         const fromWatch = this.#notifications.watchState.workspaces.get(wsIdNum)?.name;
         if (fromWatch !== undefined) {
-            return { workspaceName: fromWatch, sessionName };
+            return { workspaceId: wsIdNum, workspaceName: fromWatch, sessionName };
         }
         const cached = this.#workspaceNamesById.get(wsIdNum);
         if (cached !== undefined) {
-            return { workspaceName: cached, sessionName };
+            return { workspaceId: wsIdNum, workspaceName: cached, sessionName };
         }
         const listed = await this.listWorkspaces().catch(() => []);
         const found = listed.find((ws) => ws.id === wsIdNum);
-        return found !== undefined ? { workspaceName: found.name, sessionName } : null;
+        return found !== undefined
+            ? { workspaceId: wsIdNum, workspaceName: found.name, sessionName }
+            : null;
     }
 
     async #handlePermissionGate(gate: PermissionGateController): Promise<void> {
@@ -1271,6 +1278,7 @@ class ServiceConnection {
         if (envelope.event === "workspace/deleted") {
             const { id, name, deletedFiles, reclaimedBytes } = envelope.data;
             this.#workspaceNamesById.delete(id);
+            this.#evictWorkspaceReplyKeys(id, name);
             for (const [key, bound] of [...this.#boundSessions]) {
                 if (bound.workspaceId === id) {
                     this.#boundSessions.delete(key);
@@ -1294,17 +1302,19 @@ class ServiceConnection {
             if (wsId !== null) {
                 this.#workspaceNamesById.set(wsId, replied.workspaceName);
             }
+            const wsScope = wsId !== null ? `id:${wsId}` : `name:${replied.workspaceName}`;
+            const replyIdKey = `${wsScope}#${replied.sessionName}:${replied.reply.id}`;
             const coordKey =
                 replied.reply.coordinate.length > 0
-                    ? `${replied.workspaceName}#${replied.sessionName}:${replied.reply.coordinate}`
+                    ? `${wsScope}#${replied.sessionName}:${replied.reply.coordinate}`
                     : null;
             if (
-                this.#hasDeliveredReply(replied.reply.id, coordKey) ||
-                this.#inFlightReplyIds.has(replied.reply.id)
+                this.#hasDeliveredReply(replyIdKey, coordKey) ||
+                this.#inFlightReplyIds.has(replyIdKey)
             ) {
                 return;
             }
-            this.#inFlightReplyIds.add(replied.reply.id);
+            this.#inFlightReplyIds.add(replyIdKey);
             try {
                 let text = replied.reply.excerpt;
                 if (replied.reply.continued && wsId !== null) {
@@ -1314,8 +1324,8 @@ class ServiceConnection {
                     }
                 }
                 if (text.trim().length === 0) return;
-                if (this.#hasDeliveredReply(replied.reply.id, coordKey)) return;
-                this.#rememberDeliveredReply(replied.reply.id, coordKey);
+                if (this.#hasDeliveredReply(replyIdKey, coordKey)) return;
+                this.#rememberDeliveredReply(replyIdKey, coordKey);
 
                 const replyToMessageId =
                     replied.originMessageId ?? replied.repliedToMessageIds?.[0];
@@ -1333,7 +1343,7 @@ class ServiceConnection {
                     this.#onError?.(this.#ownerId, "reply-delivery", error);
                 }
             } finally {
-                this.#inFlightReplyIds.delete(replied.reply.id);
+                this.#inFlightReplyIds.delete(replyIdKey);
             }
             return;
         }
@@ -1463,12 +1473,22 @@ class ServiceConnection {
         if (resolved === null) {
             return;
         }
+        const wsId =
+            plurnkMeta !== null &&
+            typeof plurnkMeta.workspaceId === "number" &&
+            Number.isSafeInteger(plurnkMeta.workspaceId) &&
+            plurnkMeta.workspaceId > 0
+                ? plurnkMeta.workspaceId
+                : resolved.workspaceId;
+        const wsScope = wsId !== null ? `id:${wsId}` : `name:${resolved.workspaceName}`;
         const entryId =
             plurnkMeta !== null &&
             typeof plurnkMeta.id === "number" &&
             Number.isSafeInteger(plurnkMeta.id)
                 ? plurnkMeta.id
                 : null;
+        const replyIdKey =
+            entryId !== null ? `${wsScope}#${resolved.sessionName}:${entryId}` : null;
         const coordinate =
             plurnkMeta !== null &&
             typeof plurnkMeta.coordinate === "string" &&
@@ -1478,13 +1498,11 @@ class ServiceConnection {
                   ? update.messageId
                   : null;
         const coordKey =
-            coordinate !== null
-                ? `${resolved.workspaceName}#${resolved.sessionName}:${coordinate}`
-                : null;
-        if (this.#hasDeliveredReply(entryId, coordKey)) {
+            coordinate !== null ? `${wsScope}#${resolved.sessionName}:${coordinate}` : null;
+        if (this.#hasDeliveredReply(replyIdKey, coordKey)) {
             return;
         }
-        this.#rememberDeliveredReply(entryId, coordKey);
+        this.#rememberDeliveredReply(replyIdKey, coordKey);
 
         let replyToMessageId: string | undefined;
         if (plurnkMeta !== null) {
@@ -1507,6 +1525,7 @@ class ServiceConnection {
             await this.#onReply({
                 ownerId: this.#ownerId,
                 workspaceId: resolved.workspaceName,
+                ...(wsId !== null ? { daemonWorkspaceId: wsId } : {}),
                 sessionName: resolved.sessionName,
                 text,
                 op,
@@ -1517,8 +1536,26 @@ class ServiceConnection {
         }
     }
 
-    #hasDeliveredReply(replyId: number | null, coordKey: string | null): boolean {
-        if (replyId !== null && this.#deliveredReplyIds.has(replyId)) {
+    #evictWorkspaceReplyKeys(workspaceId: number, workspaceName: string): void {
+        const prefixes = [`id:${workspaceId}#`];
+        if (workspaceName.length > 0) {
+            prefixes.push(`name:${workspaceName}#`);
+        }
+        for (const set of [
+            this.#deliveredReplyIds,
+            this.#deliveredReplyCoords,
+            this.#inFlightReplyIds,
+        ]) {
+            for (const key of [...set]) {
+                if (prefixes.some((prefix) => key.startsWith(prefix))) {
+                    set.delete(key);
+                }
+            }
+        }
+    }
+
+    #hasDeliveredReply(replyIdKey: string | null, coordKey: string | null): boolean {
+        if (replyIdKey !== null && this.#deliveredReplyIds.has(replyIdKey)) {
             return true;
         }
         if (coordKey !== null && this.#deliveredReplyCoords.has(coordKey)) {
@@ -1527,10 +1564,10 @@ class ServiceConnection {
         return false;
     }
 
-    #rememberDeliveredReply(replyId: number | null, coordKey: string | null): void {
-        if (replyId !== null) {
-            this.#deliveredReplyIds.delete(replyId);
-            this.#deliveredReplyIds.add(replyId);
+    #rememberDeliveredReply(replyIdKey: string | null, coordKey: string | null): void {
+        if (replyIdKey !== null) {
+            this.#deliveredReplyIds.delete(replyIdKey);
+            this.#deliveredReplyIds.add(replyIdKey);
             if (this.#deliveredReplyIds.size > MAX_DELIVERED_REPLIES_PER_TARGET) {
                 const oldest = this.#deliveredReplyIds.values().next().value;
                 if (oldest !== undefined) {
