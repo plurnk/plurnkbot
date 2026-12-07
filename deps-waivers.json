@@ -14,7 +14,7 @@
             "requirement": "caret",
             "resolved": "2.12.1",
             "verifiedLatest": "2.12.1",
-            "verifiedAt": "2026-12-05",
+            "verifiedAt": "2026-12-07",
             "budgetDays": 14,
             "why": "ACP v2 draft; wire protocol and TypeScript SDK surface may change in any release"
         },
@@ -23,7 +23,7 @@
             "requirement": "exact",
             "resolved": "2.4.0",
             "verifiedLatest": "2.4.0",
-            "verifiedAt": "2026-12-05",
+            "verifiedAt": "2026-12-07",
             "budgetDays": 14,
             "why": "MCP v2 server SDK; pinned exact to match plurnk-service and plurnk-mcp"
         }

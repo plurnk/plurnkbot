@@ -60,7 +60,7 @@ export PLURNKBOT_MCP_ENABLED=1
 export PLURNKBOT_MCP_TOKEN="choose-a-strong-random-token"
 ```
 
-Then configure `plurnk-service` with:
+Then configure `plurnk-service` with either an `.env` declaration or an XDG `~/.config/plurnk/mcp.d/10-plurnkbot.json` drop-in:
 
 ```bash
 PLURNK_MCP_plurnkbot='{"type":"streamable-http","url":"http://127.0.0.1:3500/mcp","headers":{"Authorization":"Bearer YOUR_MCP_TOKEN","X-Plurnk-Workspace":"${PLURNK_WORKSPACE}"}}'
@@ -87,7 +87,7 @@ PLURNK_MCP_plurnkbot='{"type":"streamable-http","url":"http://127.0.0.1:3500/mcp
 
 ### Hardening for semi-trusted or community groups
 
-If you want a Telegram bot in a group with untrusted participants, point `plurnkbot` at a **dedicated, confined `plurnk-service` daemon** rather than your personal workstation daemon — combining headless workspace confinement (`PLURNK_SERVICE_PROJECT_ROOT_BASE=none`), `PLURNK_SERVICE_PROPOSALS=review`, `PLURNK_MCP_WORKSPACE_TRANSPORTS=streamable-http`, `PLURNK_MCP_PUBLIC_ONLY=1`, `PLURNK_SCHEMES_HTTP_PUBLIC_ONLY=1`, `PLURNK_SKILLS_WORKSPACE_SOURCES=mcp`, `PLURNK_SKILLS_PUBLIC_ONLY=1`, and OS-level isolation as documented in `plurnk-service`'s `ASSURANCE.md`.
+If you want a Telegram bot in a group with untrusted participants, point `plurnkbot` at a **dedicated, confined `plurnk-service` daemon** rather than your personal workstation daemon — combining headless workspace confinement (`PLURNK_SERVICE_PROJECT_ROOT_BASE=none`), `PLURNK_SERVICE_PROPOSALS=review`, `PLURNK_MCP_WORKSPACE_TRANSPORTS=streamable-http`, `PLURNK_MCP_PUBLIC_ONLY=1`, `PLURNK_SCHEMES_HTTP_PUBLIC_ONLY=1`, `PLURNK_SKILLS_WORKSPACE_SOURCES=mcp`, `PLURNK_SKILLS_PUBLIC_ONLY=1`, schedule cadence/count bounds (`PLURNK_SCHEDULE_MIN_INTERVAL_SEC`, `PLURNK_SCHEDULE_MAX_PER_WORKSPACE`, `PLURNK_SCHEDULE_MAX_TOTAL`), and OS-level isolation as documented in `plurnk-service`'s `ASSURANCE.md`.
 
 ## Configuration
 

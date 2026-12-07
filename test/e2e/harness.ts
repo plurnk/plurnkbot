@@ -109,7 +109,6 @@ export async function bootRealPlurnkService(
         PLURNK_SERVICE_GIT_ALLOWED: "0",
         PLURNK_SERVICE_GIT_AUTO: "0",
         PLURNK_SERVICE_FILE_CREATE_SCOPE: "root",
-        PLURNK_SERVICE_MEMBERS_MODEL_SCOPE: "root",
         PLURNK_MEMBERS_AUTO_ADD: "0",
         PLURNK_SERVICE_ROOTS: "",
         PLURNK_SERVICE_POLICY: "",
