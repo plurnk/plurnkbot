@@ -137,7 +137,10 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Live real-LLM E2E suite", 
             await waitFor(
                 () =>
                     fakeTg.sentMessages.some(
-                        (m) => m.chatId === String(groupChatId) && m.text.includes("linked to Plurnk workspace"),
+                        (m) =>
+                            m.chatId === String(groupChatId) &&
+                            m.text.includes("Hello, I'm @plurnkbot") &&
+                            m.text.includes("I will remember everything in here"),
                     ),
                 "group join disclosure",
             );

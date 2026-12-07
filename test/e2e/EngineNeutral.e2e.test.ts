@@ -281,9 +281,12 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} {§plurnkbot-runner} Engin
             await bot.chatBridge.drain();
             assert.ok(
                 matrix.sent.some(
-                    (m) => m.roomId === opsRoom.roomId && m.text.includes("plurnkbot_matrix_ops"),
+                    (m) =>
+                        m.roomId === opsRoom.roomId &&
+                        m.text ===
+                            "Hello, I'm @plurnkbot, from https://web.example.test\n\nI will remember everything in here and respond to tagged questions unless removed.",
                 ),
-                "expected room join disclosure with derived workspace id",
+                "expected two-paragraph human room join greeting",
             );
 
             // 2. Untagged chatter + media in an opaque non-numeric thread ("$thread_root_9") -> zero LLM wake, zero download

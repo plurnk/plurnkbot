@@ -827,7 +827,11 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
         assert.equal(((await dup.json()) as { duplicate: boolean }).duplicate, true);
         assert.equal(workspaceIdForRoom("-100123", TELEGRAM_ENGINE), "telegram-100123");
         await app.chatBridge.drain();
-        assert.match(telegram.sent.at(-1)?.text ?? "", /"plurnkbot_ops_room"/u);
+        assert.equal(telegram.sent.length, 1);
+        assert.equal(
+            telegram.sent[0]?.text,
+            "Hello, I'm @plurnkbot\n\nI will remember everything in here and respond to tagged questions unless removed.",
+        );
     });
 
     it("{§plurnkbot-chat-bridge} defaults fresh DM to <botHandle>, disambiguates duplicate titles, preserves workspace on re-join, compacts >64-byte Telegram callbacks, and replies on ensureService failure", async (t) => {
@@ -907,6 +911,10 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
         assert.equal(
             (await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-1001"))?.workspaceId,
             "plurnkdevbot_superintelligence",
+        );
+        assert.equal(
+            telegram.sent.at(-1)?.text,
+            "Hello, I'm @PlurnkDevBot, from https://plurnk.example.com\n\nI will remember everything in here and respond to tagged questions unless removed.",
         );
 
         await bridge.processEvent({
@@ -1137,9 +1145,9 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
             botRole: "member",
             previousBotRole: null,
         });
-        assert.match(
-            telegram.sent.at(-1)?.text ?? "",
-            /Telegram Privacy Mode is enabled and I am a regular member/u,
+        assert.equal(
+            telegram.sent.at(-1)?.text,
+            "Hello, I'm @plurnkbot\n\nPrivacy Mode is enabled and I'm not an admin yet, so I can only see replies and /commands until promoted or Privacy Mode is disabled.",
         );
 
         // In-place promotion to admin (even by another admin) announces upgraded visibility without re-linking or refusing
@@ -1186,9 +1194,9 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
             botRole: "admin",
             previousBotRole: null,
         });
-        assert.match(
-            telegram.sent.at(-1)?.text ?? "",
-            /remember group messages in the room's session transcript/u,
+        assert.equal(
+            telegram.sent.at(-1)?.text,
+            "Hello, I'm @plurnkbot\n\nI will remember everything in here and respond to tagged questions unless removed.",
         );
 
         // 3. Cached lazy owner-admin check on room wakes
@@ -1753,7 +1761,10 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
             botRole: "member",
             previousBotRole: null,
         });
-        assert.match(telegram.sent.at(-1)!.text, /wake only when the workspace owner mentions/u);
+        assert.equal(
+            telegram.sent.at(-1)!.text,
+            "Hello, I'm @plurnkbot\n\nI will remember everything in here and respond to tagged questions from the workspace owner unless removed.",
+        );
 
         // Non-owner @mention is hoovered silently with zero wakes or reactions
         await bridge.processEvent({

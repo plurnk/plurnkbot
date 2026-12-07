@@ -721,24 +721,21 @@ export default class TelegramAdapter implements ChatAdapter {
     }
 
     formatJoinDisclosure(context: ChatJoinDisclosureContext): string {
-        const webNote = context.webHomeUrl
-            ? ` Configure in the web UI at ${context.webHomeUrl}.`
-            : "";
-        const bindHint = context.discoverRemoteWorkspaces
-            ? " Tip: run /bind to link this group to an existing Plurnk workspace instead."
-            : "";
+        const webHomeUrl = context.webHomeUrl?.trim() ?? "";
+        const originClause = webHomeUrl.length > 0 ? `, from ${webHomeUrl}` : "";
+        const intro = `Hello, I'm @${context.botHandle}${originClause}`;
         const hasFullVisibility = this.#canReadAllGroupMessages || context.botRole === "admin";
-        const wakeClause =
+        if (!hasFullVisibility) {
+            return (
+                `${intro}\n\n` +
+                "Privacy Mode is enabled and I'm not an admin yet, so I can only see replies and /commands until promoted or Privacy Mode is disabled."
+            );
+        }
+        const body =
             context.groupWake === "owners"
-                ? `wake only when the workspace owner mentions (@${context.botHandle}) or replies to me`
-                : `wake when mentioned (@${context.botHandle}) or replied to`;
-        const visibilityNote = hasFullVisibility
-            ? `I remember group messages in the room's session transcript and ${wakeClause}.`
-            : `Telegram Privacy Mode is enabled and I am a regular member, so I can only see /commands and direct replies to my messages (not untagged room messages or plain @${context.botHandle} mentions). Promote me to admin (no moderation permissions needed) or disable Privacy Mode in @BotFather for full room memory and @mentions.`;
-        return (
-            `@${context.botHandle} is linked to Plurnk workspace "${context.workspaceId}". ` +
-            `${visibilityNote}${bindHint}${webNote}`
-        );
+                ? "I will remember everything in here and respond to tagged questions from the workspace owner unless removed."
+                : "I will remember everything in here and respond to tagged questions unless removed.";
+        return `${intro}\n\n${body}`;
     }
 
     formatBotRoleChangeNotice(

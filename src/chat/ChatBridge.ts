@@ -1804,26 +1804,19 @@ export default class ChatBridge {
                       discoverRemoteWorkspaces: this.#backend.discoverRemoteWorkspaces === true,
                       webHomeUrl: this.#backend.webHomeUrl ?? null,
                   })
-                : this.#defaultJoinDisclosure(workspaceId);
+                : this.#defaultJoinDisclosure();
         await adapter.sendMessage(event.room.roomId, disclosure);
     }
 
-    #defaultJoinDisclosure(workspaceId: string): string {
-        const webNote = this.#backend.webHomeUrl
-            ? ` Configure in the web UI at ${this.#backend.webHomeUrl}.`
-            : "";
-        const bindHint =
-            this.#backend.discoverRemoteWorkspaces === true
-                ? " Tip: run /bind to link this room to an existing Plurnk workspace instead."
-                : "";
-        const wakeClause =
+    #defaultJoinDisclosure(): string {
+        const webHomeUrl = this.#backend.webHomeUrl?.trim() ?? "";
+        const originClause = webHomeUrl.length > 0 ? `, from ${webHomeUrl}` : "";
+        const intro = `Hello, I'm @${this.#botHandle}${originClause}`;
+        const body =
             this.#groupWake === "owners"
-                ? `wake only when the workspace owner mentions (@${this.#botHandle}) or replies to me`
-                : `wake when mentioned (@${this.#botHandle}) or replied to`;
-        return (
-            `@${this.#botHandle} is linked to Plurnk workspace "${workspaceId}". ` +
-            `I record room messages in the room stream and ${wakeClause}.${bindHint}${webNote}`
-        );
+                ? "I will remember everything in here and respond to tagged questions from the workspace owner unless removed."
+                : "I will remember everything in here and respond to tagged questions unless removed.";
+        return `${intro}\n\n${body}`;
     }
 
     async #onBotRoomLeft(engine: ChatEngine, roomId: string): Promise<void> {
