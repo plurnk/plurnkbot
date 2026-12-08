@@ -298,7 +298,7 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
         const pausedJson = (await pausedRes.json()) as { result: { isError?: boolean } };
         assert.equal(pausedJson.result.isError, true);
 
-        // 7. send_message to active group & topic thread
+        // 7. send_message to active group & topic thread returns lean domain receipts ({§plurnkbot-model-perspective})
         const sendRes = await callMcp(mcpToken, "tg-111", {
             jsonrpc: "2.0",
             id: 5,
@@ -308,14 +308,8 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
         const sendJson = (await sendRes.json()) as {
             result: { content: Array<{ text: string }> };
         };
-        const sendPayload = JSON.parse(sendJson.result.content[0].text) as {
-            ok: boolean;
-            roomId: string;
-            engine: string;
-        };
-        assert.equal(sendPayload.ok, true);
-        assert.equal(sendPayload.roomId, "-100111");
-        assert.equal(sendPayload.engine, "telegram");
+        const sendPayload = JSON.parse(sendJson.result.content[0].text) as Record<string, unknown>;
+        assert.deepEqual(sendPayload, { ok: true, messageId: "801" });
 
         // _meta.plurnkWorkspace + _meta.plurnkSession authorize even without X-Plurnk-Workspace header
         const topicRes = await callMcp(mcpToken, null, {
@@ -331,14 +325,11 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
         const topicJson = (await topicRes.json()) as {
             result: { content: Array<{ text: string }> };
         };
-        const topicPayload = JSON.parse(topicJson.result.content[0].text) as {
-            ok: boolean;
-            threadId: string;
-            sessionName: string;
-        };
-        assert.equal(topicPayload.ok, true);
-        assert.equal(topicPayload.threadId, "42");
-        assert.equal(topicPayload.sessionName, "topic-42");
+        const topicPayload = JSON.parse(topicJson.result.content[0].text) as Record<
+            string,
+            unknown
+        >;
+        assert.deepEqual(topicPayload, { ok: true, threadId: "42", messageId: "802" });
 
         // 8. room_info returns topic metadata and chat admins
         const infoRes = await callMcp(
@@ -566,7 +557,7 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
         );
     });
 
-    it("{§plurnkbot-mcp} dynamically filters tools/list per workspace and executes full room, forum, channel, and moderation tools over TelegramClient", async (t) => {
+    it("{§plurnkbot-mcp} {§plurnkbot-model-perspective} dynamically filters tools/list and schema properties per workspace without leaking Bot API internals, and executes full room, forum, channel, and moderation tools over TelegramClient", async (t) => {
         const store = await SqliteChatStateStore.open(":memory:");
         t.after(() => store.close());
 
@@ -607,6 +598,16 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
                     description: "Official broadcasts",
                 },
             ],
+            [
+                "-100304",
+                {
+                    id: -100304,
+                    type: "supergroup",
+                    title: "Non-Forum Admin Supergroup",
+                    is_forum: false,
+                    permissions: { can_send_messages: true },
+                },
+            ],
         ]);
         const botMemberByRoom = new Map<string, Record<string, unknown>>([
             ["-100301", { status: "member", user: { id: botId, is_bot: true, first_name: "Bot" } }],
@@ -631,6 +632,15 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
                     can_change_info: true,
                     can_invite_users: true,
                     can_promote_members: true,
+                },
+            ],
+            [
+                "-100304",
+                {
+                    status: "administrator",
+                    user: { id: botId, is_bot: true, first_name: "Bot" },
+                    can_delete_messages: true,
+                    can_manage_topics: true,
                 },
             ],
         ]);
@@ -778,6 +788,9 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
                             result: {
                                 invite_link: "https://t.me/+invite777",
                                 name: body.name ?? "VIP",
+                                ...(typeof body.expire_date === "number"
+                                    ? { expire_date: body.expire_date }
+                                    : {}),
                                 creates_join_request: body.creates_join_request === true,
                                 is_revoked: method === "revokeChatInviteLink",
                             },
@@ -878,6 +891,15 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
             roomId: "-100303",
             active: true,
         });
+        await store.upsertWorkspace({
+            ownerId: "1001",
+            workspaceId: "nonforum-admin-ws",
+            label: "Non-Forum Admin",
+            kind: "group",
+            engine: "telegram",
+            roomId: "-100304",
+            active: true,
+        });
         await store.upsertChatMedia({
             workspaceBindingId: modWs.id,
             messageId: "55",
@@ -902,7 +924,11 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
             });
             return (await res.json()) as {
                 result?: {
-                    tools?: Array<{ name: string; description: string }>;
+                    tools?: Array<{
+                        name: string;
+                        description: string;
+                        inputSchema: { properties?: Record<string, unknown> };
+                    }>;
                     resourceTemplates?: Array<{ uriTemplate: string }>;
                     content?: Array<{ text: string }>;
                     isError?: boolean;
@@ -918,8 +944,9 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
         );
         assert.deepEqual((await rpc("paused-ws", "tools/list")).result?.tools, []);
 
-        // 2. Personal DM exposes only DM tools (zero moderation/topic/invite tools)
-        const dmTools = (await rpc("dm-ws", "tools/list")).result!.tools!.map((x) => x.name);
+        // 2. Personal DM exposes only 1:1 DM tools (omitting room_info, topic/moderation/invite tools, and threadId!)
+        const dmToolEntries = (await rpc("dm-ws", "tools/list")).result!.tools!;
+        const dmTools = dmToolEntries.map((x) => x.name);
         assert.deepEqual(dmTools, [
             "send_message",
             "edit_message",
@@ -929,11 +956,18 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
             "send_poll",
             "stop_poll",
             "react",
-            "room_info",
         ]);
+        for (const tool of dmToolEntries) {
+            assert.equal(
+                "threadId" in (tool.inputSchema.properties ?? {}),
+                false,
+                `DM tool ${tool.name} must not advertise forum threadId`,
+            );
+        }
 
-        // 3. Non-admin group exposes base chat + get_member only
-        const memberTools = (await rpc("member-ws", "tools/list")).result!.tools!.map((x) => x.name);
+        // 3. Non-admin & non-forum groups omit forum topic tools AND omit threadId from schemas!
+        const memberToolEntries = (await rpc("member-ws", "tools/list")).result!.tools!;
+        const memberTools = memberToolEntries.map((x) => x.name);
         assert.deepEqual(memberTools, [
             "send_message",
             "edit_message",
@@ -946,9 +980,21 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
             "room_info",
             "get_member",
         ]);
+        assert.equal("threadId" in (memberToolEntries[0].inputSchema.properties ?? {}), false);
 
-        // 4. Partial-admin forum supergroup exposes granted delete + restrict/ban + topic tools,
-        //    omitting ungranted promote_member / create_invite_link / pin_message
+        const nonForumAdminTools = (await rpc("nonforum-admin-ws", "tools/list")).result!.tools!.map(
+            (x) => x.name,
+        );
+        assert.ok(nonForumAdminTools.includes("delete_message"));
+        assert.ok(
+            !nonForumAdminTools.includes("create_topic") &&
+                !nonForumAdminTools.includes("edit_topic") &&
+                !nonForumAdminTools.includes("close_topic"),
+            "non-forum supergroup must not advertise forum topic tools even when can_manage_topics is set",
+        );
+
+        // 4. Partial-admin forum supergroup exposes granted delete + restrict/ban + topic tools & threadId,
+        //    omitting ungranted promote_member / create_invite_link / pin_message, with zero Bot API wire leaks
         const modToolEntries = (await rpc("mod-ws", "tools/list")).result!.tools!;
         const modTools = modToolEntries.map((x) => x.name);
         assert.ok(modTools.includes("delete_message"));
@@ -960,12 +1006,23 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
         assert.ok(!modTools.includes("promote_member"));
         assert.ok(!modTools.includes("create_invite_link"));
         assert.ok(!modTools.includes("pin_message"));
+        assert.equal("threadId" in (modToolEntries[0].inputSchema.properties ?? {}), true);
         const deleteDesc = modToolEntries.find((x) => x.name === "delete_message")!.description;
-        assert.ok(deleteDesc.includes("48-hour"), "delete_message must document Telegram 48h wall");
+        assert.ok(deleteDesc.includes("48-hour"), "delete_message must note 48h deletion window");
+
+        const chanToolEntries = (await rpc("chan-ws", "tools/list")).result!.tools!;
+        for (const tool of [...modToolEntries, ...chanToolEntries]) {
+            const serialized = JSON.stringify(tool);
+            assert.doesNotMatch(
+                serialized,
+                /can_[a-z_]+|chat_join_request|file_id|Numeric Telegram|untilDateSec|expireDateSec|iconCustomEmojiId|7322096/u,
+                `tool ${tool.name} leaked Telegram wire internals: ${serialized}`,
+            );
+        }
 
         // 5. Broadcast channel exposes channel publishing + pins + invites + promote,
         //    omitting supergroup-only restrict_member / set_room_permissions / create_topic
-        const chanTools = (await rpc("chan-ws", "tools/list")).result!.tools!.map((x) => x.name);
+        const chanTools = chanToolEntries.map((x) => x.name);
         assert.ok(chanTools.includes("send_message"));
         assert.ok(chanTools.includes("pin_message"));
         assert.ok(chanTools.includes("create_invite_link"));
@@ -1025,7 +1082,7 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
             false,
         );
 
-        // send_media resolves chat://media/55 -> tg_photo_file_55 and blocks loopback http:// URLs
+        // send_media resolves chat://media/55 -> tg_photo_file_55, rejects raw file_ids, and blocks loopback http:// URLs
         assert.equal(
             (await callTool("mod-ws", "send_media", { kind: "photo", media: "chat://media/55", caption: "Indexed" })).isError,
             false,
@@ -1035,16 +1092,21 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
             "tg_photo_file_55",
         );
         assert.equal(
+            (await callTool("mod-ws", "send_media", { kind: "photo", media: "tg_photo_file_55" })).isError,
+            true,
+        );
+        assert.equal(
             (await callTool("mod-ws", "send_media", { kind: "photo", media: "http://127.0.0.1:9000/secret.png" })).isError,
             true,
         );
 
-        // Polls, pins, room settings, topics, invites, members, joins, promote
+        // Polls, pins, room settings, topics (semantic iconColor -> Bot API RGB), invites (ISO expiresAt), members (ISO until), joins, promote
         const poll = await callTool("mod-ws", "send_poll", {
             question: "Ship today?",
             options: ["Yes", "No"],
         });
         assert.equal(poll.payload.pollId, "poll_1");
+        assert.equal("roomId" in poll.payload, false);
         const stopped = await callTool("mod-ws", "stop_poll", { messageId: "888" });
         assert.equal((stopped.payload.poll as Record<string, unknown>).totalVoterCount, 5);
 
@@ -1057,9 +1119,17 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
             false,
         );
 
-        const createdTopic = await callTool("mod-ws", "create_topic", { name: "Incidents" });
+        const createdTopic = await callTool("mod-ws", "create_topic", {
+            name: "Incidents",
+            iconColor: "violet",
+        });
         assert.equal(createdTopic.payload.threadId, "77");
         assert.equal(createdTopic.payload.sessionName, "topic-77");
+        assert.equal("roomId" in createdTopic.payload, false);
+        assert.equal(
+            apiCalls.find((c) => c.method === "createForumTopic")?.body.icon_color,
+            13338331,
+        );
         assert.equal((await callTool("mod-ws", "edit_topic", { threadId: "77", name: "Resolved Incidents" })).isError, false);
         assert.equal((await callTool("mod-ws", "close_topic", { threadId: "77" })).isError, false);
         assert.equal((await callTool("mod-ws", "reopen_topic", { threadId: "77" })).isError, false);
@@ -1067,9 +1137,17 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
 
         const invite = await callTool("chan-ws", "create_invite_link", {
             name: "Subscribers",
+            expiresAt: "2027-01-15T08:00:00Z",
             createsJoinRequest: true,
         });
         assert.equal(invite.payload.inviteLink, "https://t.me/+invite777");
+        assert.equal(invite.payload.expiresAt, "2027-01-15T08:00:00Z");
+        assert.equal("expireDateSec" in invite.payload, false);
+        assert.equal("roomId" in invite.payload, false);
+        assert.equal(
+            apiCalls.find((c) => c.method === "createChatInviteLink")?.body.expire_date,
+            1_800_000_000,
+        );
         assert.equal(
             (await callTool("chan-ws", "edit_invite_link", { inviteLink: "https://t.me/+invite777", name: "VIP2" })).isError,
             false,
@@ -1080,10 +1158,21 @@ describe("{§plurnkbot-mcp} Workspace-scoped loopback /mcp server", () => {
         );
 
         const memberInfo = await callTool("mod-ws", "get_member", { userId: "2002" });
-        assert.equal((memberInfo.payload.member as Record<string, unknown>).status, "restricted");
+        const memberObj = memberInfo.payload.member as Record<string, unknown>;
+        assert.equal(memberObj.status, "restricted");
+        assert.equal(memberObj.until, "2027-01-15T08:00:00Z");
+        assert.equal("untilDateSec" in memberObj, false);
+        assert.equal("roomId" in memberInfo.payload, false);
+        const restrictRes = await callTool("mod-ws", "restrict_member", {
+            userId: "2002",
+            permissions: { canSendMessages: false },
+            until: "2027-01-15T08:00:00Z",
+        });
+        assert.equal(restrictRes.isError, false);
+        assert.equal(restrictRes.payload.until, "2027-01-15T08:00:00Z");
         assert.equal(
-            (await callTool("mod-ws", "restrict_member", { userId: "2002", permissions: { canSendMessages: false }, untilDateSec: 1_800_000_000 })).isError,
-            false,
+            apiCalls.find((c) => c.method === "restrictChatMember")?.body.until_date,
+            1_800_000_000,
         );
         assert.equal((await callTool("mod-ws", "ban_member", { userId: "2002", revokeMessages: true })).isError, false);
         assert.equal((await callTool("mod-ws", "unban_member", { userId: "2002" })).isError, false);

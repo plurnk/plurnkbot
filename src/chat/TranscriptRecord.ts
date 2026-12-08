@@ -1,4 +1,4 @@
-// {§plurnkbot-chat-bridge}
+// {§plurnkbot-chat-bridge} {§plurnkbot-model-perspective}
 // Pure JSONL room-transcript record formatting and passive-stream URI derivation
 // (<engine>:///<sessionName>.jsonl) for plurnk-service Passive Streams.
 import type { ChatEngine, ChatMediaKind, ChatParticipant } from "./ChatAdapter.ts";
@@ -31,7 +31,7 @@ export interface TranscriptRecord {
     readonly ts: string;
     readonly actor: string;
     readonly handle?: string;
-    readonly name: string;
+    readonly name?: string;
     readonly bot?: true;
     readonly replyTo?: string;
     readonly edited?: true;
@@ -57,18 +57,29 @@ function formatUtcIso(dateSec: number): string {
     return new Date(dateSec * 1000).toISOString().replace(".000Z", "Z");
 }
 
+function isRedundantBotDisplayName(sender: ChatParticipant): boolean {
+    if (!sender.isBot) return false;
+    const cleanName = sender.displayName.trim();
+    if (cleanName.length === 0) return true;
+    if (sender.username === null) return false;
+    const cleanHandle = sender.username.trim().replace(/^@+/u, "").toLowerCase();
+    const normalizedName = cleanName.replace(/^@+/u, "").toLowerCase();
+    return normalizedName === cleanHandle;
+}
+
 export function buildTranscriptRecord(entry: ChatTranscriptMessage): TranscriptRecord {
     const replyTo =
         typeof entry.replyToMessageId === "string" && entry.replyToMessageId.length > 0
             ? entry.replyToMessageId
             : undefined;
     const media = entry.media !== undefined && entry.media.length > 0 ? entry.media : undefined;
+    const omitName = isRedundantBotDisplayName(entry.sender);
     return {
         ...(entry.messageId !== null ? { id: entry.messageId } : {}),
         ts: formatUtcIso(entry.dateSec),
         actor: entry.sender.isBot ? "bot" : entry.sender.userId,
         ...(entry.sender.username !== null ? { handle: entry.sender.username } : {}),
-        name: entry.sender.displayName,
+        ...(!omitName ? { name: entry.sender.displayName } : {}),
         ...(entry.sender.isBot ? { bot: true as const } : {}),
         ...(replyTo !== undefined ? { replyTo } : {}),
         ...(entry.edited === true ? { edited: true as const } : {}),

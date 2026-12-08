@@ -29,7 +29,7 @@ import TelegramClient, {
 import { readConfig } from "../Config.ts";
 import HttpError from "../HttpError.ts";
 import Plurnkbot from "../Plurnkbot.ts";
-import type { ChatParticipant } from "./ChatAdapter.ts";
+import type { ChatAdapter, ChatParticipant } from "./ChatAdapter.ts";
 import ChatBridge, {
     defaultDmWorkspaceId,
     deriveGroupWorkspaceId,
@@ -2268,5 +2268,184 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
         assert.equal(prompts[0].text, "summarize thread");
         assert.ok(refreshedCatalogs.length > refreshesBefore);
         assert.equal(refreshedCatalogs.at(-1)?.workspaceId, "plurnkbot_plurnk_discussion");
+    });
+
+    it("{§plurnkbot-model-perspective} omits redundant bot display names in JSONL, checks oversize byte limits before MIME filtering, and avoids double-narrating native ACP attachments", async (t) => {
+        const { buildTranscriptRecord } = await import("./TranscriptRecord.ts");
+        const selfBotRec = buildTranscriptRecord({
+            messageId: "99",
+            dateSec: 1_765_000_000,
+            sender: {
+                engine: "telegram",
+                userId: "bot",
+                username: "plurnkbot",
+                displayName: "@plurnkbot",
+                isBot: true,
+            },
+            text: "Ready.",
+        });
+        assert.equal("name" in selfBotRec, false);
+        assert.equal(selfBotRec.actor, "bot");
+        assert.equal(selfBotRec.handle, "plurnkbot");
+        assert.equal(selfBotRec.bot, true);
+
+        const namedBotRec = buildTranscriptRecord({
+            messageId: "100",
+            dateSec: 1_765_000_001,
+            sender: {
+                engine: "telegram",
+                userId: "555",
+                username: "ci_helper_bot",
+                displayName: "CI Helper",
+                isBot: true,
+            },
+            text: "Build green.",
+        });
+        assert.equal(namedBotRec.name, "CI Helper");
+
+        const store = await SqliteChatStateStore.open(":memory:");
+        t.after(() => store.close());
+        const prompts: PromptSessionRequest[] = [];
+        const adapter: ChatAdapter = {
+            engine: "telegram",
+            botHandle: "plurnkbot",
+            capabilities: {
+                reactions: false,
+                typing: false,
+                inlineButtons: true,
+                editMessage: true,
+                threads: true,
+                mediaDownload: true,
+                maxMediaBytes: 4096,
+            },
+            async getMemberRole() {
+                return "admin";
+            },
+            async listRoomAdmins() {
+                return [{ engine: "telegram", userId: "1001", username: "alice", displayName: "Alice", isBot: false }];
+            },
+            async sendMessage() {
+                return "500";
+            },
+            async sendDirectMessage(userId) {
+                return { roomId: userId, messageId: "501" };
+            },
+            async downloadMedia() {
+                return { bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), sizeBytes: 4 };
+            },
+        };
+        const bridge = new ChatBridge({
+            botHandle: "plurnkbot",
+            store,
+            backend: {
+                async authorizeOwner(participant) {
+                    return participant.engine === "telegram" && participant.userId === "1001"
+                        ? "1001"
+                        : null;
+                },
+                async ensureService() {
+                    return { origin: "http://127.0.0.1:1066" };
+                },
+            },
+            adapter,
+            maxMediaBytes: 4096,
+            wakeDebounceMs: 0,
+            acpBridge: {
+                async promptSession(req) {
+                    prompts.push(req);
+                    return {
+                        messageId: req.messageId,
+                        loopId: 1,
+                        acpSessionId: `1#${req.sessionName}`,
+                        daemonWorkspaceId: 1,
+                    };
+                },
+                async appendPassiveStream(req) {
+                    return {
+                        entryId: 1,
+                        target: req.target,
+                        channel: "",
+                        mimetype: "application/jsonl",
+                        state: "passive",
+                        firstLine: 1,
+                        lines: 1,
+                        retainedBytes: req.content.length,
+                        created: true,
+                    };
+                },
+                async stopOwner() {},
+                async stopAll() {},
+            },
+        });
+        await store.upsertWorkspace({
+            ownerId: "1001",
+            workspaceId: "plurnkbot_room",
+            label: "Room",
+            kind: "group",
+            engine: "telegram",
+            roomId: "-100777",
+            active: true,
+        });
+
+        // 1. Reply-to sticker + captionless wake: attachment is staged natively with ZERO duplicate "[Attached...]" or "User attached..." prose
+        await bridge.ingestEvents("telegram", "mp-1", [
+            {
+                kind: "room_message",
+                room: { engine: "telegram", roomId: "-100777", title: "Room" },
+                sender: { engine: "telegram", userId: "1001", username: "alice", displayName: "Alice", isBot: false },
+                messageId: "20",
+                threadId: null,
+                topicTitle: null,
+                replyToMessageId: "19",
+                replyToSender: { engine: "telegram", userId: "2002", username: "bob", displayName: "Bob", isBot: false },
+                dateSec: 1_765_000_100,
+                rawText: "@plurnkbot",
+                isMention: true,
+                isReplyToBot: false,
+                isCommand: false,
+                promptText: "",
+                replyToMedia: [
+                    {
+                        kind: "sticker",
+                        mediaRef: "f_sticker",
+                        mimeType: "image/webp",
+                        fileName: "sticker.webp",
+                        sizeBytes: 512,
+                    },
+                ],
+            },
+        ]);
+        await bridge.drain(2000);
+        assert.equal(prompts.length, 1);
+        assert.equal(prompts[0].attachments?.length, 1);
+        assert.doesNotMatch(prompts[0].text, /\[Attached /u);
+        assert.doesNotMatch(prompts[0].text, /User attached /u);
+        assert.match(prompts[0].text, /^Replying to message 19 by Bob \(@bob\)/u);
+
+        // 2. Oversized unsupported binary (application/octet-stream, 8192B > 4096B) reports size limit truthfully!
+        await bridge.ingestEvents("telegram", "mp-2", [
+            {
+                kind: "direct_message",
+                engine: "telegram",
+                roomId: "1001",
+                sender: { engine: "telegram", userId: "1001", username: "alice", displayName: "Alice", isBot: false },
+                messageId: "21",
+                dateSec: 1_765_000_105,
+                text: "check oversize",
+                media: [
+                    {
+                        kind: "document",
+                        mediaRef: "f_huge_bin",
+                        mimeType: "application/octet-stream",
+                        fileName: "oversize.bin",
+                        sizeBytes: 8192,
+                    },
+                ],
+            },
+        ]);
+        await bridge.drain(2000);
+        assert.equal(prompts.length, 2);
+        assert.match(prompts[1].text, /exceeds 4KB attachment limit/u);
+        assert.doesNotMatch(prompts[1].text, /unsupported binary format/u);
     });
 });

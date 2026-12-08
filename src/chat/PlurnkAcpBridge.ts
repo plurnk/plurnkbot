@@ -158,6 +158,7 @@ export interface SetSessionTitleRequest extends PlurnkTargetCoords {
     readonly sessionName: string;
     readonly reference?: SessionExternalReference;
     readonly title: string;
+    readonly systemPrompt?: string;
 }
 
 export interface SessionReferenceRequest extends PlurnkTargetCoords {
@@ -753,7 +754,7 @@ class ServiceConnection {
             request.workspacePath,
             request.sessionName,
             false,
-            undefined,
+            request.systemPrompt,
             request.reference,
         );
         const client = await this.#activeClient();

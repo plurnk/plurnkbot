@@ -1,4 +1,4 @@
-// {§plurnkbot-chat-bridge} {§plurnkbot-backend-seam}
+// {§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} {§plurnkbot-model-perspective}
 // Engine-neutral chat bridge coordinator: event deduplication and per-room/owner serialization,
 // admin-verified room workspace binding (/bind), owner-demotion detach, thread sessions
 // (#topic-<id>), inline owner-DM proposal approvals and elicitations, Passive Stream room
@@ -67,6 +67,10 @@ export const INLINE_SESSION_NAME = "inline";
 export const INLINE_PENDING_CALLBACK_DATA = "plurnk:inline:pending";
 export const INLINE_SESSION_SYSTEM_PROMPT =
     "Delivery surface: Telegram inline message (single message edited in place; 4,096-character hard limit including formatting; no follow-up messages). Keep replies direct, self-contained, and comfortably under 3,500 characters. Treat each prompt as standalone for its destination chat unless the user explicitly references earlier inline turns.";
+
+export function formatTopicSessionPrompt(topicTitle: string): string {
+    return `Forum topic: ${topicTitle.trim()}`;
+}
 export const DEFAULT_PERSONAL_WORKSPACE_ID = "personal";
 export const DEFAULT_PRIVATE_BOT_COMMANDS: readonly ChatCommand[] = Object.freeze([
     { command: "workspaces", description: "List and switch active DM workspace" },
@@ -1963,6 +1967,7 @@ export default class ChatBridge {
                             event.threadId,
                         ),
                         title: event.title,
+                        systemPrompt: formatTopicSessionPrompt(event.title),
                     });
                 } catch (error) {
                     this.#onError?.("session-title", error);
@@ -2296,17 +2301,17 @@ export default class ChatBridge {
                 ? `Attached ${item.kind} from replied-to message #${messageId}`
                 : `Attached ${item.kind}`;
 
-            if (!isSupportedMediaMimeType(item.mimeType)) {
-                notes.push(
-                    `[${originPrefix}: ${item.fileName} (${item.mimeType}) — unsupported binary format]`,
-                );
-                continue;
-            }
             if (item.sizeBytes !== undefined && item.sizeBytes > this.#maxMediaBytes) {
                 const sizeKb = Math.max(1, Math.round(item.sizeBytes / 1024));
                 const limitKb = Math.max(1, Math.round(this.#maxMediaBytes / 1024));
                 notes.push(
                     `[${originPrefix}: ${item.fileName} (${item.mimeType}, ${sizeKb}KB) — exceeds ${limitKb}KB attachment limit]`,
+                );
+                continue;
+            }
+            if (!isSupportedMediaMimeType(item.mimeType)) {
+                notes.push(
+                    `[${originPrefix}: ${item.fileName} (${item.mimeType}) — unsupported binary format]`,
                 );
                 continue;
             }
@@ -2332,13 +2337,6 @@ export default class ChatBridge {
                     bytes: downloaded.bytes,
                     uri: buildChatMediaResourceUri(messageId, item.fileName),
                 });
-                if (fromReply) {
-                    const durationPart =
-                        item.durationSec !== undefined ? `, ${item.durationSec}s` : "";
-                    notes.push(
-                        `[${originPrefix}: ${item.fileName} (${item.mimeType}${durationPart})]`,
-                    );
-                }
             } catch (error) {
                 this.#onError?.("media-download", error);
                 notes.push(
@@ -2667,9 +2665,6 @@ export default class ChatBridge {
         );
 
         const promptParts: string[] = [];
-        if (topicTitle !== null) {
-            promptParts.push(`Topic: ${topicTitle}`);
-        }
         if (event.replyToMessageId !== null) {
             promptParts.push(
                 formatReplyProvenance(event.replyToMessageId, event.replyToSender ?? null),
@@ -2683,11 +2678,12 @@ export default class ChatBridge {
         if (userBody.length > 0) {
             if (promptParts.length > 0) promptParts.push("");
             promptParts.push(userBody);
-        } else if (attachments.length > 0 && notes.length === 0) {
-            if (promptParts.length > 0) promptParts.push("");
-            promptParts.push(`User attached ${attachments.map((a) => a.name).join(", ")}.`);
         }
 
+        const topicSystemPrompt =
+            event.threadId !== null && topicTitle !== null && topicTitle.trim().length > 0
+                ? formatTopicSessionPrompt(topicTitle)
+                : undefined;
         const proposalPolicy = this.#resolveProposalPolicy(workspace);
         const roomReference = this.#roomSessionReference(
             event.room.engine,
@@ -2710,6 +2706,7 @@ export default class ChatBridge {
                 text: promptParts.join("\n"),
                 ...(attachments.length > 0 ? { attachments } : {}),
                 ...(proposalPolicy !== undefined ? { proposalPolicy } : {}),
+                ...(topicSystemPrompt !== undefined ? { systemPrompt: topicSystemPrompt } : {}),
                 interactive: false,
                 messageId: event.messageId,
             });

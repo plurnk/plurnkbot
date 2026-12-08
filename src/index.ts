@@ -71,6 +71,7 @@ export {
     type TelegramRateLimitOptions,
 } from "./adapters/telegram/TelegramRateLimiter.ts";
 export {
+    CHAT_TOPIC_ICON_COLORS,
     DEFAULT_MAX_MEDIA_BYTES,
     isSupportedMediaMimeType,
     isTextMediaMimeType,
@@ -114,6 +115,7 @@ export {
     type ChatSendPollOptions,
     type ChatSentMessage,
     type ChatStoppedPoll,
+    type ChatTopicIconColor,
 } from "./chat/ChatAdapter.ts";
 export {
     DEFAULT_GROUP_BOT_COMMANDS,
@@ -124,6 +126,7 @@ export {
     deriveGroupWorkspaceId,
     DM_SESSION_NAME,
     formatChatActor,
+    formatTopicSessionPrompt,
     GROUP_SESSION_NAME,
     INLINE_PENDING_CALLBACK_DATA,
     INLINE_SESSION_NAME,

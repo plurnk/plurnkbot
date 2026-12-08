@@ -1,4 +1,4 @@
-// {§plurnkbot-chat-bridge}
+// {§plurnkbot-chat-bridge} {§plurnkbot-model-perspective}
 // Telegram implementation of the engine-neutral ChatAdapter contract.
 // Encapsulates Telegram Bot API wire mapping, 64-byte callback_data compaction,
 // Privacy Mode join/role disclosures, and HKDF-verified webhook ingress.
@@ -38,6 +38,7 @@ import type {
     ChatSendPollOptions,
     ChatSentMessage,
     ChatStoppedPoll,
+    ChatTopicIconColor,
 } from "../../chat/ChatAdapter.ts";
 import type ChatBridge from "../../chat/ChatBridge.ts";
 import type { IngestEventsResult } from "../../chat/ChatBridge.ts";
@@ -161,6 +162,23 @@ function writeJson(res: ServerResponse, status: number, payload: unknown): void 
         "X-Content-Type-Options": "nosniff",
     });
     res.end(body);
+}
+
+const TELEGRAM_TOPIC_ICON_RGB: Readonly<Record<ChatTopicIconColor, number>> = Object.freeze({
+    blue: 7322096,
+    yellow: 16766590,
+    violet: 13338331,
+    green: 9367192,
+    rose: 16749490,
+    red: 16478047,
+});
+
+function resolveTelegramTopicIconColor(
+    iconColor: ChatTopicIconColor | number | undefined,
+): number | undefined {
+    if (iconColor === undefined) return undefined;
+    if (typeof iconColor === "number") return iconColor;
+    return TELEGRAM_TOPIC_ICON_RGB[iconColor];
 }
 
 export default class TelegramAdapter implements ChatAdapter {
@@ -548,12 +566,21 @@ export default class TelegramAdapter implements ChatAdapter {
     async createTopic(
         roomId: string,
         name: string,
-        options?: { readonly iconColor?: number; readonly iconCustomEmojiId?: string },
+        options?: {
+            readonly iconColor?: ChatTopicIconColor | number;
+            readonly iconCustomEmojiId?: string;
+        },
     ): Promise<{ readonly threadId: string; readonly name: string }> {
         if (this.#telegram.createForumTopic === undefined) {
             throw new Error("Telegram createForumTopic is unavailable on this transport.");
         }
-        return await this.#telegram.createForumTopic(roomId, name, options);
+        const resolvedColor = resolveTelegramTopicIconColor(options?.iconColor);
+        return await this.#telegram.createForumTopic(roomId, name, {
+            ...(resolvedColor !== undefined ? { iconColor: resolvedColor } : {}),
+            ...(options?.iconCustomEmojiId !== undefined
+                ? { iconCustomEmojiId: options.iconCustomEmojiId }
+                : {}),
+        });
     }
 
     async editTopic(

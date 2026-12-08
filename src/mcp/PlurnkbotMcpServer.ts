@@ -1,9 +1,9 @@
-// {§plurnkbot-chat-bridge} {§plurnkbot-mcp}
+// {§plurnkbot-chat-bridge} {§plurnkbot-mcp} {§plurnkbot-model-perspective}
 // Loopback-only, workspace-scoped Streamable HTTP MCP server (/mcp) built on
 // @modelcontextprotocol/server (createMcpHandler + McpServer + ResourceTemplate),
-// authenticating Plurnk via PlurnkBackend, filtering tools/list dynamically per
-// workspace room type and live Telegram admin checkboxes, and binding every chat
-// action strictly to unforgeable _meta.plurnkWorkspace / _meta.plurnkSession.
+// authenticating Plurnk via PlurnkBackend, projecting context-exact engine-neutral
+// tools/schemas per workspace, and binding every chat action strictly to unforgeable
+// _meta.plurnkWorkspace / _meta.plurnkSession.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
@@ -23,13 +23,17 @@ import {
 } from "@modelcontextprotocol/server";
 import { buildMcpResourceUri, isLoopbackHost, isRecord } from "@plurnk/plurnk-contracts";
 import {
+    CHAT_TOPIC_ICON_COLORS,
     DEFAULT_MAX_MEDIA_BYTES,
     isTextMediaMimeType,
     type ChatAdapter,
     type ChatBotPermissions,
     type ChatDefaultPermissions,
     type ChatEngine,
+    type ChatInviteLink,
+    type ChatMemberDetails,
     type ChatRoomType,
+    type ChatTopicIconColor,
 } from "../chat/ChatAdapter.ts";
 import {
     DM_SESSION_NAME,
@@ -47,6 +51,9 @@ export const DEFAULT_MCP_ALIAS = "plurnkbot";
 export const CHAT_MEDIA_URI_TEMPLATE = "chat://media/{messageId}";
 const MAX_MCP_BODY_BYTES = 128 * 1024;
 const MAX_LISTED_MEDIA_RESOURCES = 50;
+const ISO_8601_UTC_PATTERN =
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/u;
+const TOPIC_ICON_COLOR_SET = new Set<string>(CHAT_TOPIC_ICON_COLORS);
 
 export function buildChatMediaResourceUri(messageId: string, fileName?: string): string {
     const encodedId = encodeURIComponent(messageId.trim());
@@ -109,6 +116,85 @@ export function parseChatMediaResourceUri(
     return { messageId, fileName };
 }
 
+function parseIsoTimestampSec(raw: unknown): number | "invalid" | undefined {
+    if (raw === undefined) return undefined;
+    if (typeof raw !== "string") return "invalid";
+    const trimmed = raw.trim();
+    if (!ISO_8601_UTC_PATTERN.test(trimmed)) return "invalid";
+    const ms = Date.parse(trimmed);
+    if (!Number.isFinite(ms)) return "invalid";
+    const sec = Math.floor(ms / 1000);
+    return sec > 0 ? sec : "invalid";
+}
+
+function formatIsoTimestampSec(sec: number | null | undefined): string | undefined {
+    if (typeof sec !== "number" || !Number.isFinite(sec) || sec <= 0) {
+        return undefined;
+    }
+    return new Date(sec * 1000).toISOString().replace(".000Z", "Z");
+}
+
+function formatInviteLinkReceipt(link: ChatInviteLink): Record<string, unknown> {
+    const expiresAt = formatIsoTimestampSec(link.expireDateSec);
+    return {
+        ok: true,
+        inviteLink: link.inviteLink,
+        ...(typeof link.name === "string" && link.name.length > 0 ? { name: link.name } : {}),
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+        ...(typeof link.memberLimit === "number" && link.memberLimit > 0
+            ? { memberLimit: link.memberLimit }
+            : {}),
+        ...(link.createsJoinRequest !== undefined
+            ? { createsJoinRequest: link.createsJoinRequest }
+            : {}),
+        ...(typeof link.pendingJoinRequestCount === "number" && link.pendingJoinRequestCount > 0
+            ? { pendingJoinRequestCount: link.pendingJoinRequestCount }
+            : {}),
+        ...(link.isPrimary !== undefined ? { isPrimary: link.isPrimary } : {}),
+        ...(link.isRevoked !== undefined ? { isRevoked: link.isRevoked } : {}),
+    };
+}
+
+function formatMemberReceipt(member: ChatMemberDetails): Record<string, unknown> {
+    const until = formatIsoTimestampSec(member.untilDateSec);
+    return {
+        user: {
+            userId: member.user.userId,
+            ...(member.user.username !== null ? { username: member.user.username } : {}),
+            displayName: member.user.displayName,
+            ...(member.user.isBot ? { isBot: true } : {}),
+        },
+        status: member.status,
+        ...(typeof member.customTitle === "string" && member.customTitle.length > 0
+            ? { customTitle: member.customTitle }
+            : {}),
+        ...(member.isAnonymous === true ? { isAnonymous: true } : {}),
+        ...(until !== undefined ? { until } : {}),
+        ...(member.adminRights !== undefined && member.adminRights !== null
+            ? { adminRights: member.adminRights }
+            : {}),
+        ...(member.memberPermissions !== undefined && member.memberPermissions !== null
+            ? { memberPermissions: member.memberPermissions }
+            : {}),
+    };
+}
+
+function projectToolSchema(
+    rawSchema: Tool["inputSchema"],
+    includeThreadId: boolean,
+): Tool["inputSchema"] {
+    if (includeThreadId || rawSchema.properties === undefined || !("threadId" in rawSchema.properties)) {
+        return rawSchema;
+    }
+    const filteredProps = Object.fromEntries(
+        Object.entries(rawSchema.properties).filter(([key]) => key !== "threadId"),
+    );
+    return {
+        ...rawSchema,
+        properties: filteredProps,
+    };
+}
+
 interface ToolAnnotationsSpec {
     readonly readOnlyHint: boolean;
     readonly destructiveHint: boolean;
@@ -122,6 +208,11 @@ interface ToolVisibilityContext {
     readonly roomType: ChatRoomType;
     readonly isForum: boolean;
     readonly perms: ChatBotPermissions;
+}
+
+interface ProjectedTool {
+    readonly def: McpToolDefinition;
+    readonly includeThreadId: boolean;
 }
 
 type ToolName =
@@ -169,24 +260,24 @@ interface McpToolDefinition {
 
 const DEFAULT_PERMISSIONS_PROPERTIES: NonNullable<Tool["inputSchema"]["properties"]> =
     Object.freeze({
-    canSendMessages: { type: "boolean", description: "Allow sending text messages and contacts." },
-    canSendAudios: { type: "boolean", description: "Allow sending audio files." },
-    canSendDocuments: { type: "boolean", description: "Allow sending documents." },
-    canSendPhotos: { type: "boolean", description: "Allow sending photos." },
-    canSendVideos: { type: "boolean", description: "Allow sending videos." },
-    canSendVideoNotes: { type: "boolean", description: "Allow sending video notes." },
-    canSendVoiceNotes: { type: "boolean", description: "Allow sending voice notes." },
-    canSendPolls: { type: "boolean", description: "Allow sending polls." },
-    canSendOtherMessages: {
-        type: "boolean",
-        description: "Allow sending animations, games, stickers, and inline bot results.",
-    },
-    canAddWebPagePreviews: { type: "boolean", description: "Allow adding link previews." },
-    canChangeInfo: { type: "boolean", description: "Allow changing chat title, photo, and settings." },
-    canInviteUsers: { type: "boolean", description: "Allow inviting new users to the chat." },
-    canPinMessages: { type: "boolean", description: "Allow pinning messages." },
-    canManageTopics: { type: "boolean", description: "Allow creating forum topics." },
-});
+        canSendMessages: { type: "boolean", description: "Allow sending text messages." },
+        canSendAudios: { type: "boolean", description: "Allow sending audio files." },
+        canSendDocuments: { type: "boolean", description: "Allow sending documents." },
+        canSendPhotos: { type: "boolean", description: "Allow sending photos." },
+        canSendVideos: { type: "boolean", description: "Allow sending videos." },
+        canSendVideoNotes: { type: "boolean", description: "Allow sending video notes." },
+        canSendVoiceNotes: { type: "boolean", description: "Allow sending voice notes." },
+        canSendPolls: { type: "boolean", description: "Allow sending polls." },
+        canSendOtherMessages: {
+            type: "boolean",
+            description: "Allow sending animations, stickers, and inline results.",
+        },
+        canAddWebPagePreviews: { type: "boolean", description: "Allow link previews." },
+        canChangeInfo: { type: "boolean", description: "Allow changing room title and settings." },
+        canInviteUsers: { type: "boolean", description: "Allow inviting new members." },
+        canPinMessages: { type: "boolean", description: "Allow pinning messages." },
+        canManageTopics: { type: "boolean", description: "Allow creating forum topics." },
+    });
 
 function canPublishInRoom(ctx: ToolVisibilityContext): boolean {
     if (ctx.roomType === "channel") {
@@ -217,11 +308,20 @@ function canPinInRoom(ctx: ToolVisibilityContext): boolean {
     return ctx.perms.canPinMessages === true;
 }
 
+function canManageForumTopics(ctx: ToolVisibilityContext): boolean {
+    return (
+        ctx.roomType === "supergroup" &&
+        ctx.isForum &&
+        ctx.perms.isAdmin &&
+        ctx.perms.canManageTopics === true
+    );
+}
+
 const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpToolDefinition[]>([
     {
         name: "send_message",
         description:
-            "Send an unsolicited or proactive message to the group room, channel, or private chat bound to this Plurnk workspace (ordinary turn replies already deliver automatically via plurnk.done).",
+            "Send a proactive message to this workspace's chat (normal turn replies deliver automatically via plurnk.done).",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -233,12 +333,12 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
             additionalProperties: false,
             required: ["text"],
             properties: {
-                text: { type: "string", minLength: 1, description: "Message text to send." },
+                text: { type: "string", minLength: 1, description: "Markdown message text." },
                 replyToMessageId: {
                     type: "string",
                     minLength: 1,
                     maxLength: 128,
-                    description: "Optional chat message ID to reply to.",
+                    description: "Optional message ID to reply to.",
                 },
                 threadId: {
                     type: "string",
@@ -254,8 +354,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     },
     {
         name: "edit_message",
-        description:
-            "Edit a message previously sent by the bot (or a channel post when can_edit_messages is granted) in the chat bound to this workspace.",
+        description: "Edit a message previously sent by the bot.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -273,7 +372,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     maxLength: 128,
                     description: "Message ID to edit.",
                 },
-                text: { type: "string", minLength: 1, description: "Updated Markdown message text." },
+                text: { type: "string", minLength: 1, description: "Updated Markdown text." },
             },
         },
         allowInDm: true,
@@ -283,7 +382,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     {
         name: "delete_message",
         description:
-            "Delete a message in the room or channel bound to this workspace (requires can_delete_messages; Telegram enforces a hard 48-hour server-side deletion limit — older messages fail with a structured Telegram API error).",
+            "Delete a message by ID (chat platforms enforce server-side age limits such as 48-hour deletion windows).",
         annotations: {
             readOnlyHint: false,
             destructiveHint: true,
@@ -299,7 +398,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     type: "string",
                     minLength: 1,
                     maxLength: 128,
-                    description: "Message ID to delete (must be <48 hours old on Telegram).",
+                    description: "Message ID to delete.",
                 },
             },
         },
@@ -310,7 +409,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     {
         name: "delete_messages",
         description:
-            "Delete up to 100 messages at once in the room or channel bound to this workspace (requires can_delete_messages; Telegram enforces a hard 48-hour server-side deletion limit).",
+            "Batch-delete 1..100 messages by ID (subject to server-side 48-hour deletion age limits).",
         annotations: {
             readOnlyHint: false,
             destructiveHint: true,
@@ -327,7 +426,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     minItems: 1,
                     maxItems: 100,
                     items: { type: "string", minLength: 1, maxLength: 128 },
-                    description: "1..100 message IDs to delete (each must be <48 hours old on Telegram).",
+                    description: "1..100 message IDs to delete.",
                 },
             },
         },
@@ -338,7 +437,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     {
         name: "copy_message",
         description:
-            "Copy a message into the chat bound to this workspace without a 'Forwarded from' header (source defaults to this room, or may reference its linked chat or another active workspace of the same owner).",
+            "Copy a message into this chat without forwarding attribution (from this chat, its linked chat, or another owned workspace).",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -360,18 +459,18 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     type: "string",
                     minLength: 1,
                     maxLength: 128,
-                    description: "Optional source room ID (defaults to this workspace's room).",
+                    description: "Optional source room ID (defaults to this chat).",
                 },
                 caption: {
                     type: "string",
                     maxLength: 1024,
-                    description: "Optional replacement Markdown caption for media messages.",
+                    description: "Optional replacement Markdown caption for media.",
                 },
                 replyToMessageId: {
                     type: "string",
                     minLength: 1,
                     maxLength: 128,
-                    description: "Optional message ID to reply to in the destination room.",
+                    description: "Optional destination message ID to reply to.",
                 },
                 threadId: {
                     type: "string",
@@ -388,7 +487,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     {
         name: "forward_message",
         description:
-            "Forward a message with attribution into the chat bound to this workspace (source defaults to this room, or may reference its linked chat or another active workspace of the same owner).",
+            "Forward a message with sender attribution into this chat (from this chat, its linked chat, or another owned workspace).",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -410,7 +509,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     type: "string",
                     minLength: 1,
                     maxLength: 128,
-                    description: "Optional source room ID (defaults to this workspace's room).",
+                    description: "Optional source room ID (defaults to this chat).",
                 },
                 threadId: {
                     type: "string",
@@ -427,7 +526,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     {
         name: "send_media",
         description:
-            "Send a photo, document, audio clip, or video to the chat bound to this workspace using an https:// URL, a chat://media/{messageId} URI from this workspace, or a platform file_id.",
+            "Send a photo, document, audio clip, or video using a public https:// URL or a chat://media/{messageId} URI from this workspace.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -448,7 +547,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     type: "string",
                     minLength: 1,
                     maxLength: 2048,
-                    description: "HTTPS URL, chat://media/{messageId} URI, or Telegram file_id.",
+                    description: "Public https:// URL or workspace chat://media/{messageId} URI.",
                 },
                 caption: {
                     type: "string",
@@ -475,8 +574,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     },
     {
         name: "send_poll",
-        description:
-            "Publish a native poll or quiz (2..12 options) to the chat bound to this workspace.",
+        description: "Publish a native poll or quiz (2..12 options).",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -545,8 +643,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     },
     {
         name: "stop_poll",
-        description:
-            "Close a poll previously sent by the bot and return its final vote tally.",
+        description: "Close a poll sent by the bot and return its final vote tally.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -562,7 +659,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     type: "string",
                     minLength: 1,
                     maxLength: 128,
-                    description: "Message ID containing the poll to stop.",
+                    description: "Message ID of the poll to close.",
                 },
             },
         },
@@ -572,8 +669,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     },
     {
         name: "pin_message",
-        description:
-            "Pin a message in the room or channel bound to this workspace (requires can_pin_messages / channel edit rights).",
+        description: "Pin a message in this room or channel.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -593,7 +689,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                 },
                 disableNotification: {
                     type: "boolean",
-                    description: "Pin silently without notifying room members (default false).",
+                    description: "Pin silently without notifying members (default false).",
                 },
             },
         },
@@ -603,8 +699,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     },
     {
         name: "unpin_message",
-        description:
-            "Unpin a specific pinned message (or the most recent pinned message when messageId is omitted) in the room or channel bound to this workspace.",
+        description: "Unpin a message (or the most recent pin when messageId is omitted).",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -619,7 +714,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     type: "string",
                     minLength: 1,
                     maxLength: 128,
-                    description: "Optional message ID to unpin (omit to unpin the most recent pin).",
+                    description: "Optional message ID to unpin.",
                 },
             },
         },
@@ -629,8 +724,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     },
     {
         name: "react",
-        description:
-            "Set an emoji reaction on a message in the chat room bound to this workspace.",
+        description: "Set an emoji reaction on a message.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -646,7 +740,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     type: "string",
                     minLength: 1,
                     maxLength: 128,
-                    description: "Chat message ID to react to.",
+                    description: "Message ID to react to.",
                 },
                 emoji: { type: "string", minLength: 1, description: "Emoji reaction." },
             },
@@ -658,7 +752,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     {
         name: "room_info",
         description:
-            "Inspect metadata, member count, linked discussion/channel ID, default permissions, live bot admin checkboxes, and human administrators for the chat room bound to this workspace.",
+            "Inspect room metadata, member count, linked room ID, default permissions, bot permissions, and human administrators.",
         annotations: {
             readOnlyHint: true,
             destructiveHint: false,
@@ -670,14 +764,13 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
             additionalProperties: false,
             properties: {},
         },
-        allowInDm: true,
+        allowInDm: false,
         checkAdapterMethod: () => true,
         checkRoomAccess: () => true,
     },
     {
         name: "set_room_title",
-        description:
-            "Update the title of the room or channel bound to this workspace (requires can_change_info).",
+        description: "Update the room or channel title.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -693,7 +786,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     type: "string",
                     minLength: 1,
                     maxLength: 128,
-                    description: "New room or channel title (1..128 chars).",
+                    description: "New title (1..128 chars).",
                 },
             },
         },
@@ -703,8 +796,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     },
     {
         name: "set_room_description",
-        description:
-            "Update the description / about text of the room or channel bound to this workspace (requires can_change_info).",
+        description: "Update the room or channel description.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -719,7 +811,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                 description: {
                     type: "string",
                     maxLength: 255,
-                    description: "New room or channel description (0..255 chars; empty clears).",
+                    description: "New description (0..255 chars; empty clears).",
                 },
             },
         },
@@ -729,8 +821,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     },
     {
         name: "set_room_permissions",
-        description:
-            "Set the default member permissions for all non-admin members in the group or supergroup bound to this workspace (requires can_restrict_members).",
+        description: "Set default messaging permissions for non-admin room members.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: true,
@@ -751,8 +842,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     },
     {
         name: "create_topic",
-        description:
-            "Create a new Forum Topic in the forum supergroup bound to this workspace (requires can_manage_topics).",
+        description: "Create a new forum topic thread.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -768,32 +858,22 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     type: "string",
                     minLength: 1,
                     maxLength: 128,
-                    description: "Forum topic name (1..128 chars).",
+                    description: "Topic name (1..128 chars).",
                 },
                 iconColor: {
-                    type: "integer",
-                    enum: [7322096, 16766590, 13338331, 9367192, 16749490, 16478047],
-                    description: "Optional Telegram RGB topic icon color.",
-                },
-                iconCustomEmojiId: {
                     type: "string",
-                    minLength: 1,
-                    maxLength: 64,
-                    description: "Optional custom emoji ID for the topic icon.",
+                    enum: [...CHAT_TOPIC_ICON_COLORS],
+                    description: "Optional topic badge color.",
                 },
             },
         },
         allowInDm: false,
         checkAdapterMethod: (a) => a.createTopic !== undefined,
-        checkRoomAccess: (ctx) =>
-            ctx.roomType === "supergroup" &&
-            ctx.perms.isAdmin &&
-            ctx.perms.canManageTopics === true,
+        checkRoomAccess: canManageForumTopics,
     },
     {
         name: "edit_topic",
-        description:
-            "Rename or update the icon of a Forum Topic in the forum supergroup bound to this workspace (requires can_manage_topics).",
+        description: "Rename an existing forum topic thread.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -803,38 +883,29 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
         rawSchema: {
             type: "object",
             additionalProperties: false,
-            required: ["threadId"],
+            required: ["threadId", "name"],
             properties: {
                 threadId: {
                     type: "string",
                     minLength: 1,
                     maxLength: 64,
-                    description: "Forum topic thread ID to edit.",
+                    description: "Forum topic thread ID to rename.",
                 },
                 name: {
                     type: "string",
                     minLength: 1,
                     maxLength: 128,
-                    description: "New topic name.",
-                },
-                iconCustomEmojiId: {
-                    type: "string",
-                    maxLength: 64,
-                    description: "Custom emoji ID for topic icon (empty string clears).",
+                    description: "New topic name (1..128 chars).",
                 },
             },
         },
         allowInDm: false,
         checkAdapterMethod: (a) => a.editTopic !== undefined,
-        checkRoomAccess: (ctx) =>
-            ctx.roomType === "supergroup" &&
-            ctx.perms.isAdmin &&
-            ctx.perms.canManageTopics === true,
+        checkRoomAccess: canManageForumTopics,
     },
     {
         name: "close_topic",
-        description:
-            "Close an open Forum Topic in the forum supergroup bound to this workspace (requires can_manage_topics).",
+        description: "Close an open forum topic thread.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -856,15 +927,11 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
         },
         allowInDm: false,
         checkAdapterMethod: (a) => a.closeTopic !== undefined,
-        checkRoomAccess: (ctx) =>
-            ctx.roomType === "supergroup" &&
-            ctx.perms.isAdmin &&
-            ctx.perms.canManageTopics === true,
+        checkRoomAccess: canManageForumTopics,
     },
     {
         name: "reopen_topic",
-        description:
-            "Reopen a closed Forum Topic in the forum supergroup bound to this workspace (requires can_manage_topics).",
+        description: "Reopen a closed forum topic thread.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -886,15 +953,11 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
         },
         allowInDm: false,
         checkAdapterMethod: (a) => a.reopenTopic !== undefined,
-        checkRoomAccess: (ctx) =>
-            ctx.roomType === "supergroup" &&
-            ctx.perms.isAdmin &&
-            ctx.perms.canManageTopics === true,
+        checkRoomAccess: canManageForumTopics,
     },
     {
         name: "delete_topic",
-        description:
-            "Permanently delete a Forum Topic and all its messages in the forum supergroup bound to this workspace (requires can_manage_topics).",
+        description: "Permanently delete a forum topic thread and its messages.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: true,
@@ -916,15 +979,11 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
         },
         allowInDm: false,
         checkAdapterMethod: (a) => a.deleteTopic !== undefined,
-        checkRoomAccess: (ctx) =>
-            ctx.roomType === "supergroup" &&
-            ctx.perms.isAdmin &&
-            ctx.perms.canManageTopics === true,
+        checkRoomAccess: canManageForumTopics,
     },
     {
         name: "create_invite_link",
-        description:
-            "Create an additional invite link for the room or channel bound to this workspace (requires can_invite_users).",
+        description: "Create an invite link for this room or channel.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -938,22 +997,23 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                 name: {
                     type: "string",
                     maxLength: 32,
-                    description: "Optional human-readable invite link label (max 32 chars).",
+                    description: "Optional invite link label (max 32 chars).",
                 },
-                expireDateSec: {
-                    type: "integer",
-                    minimum: 1,
-                    description: "Optional Unix timestamp (seconds) when the link expires.",
+                expiresAt: {
+                    type: "string",
+                    minLength: 1,
+                    maxLength: 64,
+                    description: "Optional ISO-8601 UTC expiration timestamp (e.g. '2026-12-31T23:59:59Z').",
                 },
                 memberLimit: {
                     type: "integer",
                     minimum: 1,
                     maximum: 99999,
-                    description: "Maximum simultaneous users via this link (cannot combine with createsJoinRequest).",
+                    description: "Maximum simultaneous joins (cannot combine with createsJoinRequest).",
                 },
                 createsJoinRequest: {
                     type: "boolean",
-                    description: "Require admin approval before applicants join via this link.",
+                    description: "Require admin approval before applicants join.",
                 },
             },
         },
@@ -963,8 +1023,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     },
     {
         name: "edit_invite_link",
-        description:
-            "Edit a non-primary invite link created by the bot in the room or channel bound to this workspace (requires can_invite_users).",
+        description: "Edit a non-primary invite link created by the bot.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -983,20 +1042,21 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     description: "Invite link URL to edit.",
                 },
                 name: { type: "string", maxLength: 32, description: "Invite link label." },
-                expireDateSec: {
-                    type: "integer",
-                    minimum: 1,
-                    description: "Unix timestamp (seconds) when the link expires.",
+                expiresAt: {
+                    type: "string",
+                    minLength: 1,
+                    maxLength: 64,
+                    description: "Optional ISO-8601 UTC expiration timestamp.",
                 },
                 memberLimit: {
                     type: "integer",
                     minimum: 1,
                     maximum: 99999,
-                    description: "Maximum users via this link.",
+                    description: "Maximum simultaneous joins.",
                 },
                 createsJoinRequest: {
                     type: "boolean",
-                    description: "Require admin approval for join requests.",
+                    description: "Require admin approval before applicants join.",
                 },
             },
         },
@@ -1006,8 +1066,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     },
     {
         name: "revoke_invite_link",
-        description:
-            "Revoke an invite link created by the bot in the room or channel bound to this workspace (requires can_invite_users).",
+        description: "Revoke an invite link created by the bot.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: true,
@@ -1033,8 +1092,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     },
     {
         name: "get_member",
-        description:
-            "Inspect a user's membership status, custom title, and permissions in the room or channel bound to this workspace.",
+        description: "Inspect a member's status, custom title, and permissions.",
         annotations: {
             readOnlyHint: true,
             destructiveHint: false,
@@ -1050,7 +1108,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     type: "string",
                     minLength: 1,
                     maxLength: 64,
-                    description: "Numeric Telegram user ID to inspect.",
+                    description: "User ID to inspect.",
                 },
             },
         },
@@ -1060,8 +1118,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     },
     {
         name: "restrict_member",
-        description:
-            "Restrict or restore granular messaging permissions for a non-admin member in the supergroup bound to this workspace (requires can_restrict_members).",
+        description: "Restrict or restore messaging permissions for a non-admin member.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -1077,18 +1134,19 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     type: "string",
                     minLength: 1,
                     maxLength: 64,
-                    description: "Numeric Telegram user ID to restrict or unrestrict.",
+                    description: "User ID to restrict or restore.",
                 },
                 permissions: {
                     type: "object",
                     additionalProperties: false,
                     properties: DEFAULT_PERMISSIONS_PROPERTIES,
-                    description: "Updated member permission flags (false restricts, true permits).",
+                    description: "Member permission flags (false restricts, true permits).",
                 },
-                untilDateSec: {
-                    type: "integer",
-                    minimum: 0,
-                    description: "Optional Unix timestamp (seconds) when restrictions lift (0 or >366 days = forever).",
+                until: {
+                    type: "string",
+                    minLength: 1,
+                    maxLength: 64,
+                    description: "Optional ISO-8601 UTC timestamp when restrictions lift (omit for permanent).",
                 },
             },
         },
@@ -1101,8 +1159,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     },
     {
         name: "ban_member",
-        description:
-            "Ban a user from the room or channel bound to this workspace (requires can_restrict_members).",
+        description: "Ban a user from this room or channel.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: true,
@@ -1118,16 +1175,17 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     type: "string",
                     minLength: 1,
                     maxLength: 64,
-                    description: "Numeric Telegram user ID to ban.",
+                    description: "User ID to ban.",
                 },
-                untilDateSec: {
-                    type: "integer",
-                    minimum: 0,
-                    description: "Optional Unix timestamp (seconds) when the ban expires.",
+                until: {
+                    type: "string",
+                    minLength: 1,
+                    maxLength: 64,
+                    description: "Optional ISO-8601 UTC timestamp when the ban expires (omit for permanent).",
                 },
                 revokeMessages: {
                     type: "boolean",
-                    description: "Also delete all recent messages from the banned user.",
+                    description: "Also delete recent messages from the banned user.",
                 },
             },
         },
@@ -1137,8 +1195,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     },
     {
         name: "unban_member",
-        description:
-            "Lift a ban on a user in the room or channel bound to this workspace (requires can_restrict_members).",
+        description: "Lift a ban on a user in this room or channel.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -1154,7 +1211,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     type: "string",
                     minLength: 1,
                     maxLength: 64,
-                    description: "Numeric Telegram user ID to unban.",
+                    description: "User ID to unban.",
                 },
                 onlyIfBanned: {
                     type: "boolean",
@@ -1168,8 +1225,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     },
     {
         name: "approve_join_request",
-        description:
-            "Approve a pending chat_join_request for a user in the room or channel bound to this workspace (requires can_invite_users).",
+        description: "Approve a pending join request for an applicant.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -1185,7 +1241,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     type: "string",
                     minLength: 1,
                     maxLength: 64,
-                    description: "Numeric Telegram user ID of the applicant.",
+                    description: "User ID of the applicant.",
                 },
             },
         },
@@ -1195,8 +1251,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     },
     {
         name: "decline_join_request",
-        description:
-            "Decline a pending chat_join_request for a user in the room or channel bound to this workspace (requires can_invite_users).",
+        description: "Decline a pending join request for an applicant.",
         annotations: {
             readOnlyHint: false,
             destructiveHint: true,
@@ -1212,7 +1267,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     type: "string",
                     minLength: 1,
                     maxLength: 64,
-                    description: "Numeric Telegram user ID of the applicant.",
+                    description: "User ID of the applicant.",
                 },
             },
         },
@@ -1223,7 +1278,7 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     {
         name: "promote_member",
         description:
-            "Promote or adjust administrator rights for a member in the room or channel bound to this workspace (requires can_promote_members; the bot can only grant rights it holds itself).",
+            "Promote or update administrator rights for a member (limited to rights the bot itself holds).",
         annotations: {
             readOnlyHint: false,
             destructiveHint: true,
@@ -1239,15 +1294,15 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
                     type: "string",
                     minLength: 1,
                     maxLength: 64,
-                    description: "Numeric Telegram user ID to promote or update.",
+                    description: "User ID to promote or update.",
                 },
                 isAnonymous: { type: "boolean", description: "Hide admin identity on posts." },
-                canManageChat: { type: "boolean", description: "Access chat logs, stats, and join requests." },
+                canManageChat: { type: "boolean", description: "Access room logs, stats, and join requests." },
                 canDeleteMessages: { type: "boolean", description: "Delete messages of other users." },
-                canManageVideoChats: { type: "boolean", description: "Manage video/voice chats." },
+                canManageVideoChats: { type: "boolean", description: "Manage voice/video chats." },
                 canRestrictMembers: { type: "boolean", description: "Restrict, ban, or unban members." },
                 canPromoteMembers: { type: "boolean", description: "Add new administrators." },
-                canChangeInfo: { type: "boolean", description: "Change chat title, photo, and description." },
+                canChangeInfo: { type: "boolean", description: "Change room title, photo, and description." },
                 canInviteUsers: { type: "boolean", description: "Invite users and manage invite links." },
                 canPostMessages: { type: "boolean", description: "Post messages in channels." },
                 canEditMessages: { type: "boolean", description: "Edit messages in channels." },
@@ -1503,15 +1558,15 @@ export default class PlurnkbotMcpServer {
             );
         }
 
-        // Dynamic per-workspace discovery hygiene (Option B): filter tools/list to currently
-        // bound & granted capabilities while keeping tools/call open to authoritative Telegram errors.
+        // Dynamic per-workspace discovery hygiene ({§plurnkbot-model-perspective}): filter tools/list
+        // and project only applicable input properties (omitting threadId outside forum supergroups).
         server.server.setRequestHandler("tools/list", async (request) => {
             const visible = await this.#listVisibleTools(request.params?._meta);
             return {
-                tools: visible.map((def) => ({
+                tools: visible.map(({ def, includeThreadId }) => ({
                     name: def.name,
                     description: def.description,
-                    inputSchema: def.rawSchema,
+                    inputSchema: projectToolSchema(def.rawSchema, includeThreadId),
                     annotations: def.annotations,
                 })),
             };
@@ -1543,7 +1598,7 @@ export default class PlurnkbotMcpServer {
             {
                 title: "Chat media attachment",
                 description:
-                    "Lazily fetch a photo, voice note, audio clip, PDF, or document from the chat bound to this workspace by message ID.",
+                    "Lazily fetch a photo, voice note, audio clip, PDF, or document from this workspace's chat by message ID.",
             },
             async (uri, _variables, extra) => await readMediaResource(uri, extra),
         );
@@ -1554,7 +1609,7 @@ export default class PlurnkbotMcpServer {
             {
                 title: "Named chat media attachment",
                 description:
-                    "Lazily fetch a named chat media attachment from the chat bound to this workspace.",
+                    "Lazily fetch a named chat media attachment from this workspace's chat.",
             },
             async (uri, _variables, extra) => await readMediaResource(uri, extra),
         );
@@ -1576,7 +1631,7 @@ export default class PlurnkbotMcpServer {
                         name: "chat-media",
                         title: "Chat media attachment",
                         description:
-                            "Lazily fetch a photo, voice note, audio clip, PDF, or document from the chat bound to this workspace by message ID.",
+                            "Lazily fetch a photo, voice note, audio clip, PDF, or document from this workspace's chat by message ID.",
                     },
                 ],
             };
@@ -1585,7 +1640,7 @@ export default class PlurnkbotMcpServer {
         return server;
     }
 
-    async #listVisibleTools(meta: unknown): Promise<readonly McpToolDefinition[]> {
+    async #listVisibleTools(meta: unknown): Promise<readonly ProjectedTool[]> {
         const ctx = this.#requireContext();
         const workspaceId = this.#resolveOptionalWorkspaceId(meta);
         if (workspaceId === null) {
@@ -1606,7 +1661,7 @@ export default class PlurnkbotMcpServer {
         if (workspace.kind === "personal") {
             return MCP_TOOL_DEFINITIONS.filter(
                 (def) => def.allowInDm && adapterSupportsTool(adapter, def),
-            );
+            ).map((def) => ({ def, includeThreadId: false }));
         }
 
         const roomId = workspace.roomId!;
@@ -1628,7 +1683,7 @@ export default class PlurnkbotMcpServer {
                     }
                 }
             } catch {
-                // Fail-safe discovery fallback on transient Bot API blip: expose non-admin base tools.
+                // Fail-safe discovery fallback on transient API blip: expose non-admin base tools.
             }
         }
         const visCtx: ToolVisibilityContext = {
@@ -1640,7 +1695,7 @@ export default class PlurnkbotMcpServer {
         };
         return MCP_TOOL_DEFINITIONS.filter(
             (def) => adapterSupportsTool(adapter, def) && def.checkRoomAccess(visCtx),
-        );
+        ).map((def) => ({ def, includeThreadId: isForum }));
     }
 
     async handleRoute(
@@ -1872,6 +1927,17 @@ export default class PlurnkbotMcpServer {
                 true,
             );
         }
+        const def = MCP_TOOL_DEFINITIONS.find((item) => item.name === name);
+        if (workspace.kind === "personal" && def !== undefined && !def.allowInDm) {
+            return toolResult(
+                {
+                    error: "room-only-tool",
+                    detail: `Tool '${name}' is only available on group, supergroup, or channel workspaces.`,
+                },
+                true,
+            );
+        }
+
         const sessionName = this.#resolveSessionName(workspace, meta);
         const adapter = this.#adapterFor(workspace.engine);
         const targetRoomId =
@@ -1962,17 +2028,6 @@ export default class PlurnkbotMcpServer {
             );
         }
 
-        const def = MCP_TOOL_DEFINITIONS.find((item) => item.name === name);
-        if (workspace.kind === "personal" && def !== undefined && !def.allowInDm) {
-            return toolResult(
-                {
-                    error: "room-only-tool",
-                    detail: `Tool '${name}' is only available on group, supergroup, or channel workspaces.`,
-                },
-                true,
-            );
-        }
-
         const effectiveRoomId = await this.#resolveTargetRoomId(ctx.ownerId, workspace, adapter);
         if (effectiveRoomId === null) {
             return toolResult(
@@ -2014,10 +2069,8 @@ export default class PlurnkbotMcpServer {
                             ? rawReply
                             : undefined;
 
-                    let deliveredRoomId: string;
                     let sentMessageId: string | null;
                     if (workspace.kind === "group") {
-                        deliveredRoomId = effectiveRoomId;
                         sentMessageId = await adapter.sendMessage(effectiveRoomId, text, {
                             format: "markdown",
                             ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
@@ -2028,7 +2081,6 @@ export default class PlurnkbotMcpServer {
                             format: "markdown",
                             ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
                         });
-                        deliveredRoomId = sent.roomId;
                         sentMessageId = sent.messageId;
                     }
 
@@ -2041,10 +2093,6 @@ export default class PlurnkbotMcpServer {
                     );
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        engine: workspace.engine,
-                        sessionName: effectiveSessionName,
-                        roomId: deliveredRoomId,
                         ...(effectiveThreadId !== null ? { threadId: effectiveThreadId } : {}),
                         ...(sentMessageId !== null ? { messageId: sentMessageId } : {}),
                     });
@@ -2075,8 +2123,6 @@ export default class PlurnkbotMcpServer {
                     });
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         messageId,
                     });
                 }
@@ -2102,8 +2148,6 @@ export default class PlurnkbotMcpServer {
                     await adapter.deleteMessage(effectiveRoomId, messageId);
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         messageId,
                     });
                 }
@@ -2145,8 +2189,6 @@ export default class PlurnkbotMcpServer {
                     }
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         deletedCount: messageIds.length,
                     });
                 }
@@ -2204,9 +2246,6 @@ export default class PlurnkbotMcpServer {
                     }
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
-                        fromRoomId,
                         ...(copiedId !== null ? { messageId: copiedId } : {}),
                     });
                 }
@@ -2246,9 +2285,6 @@ export default class PlurnkbotMcpServer {
                     );
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
-                        fromRoomId,
                         ...(forwardedId !== null ? { messageId: forwardedId } : {}),
                     });
                 }
@@ -2279,7 +2315,7 @@ export default class PlurnkbotMcpServer {
                             true,
                         );
                     }
-                    let resolvedMedia = rawMedia;
+                    let resolvedMedia: string;
                     if (rawMedia.startsWith("chat://media/")) {
                         const parsed = parseChatMediaResourceUri(rawMedia);
                         if (parsed === null || this.#store.getChatMedia === undefined) {
@@ -2321,6 +2357,15 @@ export default class PlurnkbotMcpServer {
                                 true,
                             );
                         }
+                        resolvedMedia = rawMedia;
+                    } else {
+                        return toolResult(
+                            {
+                                error: "invalid-params",
+                                detail: "media must be a public https:// URL or workspace chat://media/{messageId} URI.",
+                            },
+                            true,
+                        );
                     }
                     const caption =
                         typeof args.caption === "string" && args.caption.trim().length > 0
@@ -2348,8 +2393,6 @@ export default class PlurnkbotMcpServer {
                     );
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         kind,
                         ...(sentId !== null ? { messageId: sentId } : {}),
                     });
@@ -2414,8 +2457,6 @@ export default class PlurnkbotMcpServer {
                     );
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         ...(pollSent.messageId !== null ? { messageId: pollSent.messageId } : {}),
                         ...(pollSent.pollId !== undefined && pollSent.pollId !== null
                             ? { pollId: pollSent.pollId }
@@ -2435,8 +2476,6 @@ export default class PlurnkbotMcpServer {
                     const stopped = await adapter.stopPoll(effectiveRoomId, messageId);
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         messageId,
                         ...(stopped !== null ? { poll: stopped } : {}),
                     });
@@ -2460,8 +2499,6 @@ export default class PlurnkbotMcpServer {
                     );
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         messageId,
                     });
                 }
@@ -2483,8 +2520,6 @@ export default class PlurnkbotMcpServer {
                     await adapter.unpinMessage(effectiveRoomId, messageId);
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         ...(messageId !== undefined ? { messageId } : {}),
                     });
                 }
@@ -2519,9 +2554,6 @@ export default class PlurnkbotMcpServer {
                     await adapter.react(effectiveRoomId, messageId, emoji);
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        engine: workspace.engine,
-                        roomId: effectiveRoomId,
                         messageId,
                         emoji,
                     });
@@ -2541,8 +2573,6 @@ export default class PlurnkbotMcpServer {
                     await adapter.setRoomTitle(effectiveRoomId, title);
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         title,
                     });
                 }
@@ -2562,8 +2592,6 @@ export default class PlurnkbotMcpServer {
                     await adapter.setRoomDescription(effectiveRoomId, description);
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                     });
                 }
 
@@ -2581,8 +2609,6 @@ export default class PlurnkbotMcpServer {
                     await adapter.setRoomPermissions(effectiveRoomId, perms);
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         permissions: perms,
                     });
                 }
@@ -2598,14 +2624,27 @@ export default class PlurnkbotMcpServer {
                         );
                     }
                     const topicName = typeof args.name === "string" ? args.name.trim() : "";
-                    const created = await adapter.createTopic(effectiveRoomId, topicName, {
-                        ...(typeof args.iconColor === "number"
-                            ? { iconColor: args.iconColor }
-                            : {}),
-                        ...(typeof args.iconCustomEmojiId === "string"
-                            ? { iconCustomEmojiId: args.iconCustomEmojiId }
-                            : {}),
-                    });
+                    let iconColor: ChatTopicIconColor | undefined;
+                    if (args.iconColor !== undefined) {
+                        if (
+                            typeof args.iconColor !== "string" ||
+                            !TOPIC_ICON_COLOR_SET.has(args.iconColor)
+                        ) {
+                            return toolResult(
+                                {
+                                    error: "invalid-params",
+                                    detail: `iconColor must be one of ${CHAT_TOPIC_ICON_COLORS.join(", ")}.`,
+                                },
+                                true,
+                            );
+                        }
+                        iconColor = args.iconColor as ChatTopicIconColor;
+                    }
+                    const created = await adapter.createTopic(
+                        effectiveRoomId,
+                        topicName,
+                        iconColor !== undefined ? { iconColor } : undefined,
+                    );
                     await this.#store.upsertTopic(
                         workspace.id,
                         created.threadId,
@@ -2614,8 +2653,6 @@ export default class PlurnkbotMcpServer {
                     );
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         threadId: created.threadId,
                         sessionName: sessionNameForThread(created.threadId),
                         name: created.name,
@@ -2635,21 +2672,21 @@ export default class PlurnkbotMcpServer {
                         typeof args.name === "string" && args.name.trim().length > 0
                             ? args.name.trim()
                             : undefined;
-                    await adapter.editTopic(effectiveRoomId, threadId, {
-                        ...(nextName !== undefined ? { name: nextName } : {}),
-                        ...(typeof args.iconCustomEmojiId === "string"
-                            ? { iconCustomEmojiId: args.iconCustomEmojiId }
-                            : {}),
-                    });
-                    if (nextName !== undefined) {
-                        await this.#store.upsertTopic(workspace.id, threadId, nextName);
+                    if (threadId.length === 0 || nextName === undefined) {
+                        return toolResult(
+                            {
+                                error: "invalid-params",
+                                detail: "threadId and non-empty name are required.",
+                            },
+                            true,
+                        );
                     }
+                    await adapter.editTopic(effectiveRoomId, threadId, { name: nextName });
+                    await this.#store.upsertTopic(workspace.id, threadId, nextName);
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         threadId,
-                        ...(nextName !== undefined ? { name: nextName } : {}),
+                        name: nextName,
                     });
                 }
 
@@ -2666,8 +2703,6 @@ export default class PlurnkbotMcpServer {
                     await this.#store.updateTopicClosed(workspace.id, threadId, true);
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         threadId,
                         closed: true,
                     });
@@ -2689,8 +2724,6 @@ export default class PlurnkbotMcpServer {
                     await this.#store.updateTopicClosed(workspace.id, threadId, false);
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         threadId,
                         closed: false,
                     });
@@ -2711,8 +2744,6 @@ export default class PlurnkbotMcpServer {
                     await adapter.deleteTopic(effectiveRoomId, threadId);
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         threadId,
                         deleted: true,
                     });
@@ -2728,11 +2759,19 @@ export default class PlurnkbotMcpServer {
                             true,
                         );
                     }
+                    const expireDateSec = parseIsoTimestampSec(args.expiresAt);
+                    if (expireDateSec === "invalid") {
+                        return toolResult(
+                            {
+                                error: "invalid-params",
+                                detail: "expiresAt must be a valid ISO-8601 UTC timestamp.",
+                            },
+                            true,
+                        );
+                    }
                     const link = await adapter.createInviteLink(effectiveRoomId, {
                         ...(typeof args.name === "string" ? { name: args.name } : {}),
-                        ...(typeof args.expireDateSec === "number"
-                            ? { expireDateSec: args.expireDateSec }
-                            : {}),
+                        ...(expireDateSec !== undefined ? { expireDateSec } : {}),
                         ...(typeof args.memberLimit === "number"
                             ? { memberLimit: args.memberLimit }
                             : {}),
@@ -2740,12 +2779,7 @@ export default class PlurnkbotMcpServer {
                             ? { createsJoinRequest: args.createsJoinRequest }
                             : {}),
                     });
-                    return toolResult({
-                        ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
-                        ...link,
-                    });
+                    return toolResult(formatInviteLinkReceipt(link));
                 }
 
                 case "edit_invite_link": {
@@ -2758,13 +2792,21 @@ export default class PlurnkbotMcpServer {
                             true,
                         );
                     }
+                    const expireDateSec = parseIsoTimestampSec(args.expiresAt);
+                    if (expireDateSec === "invalid") {
+                        return toolResult(
+                            {
+                                error: "invalid-params",
+                                detail: "expiresAt must be a valid ISO-8601 UTC timestamp.",
+                            },
+                            true,
+                        );
+                    }
                     const inviteLink =
                         typeof args.inviteLink === "string" ? args.inviteLink.trim() : "";
                     const link = await adapter.editInviteLink(effectiveRoomId, inviteLink, {
                         ...(typeof args.name === "string" ? { name: args.name } : {}),
-                        ...(typeof args.expireDateSec === "number"
-                            ? { expireDateSec: args.expireDateSec }
-                            : {}),
+                        ...(expireDateSec !== undefined ? { expireDateSec } : {}),
                         ...(typeof args.memberLimit === "number"
                             ? { memberLimit: args.memberLimit }
                             : {}),
@@ -2772,12 +2814,7 @@ export default class PlurnkbotMcpServer {
                             ? { createsJoinRequest: args.createsJoinRequest }
                             : {}),
                     });
-                    return toolResult({
-                        ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
-                        ...link,
-                    });
+                    return toolResult(formatInviteLinkReceipt(link));
                 }
 
                 case "revoke_invite_link": {
@@ -2793,12 +2830,7 @@ export default class PlurnkbotMcpServer {
                     const inviteLink =
                         typeof args.inviteLink === "string" ? args.inviteLink.trim() : "";
                     const link = await adapter.revokeInviteLink(effectiveRoomId, inviteLink);
-                    return toolResult({
-                        ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
-                        ...link,
-                    });
+                    return toolResult(formatInviteLinkReceipt(link));
                 }
 
                 case "get_member": {
@@ -2814,16 +2846,14 @@ export default class PlurnkbotMcpServer {
                         return toolResult(
                             {
                                 error: "member-not-found",
-                                detail: `User '${userId}' was not found in room '${effectiveRoomId}'.`,
+                                detail: `User '${userId}' was not found in this room.`,
                             },
                             true,
                         );
                     }
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
-                        member,
+                        member: formatMemberReceipt(member),
                     });
                 }
 
@@ -2837,22 +2867,31 @@ export default class PlurnkbotMcpServer {
                             true,
                         );
                     }
+                    const untilDateSec = parseIsoTimestampSec(args.until);
+                    if (untilDateSec === "invalid") {
+                        return toolResult(
+                            {
+                                error: "invalid-params",
+                                detail: "until must be a valid ISO-8601 UTC timestamp.",
+                            },
+                            true,
+                        );
+                    }
                     const userId = typeof args.userId === "string" ? args.userId.trim() : "";
                     const permissions = parseDefaultPermissionsArg(args.permissions);
                     await adapter.restrictMember(
                         effectiveRoomId,
                         userId,
                         permissions,
-                        typeof args.untilDateSec === "number"
-                            ? { untilDateSec: args.untilDateSec }
-                            : undefined,
+                        untilDateSec !== undefined ? { untilDateSec } : undefined,
                     );
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         userId,
                         permissions,
+                        ...(untilDateSec !== undefined
+                            ? { until: formatIsoTimestampSec(untilDateSec) }
+                            : {}),
                     });
                 }
 
@@ -2863,20 +2902,29 @@ export default class PlurnkbotMcpServer {
                             true,
                         );
                     }
+                    const untilDateSec = parseIsoTimestampSec(args.until);
+                    if (untilDateSec === "invalid") {
+                        return toolResult(
+                            {
+                                error: "invalid-params",
+                                detail: "until must be a valid ISO-8601 UTC timestamp.",
+                            },
+                            true,
+                        );
+                    }
                     const userId = typeof args.userId === "string" ? args.userId.trim() : "";
                     await adapter.banMember(effectiveRoomId, userId, {
-                        ...(typeof args.untilDateSec === "number"
-                            ? { untilDateSec: args.untilDateSec }
-                            : {}),
+                        ...(untilDateSec !== undefined ? { untilDateSec } : {}),
                         ...(typeof args.revokeMessages === "boolean"
                             ? { revokeMessages: args.revokeMessages }
                             : {}),
                     });
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         userId,
+                        ...(untilDateSec !== undefined
+                            ? { until: formatIsoTimestampSec(untilDateSec) }
+                            : {}),
                     });
                 }
 
@@ -2900,8 +2948,6 @@ export default class PlurnkbotMcpServer {
                     );
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         userId,
                     });
                 }
@@ -2920,8 +2966,6 @@ export default class PlurnkbotMcpServer {
                     await adapter.approveJoinRequest(effectiveRoomId, userId);
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         userId,
                         decision: "approved",
                     });
@@ -2941,8 +2985,6 @@ export default class PlurnkbotMcpServer {
                     await adapter.declineJoinRequest(effectiveRoomId, userId);
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         userId,
                         decision: "declined",
                     });
@@ -3002,8 +3044,6 @@ export default class PlurnkbotMcpServer {
                     });
                     return toolResult({
                         ok: true,
-                        workspaceId: workspace.workspaceId,
-                        roomId: effectiveRoomId,
                         userId,
                     });
                 }

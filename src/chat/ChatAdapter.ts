@@ -8,6 +8,17 @@ export type ChatEngine = string;
 export type ChatMemberRole = "admin" | "member";
 export type ChatRoomType = "group" | "supergroup" | "channel";
 
+export const CHAT_TOPIC_ICON_COLORS = Object.freeze([
+    "blue",
+    "yellow",
+    "violet",
+    "green",
+    "rose",
+    "red",
+] as const);
+
+export type ChatTopicIconColor = (typeof CHAT_TOPIC_ICON_COLORS)[number];
+
 export type ChatMediaKind =
     | "photo"
     | "voice"
@@ -479,7 +490,7 @@ export interface ChatAdapter {
     createTopic?(
         roomId: string,
         name: string,
-        options?: { readonly iconColor?: number; readonly iconCustomEmojiId?: string },
+        options?: { readonly iconColor?: ChatTopicIconColor | number; readonly iconCustomEmojiId?: string },
     ): Promise<{ readonly threadId: string; readonly name: string }>;
     editTopic?(
         roomId: string,

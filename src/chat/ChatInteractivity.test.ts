@@ -350,7 +350,8 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
 
         assert.equal(acpBridge.prompts.length, 1);
         assert.equal(acpBridge.prompts[0].sessionName, sessionNameForThread("42"));
-        assert.match(acpBridge.prompts[0].text, /Topic: Release 2\.0/u);
+        assert.equal(acpBridge.prompts[0].systemPrompt, "Forum topic: Release 2.0");
+        assert.equal(acpBridge.prompts[0].text, "summarize this topic");
         assert.ok(
             acpBridge.sessionTitles.some(
                 (t) => t.sessionName === "topic-42" && t.title === "Release 2.0",
