@@ -181,9 +181,18 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
         let discoveredLazyMediaUri: string | null = null;
         scriptedTurns.push(
             ({ text }) => {
+                const passiveReadIdx = text.indexOf("/read (telegram:///chat.jsonl)");
                 assert.ok(
-                    !text.includes("9f3c2a1"),
-                    "third-party untrusted group chatter must NOT be stuffed into Alice's waking prompt",
+                    passiveReadIdx > 0,
+                    `expected native _plurnk READ observation of telegram:///chat.jsonl on Turn 0, got:\n${text}`,
+                );
+                assert.ok(
+                    !text.slice(0, passiveReadIdx).includes("9f3c2a1"),
+                    "third-party untrusted group chatter must NOT be stuffed into Alice's waking send prompt",
+                );
+                assert.ok(
+                    text.slice(passiveReadIdx).includes("9f3c2a1"),
+                    "plurnk-service@12.3.0 must surface Bob's passive chatter natively in the trailing passive-stream READ window",
                 );
                 assert.ok(
                     !text.includes("Transcript: session://"),

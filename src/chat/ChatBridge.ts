@@ -252,22 +252,37 @@ export function formatChatActor(participant: ChatParticipant): ExteriorActorPayl
     };
 }
 
+function formatReplyQuote(raw: string): string {
+    return raw
+        .replace(/\r\n?/gu, "\n")
+        .split("\n")
+        .map((line) => (line.length > 0 ? `> ${line}` : ">"))
+        .join("\n");
+}
+
 function formatReplyProvenance(
     replyToMessageId: string,
     replyToSender: ChatParticipant | null,
+    replyToText: string | null = null,
 ): string {
+    let header: string;
     if (replyToSender === null) {
-        return `Replying to message ${replyToMessageId}`;
+        header = `Replying to message ${replyToMessageId}`;
+    } else if (replyToSender.isBot && replyToSender.username !== null) {
+        header = `Replying to message ${replyToMessageId} by @${replyToSender.username}`;
+    } else {
+        const cleanName = sanitizeActorDisplayName(replyToSender.displayName) ?? replyToSender.userId;
+        const label =
+            replyToSender.username !== null
+                ? `${cleanName} (@${replyToSender.username})`
+                : `${cleanName} (${replyToSender.engine}:${replyToSender.userId})`;
+        header = `Replying to message ${replyToMessageId} by ${label}`;
     }
-    if (replyToSender.isBot && replyToSender.username !== null) {
-        return `Replying to message ${replyToMessageId} by @${replyToSender.username}`;
+    const trimmedText = typeof replyToText === "string" ? replyToText.trim() : "";
+    if (trimmedText.length === 0) {
+        return header;
     }
-    const cleanName = sanitizeActorDisplayName(replyToSender.displayName) ?? replyToSender.userId;
-    const label =
-        replyToSender.username !== null
-            ? `${cleanName} (@${replyToSender.username})`
-            : `${cleanName} (${replyToSender.engine}:${replyToSender.userId})`;
-    return `Replying to message ${replyToMessageId} by ${label}`;
+    return `${header}:\n${formatReplyQuote(trimmedText)}`;
 }
 
 function parseSlashCommand(
@@ -366,6 +381,7 @@ function mergeDirectMessageEvents(events: readonly DirectMessageEvent[]): Direct
     const media: ChatMediaItem[] = [];
     let replyToMessageId: string | null | undefined;
     let replyToSender: ChatParticipant | null | undefined;
+    let replyToText: string | null | undefined;
     const replyToMedia: ChatMediaItem[] = [];
 
     for (const ev of events) {
@@ -378,6 +394,7 @@ function mergeDirectMessageEvents(events: readonly DirectMessageEvent[]): Direct
         if (replyToMessageId === undefined && ev.replyToMessageId !== undefined && ev.replyToMessageId !== null) {
             replyToMessageId = ev.replyToMessageId;
             replyToSender = ev.replyToSender;
+            replyToText = ev.replyToText;
         }
         for (const rm of ev.replyToMedia ?? []) {
             replyToMedia.push(rm);
@@ -392,6 +409,7 @@ function mergeDirectMessageEvents(events: readonly DirectMessageEvent[]): Direct
         messageId: last.messageId,
         ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
         ...(replyToSender !== undefined ? { replyToSender } : {}),
+        ...(replyToText !== undefined ? { replyToText } : {}),
         dateSec: last.dateSec,
         text: texts.join("\n"),
         ...(media.length > 0 ? { media } : {}),
@@ -409,6 +427,7 @@ function mergeRoomMessageEvents(events: readonly RoomMessageEvent[]): RoomMessag
     let topicTitle: string | null = null;
     let replyToMessageId: string | null = null;
     let replyToSender: ChatParticipant | null | undefined;
+    let replyToText: string | null | undefined;
     const replyToMedia: ChatMediaItem[] = [];
     let isMention = false;
     let isReplyToBot = false;
@@ -428,6 +447,7 @@ function mergeRoomMessageEvents(events: readonly RoomMessageEvent[]): RoomMessag
         if (replyToMessageId === null && ev.replyToMessageId !== null) {
             replyToMessageId = ev.replyToMessageId;
             replyToSender = ev.replyToSender;
+            replyToText = ev.replyToText;
         }
         for (const m of ev.media ?? []) {
             media.push(m);
@@ -449,6 +469,7 @@ function mergeRoomMessageEvents(events: readonly RoomMessageEvent[]): RoomMessag
         topicTitle,
         replyToMessageId,
         ...(replyToSender !== undefined ? { replyToSender } : {}),
+        ...(replyToText !== undefined ? { replyToText } : {}),
         dateSec: last.dateSec,
         rawText: rawTexts.join("\n"),
         isMention,
@@ -2667,7 +2688,11 @@ export default class ChatBridge {
         const promptParts: string[] = [];
         if (event.replyToMessageId !== null) {
             promptParts.push(
-                formatReplyProvenance(event.replyToMessageId, event.replyToSender ?? null),
+                formatReplyProvenance(
+                    event.replyToMessageId,
+                    event.replyToSender ?? null,
+                    event.replyToText ?? null,
+                ),
             );
         }
         if (notes.length > 0) {
@@ -3491,6 +3516,15 @@ export default class ChatBridge {
             dmMediaCandidates,
         );
         const dmPromptParts: string[] = [];
+        if (typeof event.replyToMessageId === "string" && event.replyToMessageId.length > 0) {
+            dmPromptParts.push(
+                formatReplyProvenance(
+                    event.replyToMessageId,
+                    event.replyToSender ?? null,
+                    event.replyToText ?? null,
+                ),
+            );
+        }
         if (notes.length > 0) {
             dmPromptParts.push(...notes);
         }

@@ -957,6 +957,9 @@ export default class TelegramAdapter implements ChatAdapter {
                                       : null,
                           }
                         : {}),
+                    ...(event.replyToText !== undefined
+                        ? { replyToText: event.replyToText }
+                        : {}),
                     dateSec: event.dateSec,
                     rawText: event.rawText,
                     isMention: event.isMention,
@@ -988,6 +991,9 @@ export default class TelegramAdapter implements ChatAdapter {
                                       ? toChatParticipant(event.replyToSender)
                                       : null,
                           }
+                        : {}),
+                    ...(event.replyToText !== undefined
+                        ? { replyToText: event.replyToText }
                         : {}),
                     dateSec: event.dateSec,
                     text: event.text,

@@ -343,7 +343,19 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} {§plurnkbot-runner} Engin
             let discoveredLazyMediaUri: string | null = null;
             scriptedTurns.push(
                 ({ text }) => {
-                    assert.ok(!text.includes("west-2b"), "Bob's chatter must stay in transcript");
+                    const passiveReadIdx = text.search(/\/read \(matrix:\/\/\/topic-u_[A-Za-z0-9_-]+\.jsonl\)/u);
+                    assert.ok(
+                        passiveReadIdx > 0,
+                        `expected native _plurnk READ observation of matrix:///topic-u_*.jsonl on Turn 0, got:\n${text}`,
+                    );
+                    assert.ok(
+                        !text.slice(0, passiveReadIdx).includes("west-2b"),
+                        "Bob's chatter must not be stuffed into Alice's waking send prompt",
+                    );
+                    assert.ok(
+                        text.slice(passiveReadIdx).includes("west-2b"),
+                        "plurnk-service@12.3.0 must surface Bob's passive chatter natively in the trailing passive-stream READ window",
+                    );
                     assert.ok(
                         !text.includes("Transcript: session://"),
                         "waking prompt must not emit synthetic session:// transcript headers",

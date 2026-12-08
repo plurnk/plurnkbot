@@ -2447,5 +2447,174 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
         assert.equal(prompts.length, 2);
         assert.match(prompts[1].text, /exceeds 4KB attachment limit/u);
         assert.doesNotMatch(prompts[1].text, /unsupported binary format/u);
+
+        // 3. Explicit reply to an ambient text message (bare @plurnkbot ping) blockquotes replyToText
+        await bridge.ingestEvents("telegram", "mp-3", [
+            {
+                kind: "room_message",
+                room: { engine: "telegram", roomId: "-100777", title: "Room" },
+                sender: { engine: "telegram", userId: "1001", username: "alice", displayName: "Alice", isBot: false },
+                messageId: "22",
+                threadId: null,
+                topicTitle: null,
+                replyToMessageId: "21",
+                replyToSender: { engine: "telegram", userId: "1001", username: "alice", displayName: "Alice", isBot: false },
+                replyToText: 'Can you change my tag in here to "Benevolent Dictator"?\n\nPretty please.',
+                dateSec: 1_765_000_110,
+                rawText: "@plurnkbot",
+                isMention: true,
+                isReplyToBot: false,
+                isCommand: false,
+                promptText: "",
+            },
+        ]);
+        await bridge.drain(2000);
+        assert.equal(prompts.length, 3);
+        assert.equal(
+            prompts[2].text,
+            [
+                "Replying to message 21 by Alice (@alice):",
+                '> Can you change my tag in here to "Benevolent Dictator"?',
+                ">",
+                "> Pretty please.",
+                "",
+                "@plurnkbot",
+            ].join("\n"),
+        );
+
+        // 4. Explicit reply in a DM also carries reply provenance and blockquoted replyToText
+        await bridge.ingestEvents("telegram", "mp-4", [
+            {
+                kind: "direct_message",
+                engine: "telegram",
+                roomId: "1001",
+                sender: { engine: "telegram", userId: "1001", username: "alice", displayName: "Alice", isBot: false },
+                messageId: "23",
+                replyToMessageId: "18",
+                replyToSender: { engine: "telegram", userId: "999", username: "plurnkbot", displayName: "Plurnkbot", isBot: true },
+                replyToText: "Step 1: run npm test",
+                dateSec: 1_765_000_115,
+                text: "That step failed with exit code 1",
+            },
+        ]);
+        await bridge.drain(2000);
+        assert.equal(prompts.length, 4);
+        assert.equal(
+            prompts[3].text,
+            [
+                "Replying to message 18 by @plurnkbot:",
+                "> Step 1: run npm test",
+                "",
+                "That step failed with exit code 1",
+            ].join("\n"),
+        );
+    });
+
+    it("{§plurnkbot-chat-bridge} extracts replyToText from Telegram reply_to_message text/caption and prefers quote.text while ignoring implicit topic-root replies", () => {
+        const client = new TelegramClient({
+            apiOrigin: "https://api.telegram.org",
+            botToken: "test-token",
+            botHandle: "plurnkbot",
+            publicOrigin: "https://bot.example.com",
+        });
+
+        // 1. Group reply to text message
+        const groupTextReply = client.parseUpdate({
+            update_id: 201,
+            message: {
+                message_id: 1394,
+                date: 1_700_000_200,
+                from: { id: 1001, is_bot: false, first_name: "Alice", username: "alice" },
+                chat: { id: -100777, type: "supergroup", title: "Lab" },
+                text: "@plurnkbot",
+                entities: [{ type: "mention", offset: 0, length: 10 }],
+                reply_to_message: {
+                    message_id: 1393,
+                    from: { id: 1001, is_bot: false, first_name: "Alice", username: "alice" },
+                    text: 'Can you change my tag in here to "Benevolent Dictator"?',
+                },
+            },
+        });
+        assert.equal(groupTextReply.length, 1);
+        assert.equal(groupTextReply[0].kind, "group_message");
+        if (groupTextReply[0].kind === "group_message") {
+            assert.equal(groupTextReply[0].replyToMessageId, "1393");
+            assert.equal(
+                groupTextReply[0].replyToText,
+                'Can you change my tag in here to "Benevolent Dictator"?',
+            );
+        }
+
+        // 2. Partial quote.text takes precedence over full reply_to_message.text, and DM caption fallback works
+        const dmQuotedReply = client.parseUpdate({
+            update_id: 202,
+            message: {
+                message_id: 55,
+                date: 1_700_000_205,
+                from: { id: 1001, is_bot: false, first_name: "Alice", username: "alice" },
+                chat: { id: 1001, type: "private" },
+                text: "Explain this part",
+                quote: { text: "specific excerpt" },
+                reply_to_message: {
+                    message_id: 54,
+                    from: { id: 999, is_bot: true, first_name: "Plurnkbot", username: "plurnkbot" },
+                    text: "A very long message containing a specific excerpt and more",
+                },
+            },
+        });
+        assert.equal(dmQuotedReply.length, 1);
+        assert.equal(dmQuotedReply[0].kind, "direct_message");
+        if (dmQuotedReply[0].kind === "direct_message") {
+            assert.equal(dmQuotedReply[0].replyToMessageId, "54");
+            assert.equal(dmQuotedReply[0].replyToText, "specific excerpt");
+        }
+
+        const dmCaptionReply = client.parseUpdate({
+            update_id: 203,
+            message: {
+                message_id: 56,
+                date: 1_700_000_210,
+                from: { id: 1001, is_bot: false, first_name: "Alice", username: "alice" },
+                chat: { id: 1001, type: "private" },
+                text: "Nice chart",
+                reply_to_message: {
+                    message_id: 53,
+                    from: { id: 1001, is_bot: false, first_name: "Alice", username: "alice" },
+                    caption: "Q4 latency graph",
+                },
+            },
+        });
+        assert.equal(dmCaptionReply.length, 1);
+        assert.equal(dmCaptionReply[0].kind, "direct_message");
+        if (dmCaptionReply[0].kind === "direct_message") {
+            assert.equal(dmCaptionReply[0].replyToText, "Q4 latency graph");
+        }
+
+        // 3. Implicit forum topic-root reply must NOT leak replyToText
+        const topicRootMsg = client.parseUpdate({
+            update_id: 204,
+            message: {
+                message_id: 302,
+                message_thread_id: 300,
+                is_topic_message: true,
+                date: 1_700_000_215,
+                from: { id: 1001, is_bot: false, first_name: "Alice", username: "alice" },
+                chat: { id: -100777, type: "supergroup", title: "Lab", is_forum: true },
+                text: "@plurnkbot hello topic",
+                entities: [{ type: "mention", offset: 0, length: 10 }],
+                reply_to_message: {
+                    message_id: 300,
+                    text: "should be ignored",
+                    forum_topic_created: { name: "Releases" },
+                },
+            },
+        });
+        assert.equal(topicRootMsg.length, 1);
+        assert.equal(topicRootMsg[0].kind, "group_message");
+        if (topicRootMsg[0].kind === "group_message") {
+            assert.equal(topicRootMsg[0].replyToMessageId, null);
+            assert.equal(topicRootMsg[0].replyToText, undefined);
+            assert.equal(topicRootMsg[0].topicTitle, "Releases");
+        }
     });
 });

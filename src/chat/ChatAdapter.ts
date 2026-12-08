@@ -353,6 +353,7 @@ export type ChatInboundEvent =
           readonly topicTitle: string | null;
           readonly replyToMessageId: string | null;
           readonly replyToSender?: ChatParticipant | null;
+          readonly replyToText?: string | null;
           readonly dateSec: number;
           readonly rawText: string;
           readonly isMention: boolean;
@@ -380,6 +381,7 @@ export type ChatInboundEvent =
           readonly messageId: string;
           readonly replyToMessageId?: string | null;
           readonly replyToSender?: ChatParticipant | null;
+          readonly replyToText?: string | null;
           readonly dateSec: number;
           readonly text: string;
           readonly media?: readonly ChatMediaItem[];

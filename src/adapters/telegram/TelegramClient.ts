@@ -180,6 +180,7 @@ export type TelegramInboundEvent =
           readonly topicTitle: string | null;
           readonly replyToMessageId: string | null;
           readonly replyToSender?: TelegramParticipant | null;
+          readonly replyToText?: string | null;
           readonly dateSec: number;
           readonly rawText: string;
           readonly isMention: boolean;
@@ -206,6 +207,7 @@ export type TelegramInboundEvent =
           readonly messageId: string;
           readonly replyToMessageId?: string | null;
           readonly replyToSender?: TelegramParticipant | null;
+          readonly replyToText?: string | null;
           readonly dateSec: number;
           readonly text: string;
           readonly media?: readonly TelegramMediaItem[];
@@ -553,11 +555,17 @@ interface TelegramMediaBearingWire {
     readonly sticker?: TelegramStickerWire;
 }
 
+interface TelegramTextQuoteWire {
+    readonly text?: unknown;
+}
+
 interface TelegramReplyWire extends TelegramMediaBearingWire {
     readonly message_id?: unknown;
     readonly from?: TelegramUserWire;
     readonly sender_chat?: TelegramChatWire;
     readonly author_signature?: unknown;
+    readonly text?: unknown;
+    readonly caption?: unknown;
     readonly forum_topic_created?: TelegramForumTopicWire;
 }
 
@@ -576,6 +584,7 @@ interface TelegramMessageWire extends TelegramMediaBearingWire {
     readonly entities?: unknown;
     readonly caption?: unknown;
     readonly caption_entities?: unknown;
+    readonly quote?: TelegramTextQuoteWire;
     readonly reply_to_message?: TelegramReplyWire;
     readonly migrate_to_chat_id?: unknown;
     readonly forum_topic_created?: TelegramForumTopicWire;
@@ -835,6 +844,22 @@ function sanitizeMediaFileName(raw: unknown): string | null {
 function defaultFileNameForMime(prefix: string, mimeType: string, fallbackExt: string): string {
     const ext = extensionForMimetype(mimeType) || fallbackExt;
     return `${prefix}${ext}`;
+}
+
+function extractReplyText(
+    reply: TelegramReplyWire | undefined,
+    quote: TelegramTextQuoteWire | undefined,
+): string | null {
+    if (typeof quote?.text === "string" && quote.text.trim().length > 0) {
+        return quote.text.trim();
+    }
+    if (typeof reply?.text === "string" && reply.text.trim().length > 0) {
+        return reply.text.trim();
+    }
+    if (typeof reply?.caption === "string" && reply.caption.trim().length > 0) {
+        return reply.caption.trim();
+    }
+    return null;
 }
 
 function extractMessageMedia(
@@ -1845,6 +1870,10 @@ export default class TelegramClient implements TelegramTransport {
                             ? String(msg.reply_to_message.message_id)
                             : null;
                         const replyToSender = parseParticipant(msg.reply_to_message?.from);
+                        const replyToText =
+                            replyToMessageId !== null
+                                ? extractReplyText(msg.reply_to_message, msg.quote)
+                                : null;
                         const replyToMedia = extractMessageMedia(msg.reply_to_message);
                         events.push({
                             kind: "direct_message",
@@ -1853,6 +1882,7 @@ export default class TelegramClient implements TelegramTransport {
                             messageId: String(msg.message_id),
                             ...(replyToMessageId !== null ? { replyToMessageId } : {}),
                             ...(replyToSender !== null ? { replyToSender } : {}),
+                            ...(replyToText !== null ? { replyToText } : {}),
                             dateSec,
                             text: rawText.trim(),
                             ...(media.length > 0 ? { media } : {}),
@@ -1903,6 +1933,13 @@ export default class TelegramClient implements TelegramTransport {
                             explicitReply?.author_signature,
                             false,
                         );
+                        const replyToText =
+                            replyToMessageId !== null
+                                ? extractReplyText(
+                                      explicitReply,
+                                      isImplicitTopicRootReply ? undefined : msg.quote,
+                                  )
+                                : null;
                         const replyToMedia = extractMessageMedia(explicitReply);
 
                         events.push({
@@ -1914,6 +1951,7 @@ export default class TelegramClient implements TelegramTransport {
                             topicTitle,
                             replyToMessageId,
                             ...(replyToSender !== null ? { replyToSender } : {}),
+                            ...(replyToText !== null ? { replyToText } : {}),
                             dateSec,
                             rawText: rawText.trim(),
                             isMention,
