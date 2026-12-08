@@ -63,16 +63,16 @@
         "prepublishOnly": "npm test && npm run deps:drift"
     },
     "dependencies": {
-        "@agentclientprotocol/sdk": "^2.13.0",
-        "@modelcontextprotocol/server": "2.4.0",
-        "@plurnk/plurnk-acp": "^5.4.1",
+        "@agentclientprotocol/sdk": "^2.13.2",
+        "@modelcontextprotocol/server": "2.5.0",
+        "@plurnk/plurnk-acp": "^5.4.2",
         "@plurnk/plurnk-contracts": "^12.3.1",
         "@plurnk/plurnk-meta": "^4.3.2",
         "@possumtech/sqlrite": "^7.0.0"
     },
     "devDependencies": {
         "@eslint/js": "^10.0.1",
-        "@plurnk/plurnk-service": "^12.1.0",
+        "@plurnk/plurnk-service": "^12.2.0",
         "@plurnk/plurnk-spec-check": "^0.3.0",
         "@types/node": "^26.6.11",
         "eslint": "^10.16.0",
