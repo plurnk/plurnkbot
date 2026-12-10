@@ -246,6 +246,21 @@ export interface ChatCapabilities {
     readonly mediaDownload: boolean;
     readonly maxMediaBytes: number;
     readonly inlineMode?: boolean;
+    readonly miniAppMenuButton?: boolean;
+}
+
+export interface ChatMiniAppMenuButton {
+    readonly text: string;
+    readonly url: string;
+}
+
+export interface ChatSetMiniAppMenuButtonOptions {
+    /**
+     * Optional private-chat (DM) user/chat identifier to scope registration.
+     * When omitted, configures the bot-wide default private-chat menu button.
+     * Group/supergroup/channel room IDs are never valid targets.
+     */
+    readonly userId?: string;
 }
 
 export type ChatInlineChatType = "sender" | "private" | "group" | "supergroup" | "channel";
@@ -535,6 +550,10 @@ export interface ChatAdapter {
     ): Promise<void>;
     downloadMedia?(mediaRef: string, options?: ChatDownloadOptions): Promise<ChatDownloadedMedia>;
     registerCommands?(commands: readonly ChatCommand[], scope?: ChatCommandScope): Promise<void>;
+    setMiniAppMenuButton?(
+        button: ChatMiniAppMenuButton | null,
+        options?: ChatSetMiniAppMenuButtonOptions,
+    ): Promise<void>;
     isValidMessageId?(messageId: string): boolean;
     close?(): Promise<void> | void;
     formatJoinDisclosure?(context: ChatJoinDisclosureContext): string;

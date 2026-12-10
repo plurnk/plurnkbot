@@ -27,6 +27,7 @@ import type {
     ChatMediaItem,
     ChatMemberDetails,
     ChatMemberRole,
+    ChatMiniAppMenuButton,
     ChatParticipant,
     ChatPollResult,
     ChatPromoteMemberOptions,
@@ -37,6 +38,7 @@ import type {
     ChatSendOptions,
     ChatSendPollOptions,
     ChatSentMessage,
+    ChatSetMiniAppMenuButtonOptions,
     ChatStoppedPoll,
     ChatTopicIconColor,
 } from "../../chat/ChatAdapter.ts";
@@ -193,6 +195,7 @@ export default class TelegramAdapter implements ChatAdapter {
         mediaDownload: true,
         maxMediaBytes: TELEGRAM_MAX_FILE_DOWNLOAD_BYTES,
         inlineMode: true,
+        miniAppMenuButton: true,
     });
 
     readonly #telegram: TelegramTransport;
@@ -745,6 +748,31 @@ export default class TelegramAdapter implements ChatAdapter {
         scope?: ChatCommandScope,
     ): Promise<void> {
         await this.#telegram.registerCommands?.(commands, toTelegramCommandScope(scope));
+    }
+
+    async setMiniAppMenuButton(
+        button: ChatMiniAppMenuButton | null,
+        options?: ChatSetMiniAppMenuButtonOptions,
+    ): Promise<void> {
+        if (this.#telegram.setChatMenuButton === undefined) return;
+        const userId = options?.userId?.trim();
+        if (userId !== undefined && !/^[1-9][0-9]{0,19}$/u.test(userId)) {
+            throw new Error(
+                "Telegram Mini App menu button only supports private chats (positive numeric userId); group rooms are not supported.",
+            );
+        }
+        if (button === null) {
+            await this.#telegram.setChatMenuButton({ type: "default" }, userId);
+            return;
+        }
+        await this.#telegram.setChatMenuButton(
+            {
+                type: "web_app",
+                text: button.text,
+                web_app: { url: button.url },
+            },
+            userId,
+        );
     }
 
     formatJoinDisclosure(context: ChatJoinDisclosureContext): string {

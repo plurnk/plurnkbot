@@ -45,6 +45,7 @@ export {
     type TelegramInlineQueryResultArticle,
     type TelegramMediaItem,
     type TelegramMediaKind,
+    type TelegramMenuButton,
     type TelegramParticipant,
     type TelegramReactionOptions,
     type TelegramSendOptions,
@@ -103,6 +104,7 @@ export {
     type ChatMemberDetails,
     type ChatMemberRole,
     type ChatMemberStatus,
+    type ChatMiniAppMenuButton,
     type ChatParticipant,
     type ChatPollResult,
     type ChatPromoteMemberOptions,
@@ -114,6 +116,7 @@ export {
     type ChatSendOptions,
     type ChatSendPollOptions,
     type ChatSentMessage,
+    type ChatSetMiniAppMenuButtonOptions,
     type ChatStoppedPoll,
     type ChatTopicIconColor,
 } from "./chat/ChatAdapter.ts";
@@ -238,6 +241,7 @@ export {
     type PlurnkbotMcpServerOptions,
 } from "./mcp/PlurnkbotMcpServer.ts";
 export {
+    DEFAULT_MINI_APP_MENU_BUTTON_TEXT,
     default as Plurnkbot,
     type DiagnosticEvent,
     type PlurnkbotOptions,

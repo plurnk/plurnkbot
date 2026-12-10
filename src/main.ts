@@ -50,7 +50,7 @@ if (process.argv.includes("--help") || process.argv.includes("-h")) {
             "Common optional environment variables:",
             "  PLURNK_URL              Target plurnk-service origin (default: http://127.0.0.1:1066)",
             "  PLURNK_AUTH_TOKEN       Optional bearer token for authenticated plurnk-service",
-            "  PLURNK_PUBLIC_URL       Optional https:// plurnk-web origin for Review-in-Web buttons",
+            "  PLURNK_PUBLIC_URL       Optional https:// plurnk-web origin for Review-in-Web buttons and DM Mini App menu button",
             "  PLURNKBOT_BOT_HANDLE    Bot username without @ (auto-discovered via getMe when empty)",
             "  PLURNKBOT_TRANSPORT     polling (default) or webhook",
             "  PLURNKBOT_MCP_ENABLED          1 to expose loopback /mcp tools (requires PLURNKBOT_MCP_TOKEN)",

@@ -25,6 +25,8 @@ import type { PlurnkbotConfig } from "./Config.ts";
 import HttpError from "./HttpError.ts";
 import PlurnkbotMcpServer, { MCP_ENDPOINT_PATH } from "./mcp/PlurnkbotMcpServer.ts";
 
+export const DEFAULT_MINI_APP_MENU_BUTTON_TEXT = "Open Plurnk";
+
 export interface DiagnosticEvent {
     readonly level: "info" | "warn" | "error";
     readonly event: string;
@@ -345,6 +347,33 @@ export default class Plurnkbot {
                             detail: error instanceof Error ? error.message : String(error),
                         });
                     });
+            }
+
+            if (
+                adapter.capabilities.miniAppMenuButton === true &&
+                adapter.setMiniAppMenuButton !== undefined &&
+                this.#config.plurnkPublicUrl !== null
+            ) {
+                if (this.#config.plurnkPublicUrl.startsWith("https://")) {
+                    await adapter
+                        .setMiniAppMenuButton({
+                            text: DEFAULT_MINI_APP_MENU_BUTTON_TEXT,
+                            url: this.#config.plurnkPublicUrl,
+                        })
+                        .catch((error: unknown) => {
+                            this.#onDiagnostic?.({
+                                level: "warn",
+                                event: `${adapter.engine}.menu_button`,
+                                detail: error instanceof Error ? error.message : String(error),
+                            });
+                        });
+                } else {
+                    this.#onDiagnostic?.({
+                        level: "warn",
+                        event: `${adapter.engine}.menu_button.skipped`,
+                        detail: `PLURNK_PUBLIC_URL (${this.#config.plurnkPublicUrl}) is not https:; skipping Mini App menu button registration.`,
+                    });
+                }
             }
 
             return {

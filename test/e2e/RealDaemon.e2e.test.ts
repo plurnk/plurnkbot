@@ -87,6 +87,13 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
         t.after(() => bot.stop());
         assert.equal(started.botHandle, "plurnkbot");
         assert.ok(started.mcpUrl !== null);
+        assert.equal(fakeTg.menuButtons.length, 1, "HTTPS PLURNK_PUBLIC_URL must register DM Mini App menu button once");
+        assert.equal(fakeTg.menuButtons[0].chatId, null, "default menu button must be bot-wide DM scope");
+        assert.deepEqual(fakeTg.menuButtons[0].menuButton, {
+            type: "web_app",
+            text: "Open Plurnk",
+            web_app: { url: "https://web.example.test" },
+        });
 
         const svc = await bootRealPlurnkService({
             port: svcPort,

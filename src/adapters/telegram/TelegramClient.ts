@@ -280,6 +280,15 @@ export interface TelegramGetUpdatesOptions {
     readonly signal?: AbortSignal;
 }
 
+export type TelegramMenuButton =
+    | { readonly type: "default" }
+    | { readonly type: "commands" }
+    | {
+          readonly type: "web_app";
+          readonly text: string;
+          readonly web_app: { readonly url: string };
+      };
+
 export interface TelegramTransport {
     verifyWebhookSecret(suppliedToken: string | undefined): void;
     registerWebhook(webhookUrl: string): Promise<void>;
@@ -290,6 +299,7 @@ export interface TelegramTransport {
         commands: readonly TelegramBotCommand[],
         scope?: TelegramCommandScope,
     ): Promise<void>;
+    setChatMenuButton?(menuButton: TelegramMenuButton, chatId?: string): Promise<void>;
     parseUpdate(payload: unknown): readonly TelegramInboundEvent[];
     getChatMember(chatId: string, tgid: string): Promise<TelegramChatRole | null>;
     listChatAdministrators(chatId: string): Promise<readonly TelegramParticipant[]>;
@@ -1605,6 +1615,52 @@ export default class TelegramClient implements TelegramTransport {
         await this.#callApi<boolean>("setMyCommands", {
             commands: commands.map((c) => ({ command: c.command, description: c.description })),
             scope,
+        });
+    }
+
+    async setChatMenuButton(
+        menuButton: TelegramMenuButton,
+        chatId?: string,
+    ): Promise<void> {
+        const normalizedChatId = chatId?.trim();
+        if (normalizedChatId !== undefined) {
+            if (!/^[1-9][0-9]{0,19}$/u.test(normalizedChatId)) {
+                throw new Error(
+                    "Telegram setChatMenuButton only supports private chats (positive numeric chat_id); group, supergroup, and channel IDs are not supported.",
+                );
+            }
+        }
+        let payloadButton: TelegramMenuButton = menuButton;
+        if (menuButton.type === "web_app") {
+            const text = menuButton.text.trim();
+            if (text.length === 0 || text.length > 64) {
+                throw new Error(
+                    "Telegram setChatMenuButton web_app text must be between 1 and 64 characters.",
+                );
+            }
+            const trimmedUrl = menuButton.web_app.url.trim();
+            let parsedUrl: URL;
+            try {
+                parsedUrl = new URL(trimmedUrl);
+            } catch {
+                throw new Error(
+                    `Telegram setChatMenuButton web_app.url must be a valid https:// URL; got ${JSON.stringify(menuButton.web_app.url)}.`,
+                );
+            }
+            if (parsedUrl.protocol !== "https:") {
+                throw new Error(
+                    `Telegram setChatMenuButton web_app.url must use https:; got ${JSON.stringify(parsedUrl.protocol)}.`,
+                );
+            }
+            payloadButton = {
+                type: "web_app",
+                text,
+                web_app: { url: trimmedUrl },
+            };
+        }
+        await this.#callApi<boolean>("setChatMenuButton", {
+            ...(normalizedChatId !== undefined ? { chat_id: normalizedChatId } : {}),
+            menu_button: payloadButton,
         });
     }
 

@@ -470,6 +470,10 @@ export interface FakeTelegramServer {
     readonly callbackAnswers: FakeTelegramCallbackAnswer[];
     readonly downloadedFiles: string[];
     readonly deletedMessages: Array<{ readonly chatId: string; readonly messageIds: readonly number[] }>;
+    readonly menuButtons: Array<{
+        readonly chatId: string | null;
+        readonly menuButton: Record<string, unknown>;
+    }>;
     readonly roles: Map<string, string>;
     readonly botAdminRights: Map<string, Record<string, boolean>>;
     readonly chatTypes: Map<string, string>;
@@ -501,6 +505,10 @@ export async function startFakeTelegramServer(
     const callbackAnswers: FakeTelegramCallbackAnswer[] = [];
     const downloadedFiles: string[] = [];
     const deletedMessages: Array<{ readonly chatId: string; readonly messageIds: readonly number[] }> = [];
+    const menuButtons: Array<{
+        readonly chatId: string | null;
+        readonly menuButton: Record<string, unknown>;
+    }> = [];
     const roles = new Map<string, string>();
     const botAdminRights = new Map<string, Record<string, boolean>>();
     const chatTypes = new Map<string, string>();
@@ -562,7 +570,26 @@ export async function startFakeTelegramServer(
                 });
                 return;
             }
-            if (method === "deleteWebhook" || method === "setWebhook" || method === "setMyCommands") {
+            if (
+                method === "deleteWebhook" ||
+                method === "setWebhook" ||
+                method === "setMyCommands"
+            ) {
+                sendOk(res, true);
+                return;
+            }
+            if (method === "setChatMenuButton") {
+                const rawChatId = body.chat_id;
+                menuButtons.push({
+                    chatId:
+                        typeof rawChatId === "string" || typeof rawChatId === "number"
+                            ? String(rawChatId)
+                            : null,
+                    menuButton:
+                        typeof body.menu_button === "object" && body.menu_button !== null
+                            ? (body.menu_button as Record<string, unknown>)
+                            : {},
+                });
                 sendOk(res, true);
                 return;
             }
@@ -799,6 +826,7 @@ export async function startFakeTelegramServer(
         botAdminRights,
         chatTypes,
         files,
+        menuButtons,
         pushUpdate(update: Record<string, unknown>): void {
             const withId =
                 typeof update.update_id === "number"
