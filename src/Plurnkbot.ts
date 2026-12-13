@@ -248,7 +248,6 @@ export default class Plurnkbot {
                 mcpAlias: this.#config.mcpEnabled ? this.#config.mcpAlias : null,
                 maxMediaBytes: this.#config.maxMediaBytes,
                 allowPublicRooms: this.#config.allowPublicRooms,
-                allowPublicGroups: this.#config.allowPublicGroups,
                 groupWake: this.#config.groupWake,
                 groupProposals: this.#config.groupProposals,
                 onError: (stage, error) => {

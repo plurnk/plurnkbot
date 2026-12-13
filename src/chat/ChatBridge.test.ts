@@ -1678,7 +1678,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
             backend,
             adapter,
             acpBridge,
-            allowPublicGroups: false,
+            allowPublicRooms: false,
             groupWake: "owners",
             groupProposals: "review",
         });
@@ -1698,7 +1698,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
             isBot: false,
         };
 
-        // 1. Public @username room is refused on join and /bind when allowPublicGroups=false
+        // 1. Public @username room is refused on join and /bind when allowPublicRooms=false
         telegram.roles.set("-100555:1001", "admin");
         const publicRoom = {
             engine: TELEGRAM_ENGINE,
@@ -1733,7 +1733,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
             promptText: "",
         });
         assert.equal(await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100555"), null);
-        assert.match(telegram.sent.at(-1)!.text, /PLURNKBOT_ALLOW_PUBLIC_GROUPS=0/u);
+        assert.match(telegram.sent.at(-1)!.text, /PLURNKBOT_ALLOW_PUBLIC_ROOMS=0/u);
 
         await bridge.processEvent({
             kind: "interaction",
@@ -1886,7 +1886,10 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
         assert.equal(acpBridge.prompts.length, 3, "now-public room must not wake");
         const pausedRow = await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100666");
         assert.equal(pausedRow?.active, false);
-        assert.match(telegram.sent.at(-1)!.text, /public handle \(@leaked_public_ops\).*paused/u);
+        assert.match(
+            telegram.sent.at(-1)!.text,
+            /public handle \(@leaked_public_ops\).*paused.*PLURNKBOT_ALLOW_PUBLIC_ROOMS=0/u,
+        );
 
         // 5. TelegramClient.parseUpdate captures chat.username on group message and callback_query
         const client = new TelegramClient({
