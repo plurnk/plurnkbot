@@ -119,7 +119,6 @@ export interface ChatBridgeOptions {
     readonly mcpAlias?: string | null;
     readonly maxMediaBytes?: number;
     readonly allowPublicRooms?: boolean;
-    readonly allowPublicGroups?: boolean;
     readonly groupWake?: GroupWakePolicy;
     readonly groupProposals?: GroupProposalPolicy;
     readonly now?: () => number;
@@ -534,7 +533,7 @@ export default class ChatBridge {
     readonly #storageWarningCooldownMs: number;
     readonly #mcpAlias: string | null;
     readonly #maxMediaBytes: number;
-    readonly #allowPublicGroups: boolean;
+    readonly #allowPublicRooms: boolean;
     readonly #groupWake: GroupWakePolicy;
     readonly #groupProposals: GroupProposalPolicy;
     readonly #now: () => number;
@@ -587,8 +586,7 @@ export default class ChatBridge {
                 ? options.mcpAlias.trim().toLowerCase()
                 : null;
         this.#maxMediaBytes = options.maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
-        this.#allowPublicGroups =
-            options.allowPublicRooms ?? options.allowPublicGroups ?? false;
+        this.#allowPublicRooms = options.allowPublicRooms ?? false;
         this.#groupWake = options.groupWake ?? "all";
         this.#groupProposals = options.groupProposals ?? "review";
         this.#now = options.now ?? (() => Date.now());
@@ -2987,7 +2985,7 @@ export default class ChatBridge {
                 return;
             }
             if (
-                !this.#allowPublicGroups &&
+                !this.#allowPublicRooms &&
                 (event.isPublicRoom === true ||
                     this.#publicRoomHandle({ handle: event.roomHandle }) !== null)
             ) {
@@ -4020,7 +4018,7 @@ export default class ChatBridge {
         readonly handle?: string | null;
         readonly isPublic?: boolean;
     }): boolean {
-        if (this.#allowPublicGroups) return false;
+        if (this.#allowPublicRooms) return false;
         return room.isPublic === true || this.#publicRoomHandle(room) !== null;
     }
 
@@ -4028,7 +4026,7 @@ export default class ChatBridge {
         const label = handle !== null ? ` (@${handle})` : "";
         return (
             `Public rooms${label} are disabled on @${this.#botHandle} ` +
-            "(PLURNKBOT_ALLOW_PUBLIC_GROUPS=0). Use a private room instead, or opt in explicitly on a hardened daemon."
+            "(PLURNKBOT_ALLOW_PUBLIC_ROOMS=0). Use a private room instead, or opt in explicitly on a hardened daemon."
         );
     }
 
@@ -4043,7 +4041,7 @@ export default class ChatBridge {
         const label = handle !== null ? ` (@${handle})` : "";
         const text =
             `This room now has a public handle${label}, so @${this.#botHandle} has paused live delivery ` +
-            "(PLURNKBOT_ALLOW_PUBLIC_GROUPS=0). Remove the public handle or opt in explicitly on a hardened daemon to resume.";
+            "(PLURNKBOT_ALLOW_PUBLIC_ROOMS=0). Remove the public handle or opt in explicitly on a hardened daemon to resume.";
         await this.#notifyOwnerOrRoom(existing?.ownerId ?? null, room, text);
     }
 

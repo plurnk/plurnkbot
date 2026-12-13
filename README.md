@@ -45,7 +45,7 @@ PLURNK_MCP_plurnkbot='{"type":"streamable-http","url":"http://127.0.0.1:3500/mcp
 | Control | Default |
 | --- | --- |
 | Owner-gated DMs & `/bind` | Only `PLURNKBOT_OWNER_TGIDS` may DM the bot or bind rooms (requires room admin). |
-| Public rooms blocked | `PLURNKBOT_ALLOW_PUBLIC_GROUPS=0` refuses and pauses public `@username` groups/channels. |
+| Public rooms blocked | `PLURNKBOT_ALLOW_PUBLIC_ROOMS=0` refuses and pauses public `@username` groups/channels. |
 | Private-DM approvals | Proposal details and approval buttons deliver only to the owner's private DM, never to group chats. |
 | Group proposal override | `PLURNKBOT_GROUP_PROPOSALS=review` overrides daemon-wide `accept` on group-bound workspaces (`reject` for read-only; avoid workspaces with standing `allow_always` rules). |
 | Group wake policy | `PLURNKBOT_GROUP_WAKE=all` (`owners` restricts model wakes to owners while keeping passive transcripts; treat room transcripts as untrusted input since `read` effects run ungated). |
