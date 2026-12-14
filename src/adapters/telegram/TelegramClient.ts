@@ -27,7 +27,11 @@ import {
     type ChatStoppedPoll,
 } from "../../chat/ChatAdapter.ts";
 import HttpError from "../../HttpError.ts";
-import { fitMarkdownForTelegramHtml, markdownToTelegramHtml } from "./TelegramFormatting.ts";
+import {
+    findUnclosedCodeFence,
+    fitMarkdownForTelegramHtml,
+    markdownToTelegramHtml,
+} from "./TelegramFormatting.ts";
 import TelegramHttp2Pool, { type TelegramHttp2PoolOptions } from "./TelegramHttp2Pool.ts";
 import TelegramRateLimiter, {
     type TelegramPriority,
@@ -817,6 +821,101 @@ export function chunkTelegramMessage(
         remaining = remaining.slice(splitAt).trim();
     }
     if (remaining.length > 0) {
+        chunks.push(remaining);
+    }
+    return chunks;
+}
+
+/**
+ * Splits Markdown messages across Telegram's chunk ceiling while balancing open fenced code blocks
+ * (` ```json `, ` ````md `, etc.), preserving leading indentation inside split code blocks, and
+ * keeping every chunk's rendered HTML within `maxHtmlLength` (`4,096`).
+ */
+export function chunkTelegramMarkdown(
+    text: string,
+    maxLength: number = TELEGRAM_MARKDOWN_CHUNK_LENGTH,
+    maxHtmlLength: number = TELEGRAM_MAX_MESSAGE_LENGTH,
+): readonly string[] {
+    const normalized = text.replace(/\r\n?/gu, "\n").trim();
+    if (normalized.length === 0) {
+        return [];
+    }
+    if (
+        normalized.length <= maxLength &&
+        markdownToTelegramHtml(normalized).length <= maxHtmlLength
+    ) {
+        return [normalized];
+    }
+
+    const chunks: string[] = [];
+    let remaining = normalized;
+    while (
+        remaining.length > maxLength ||
+        markdownToTelegramHtml(remaining).length > maxHtmlLength
+    ) {
+        const leadingOpen = /^(?<!`)(`{3,})([A-Za-z0-9_+#.-]*)[ \t]*\n/u.exec(remaining);
+        const minProgress = leadingOpen !== null ? leadingOpen[0].length + 1 : 1;
+
+        let budget = Math.min(remaining.length, Math.max(minProgress, maxLength - 16));
+        let chosenSplitAt = minProgress;
+        let chosenPiece = "";
+        let chosenUnclosed = findUnclosedCodeFence(remaining.slice(0, minProgress));
+
+        while (budget >= minProgress) {
+            const window = remaining.slice(0, budget);
+            let splitAt = window.lastIndexOf("\n\n");
+            if (splitAt < Math.max(minProgress, Math.floor(budget * 0.4))) {
+                splitAt = window.lastIndexOf("\n");
+            }
+            if (splitAt < Math.max(minProgress, Math.floor(budget * 0.4))) {
+                splitAt = window.lastIndexOf(" ");
+            }
+            if (splitAt < minProgress) {
+                splitAt = budget;
+            }
+            const rawSlice = remaining.slice(0, splitAt);
+            const unclosed = findUnclosedCodeFence(rawSlice);
+            const piece =
+                unclosed !== null
+                    ? `${rawSlice.replace(/\n?`+$/u, "").replace(/[ \t]+$/u, "")}\n${unclosed.fence}`
+                    : rawSlice.trim();
+            chosenSplitAt = splitAt;
+            chosenPiece = piece;
+            chosenUnclosed = unclosed;
+            if (markdownToTelegramHtml(piece).length <= maxHtmlLength || budget === minProgress) {
+                break;
+            }
+            budget = Math.max(minProgress, Math.floor(budget * 0.8));
+            if (budget >= splitAt) {
+                budget = Math.max(minProgress, splitAt - 1);
+            }
+        }
+
+        if (chosenPiece.length > 0) {
+            chunks.push(chosenPiece);
+        }
+        if (chosenUnclosed !== null) {
+            const rest = remaining.slice(chosenSplitAt).replace(/^\n/u, "");
+            const immediateCloseRe = new RegExp(
+                `^[ \\t]*\`{${chosenUnclosed.fence.length},}[ \\t]*(?:\\n|$)`,
+                "u",
+            );
+            const closeAtHead = immediateCloseRe.exec(rest);
+            if (closeAtHead !== null) {
+                remaining = rest.slice(closeAtHead[0].length).trimStart();
+            } else if (rest.trim().length === 0) {
+                remaining = "";
+            } else {
+                remaining = `${chosenUnclosed.fence}${chosenUnclosed.lang}\n${rest}`;
+            }
+        } else {
+            remaining = remaining.slice(chosenSplitAt).trimStart();
+        }
+        if (remaining.length === 0) {
+            break;
+        }
+    }
+    if (remaining.trim().length > 0) {
         chunks.push(remaining);
     }
     return chunks;
@@ -2609,9 +2708,10 @@ export default class TelegramClient implements TelegramTransport {
         options?: TelegramSendOptions,
     ): Promise<string | null> {
         const format = options?.format ?? "plain";
-        const chunkBudget =
-            format === "markdown" ? TELEGRAM_MARKDOWN_CHUNK_LENGTH : TELEGRAM_MAX_MESSAGE_LENGTH;
-        const chunks = chunkTelegramMessage(text, chunkBudget);
+        const chunks =
+            format === "markdown"
+                ? chunkTelegramMarkdown(text, TELEGRAM_MARKDOWN_CHUNK_LENGTH)
+                : chunkTelegramMessage(text, TELEGRAM_MAX_MESSAGE_LENGTH);
         const replyMessageId =
             options?.replyToMessageId !== undefined && /^\d+$/u.test(options.replyToMessageId)
                 ? Number(options.replyToMessageId)

@@ -17,6 +17,7 @@ export {
     type TelegramAdapterOptions,
 } from "./adapters/telegram/TelegramAdapter.ts";
 export {
+    chunkTelegramMarkdown,
     chunkTelegramMessage,
     default as TelegramClient,
     deriveTelegramWebhookSecret,
@@ -53,9 +54,11 @@ export {
 } from "./adapters/telegram/TelegramClient.ts";
 export {
     escapeTelegramHtml,
+    findUnclosedCodeFence,
     fitMarkdownForTelegramHtml,
     markdownToTelegramHtml,
     type FittedTelegramHtml,
+    type UnclosedCodeFence,
 } from "./adapters/telegram/TelegramFormatting.ts";
 export {
     default as TelegramHttp2Pool,
@@ -128,6 +131,8 @@ export {
     defaultDmWorkspaceId,
     deriveGroupWorkspaceId,
     DM_SESSION_NAME,
+    fenceJsonCodeBlock,
+    formatAgentReplyMarkdown,
     formatChatActor,
     formatTopicSessionPrompt,
     GROUP_SESSION_NAME,
@@ -135,6 +140,7 @@ export {
     INLINE_SESSION_NAME,
     INLINE_SESSION_SYSTEM_PROMPT,
     isGroupSessionName,
+    isStandaloneJsonPayload,
     sessionNameForThread,
     slugifyWorkspaceSegment,
     threadIdFromSessionName,
@@ -155,6 +161,7 @@ export {
 } from "./chat/ChatStateStore.ts";
 export {
     default as PlurnkAcpBridge,
+    extractPlurnkProblem,
     SUBSCRIBED_NOTIFICATION_EVENTS,
     type AcpBridgePort,
     type AcpProposalPolicy,

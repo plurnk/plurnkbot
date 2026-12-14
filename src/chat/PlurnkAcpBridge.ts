@@ -26,8 +26,10 @@ import {
     watchSessionKey,
     type DaemonNotification,
     type DaemonNotificationEvent,
+    type JsonSchema,
     type NotificationsConnectionState,
     type PassiveStreamResult,
+    type ProblemDetails,
     type ServiceHibernatingNotification,
     type ServiceStorageStatus,
     type SessionPhase,
@@ -124,6 +126,7 @@ export interface PromptSessionRequest extends PlurnkTargetCoords {
     readonly interactive?: boolean;
     readonly reply?: boolean;
     readonly wake?: boolean;
+    readonly outputSchema?: JsonSchema;
     readonly messageId: string;
     readonly systemPrompt?: string;
 }
@@ -188,6 +191,7 @@ export interface AgentReplyEvent {
     readonly daemonWorkspaceId?: number;
     readonly sessionName: string;
     readonly text: string;
+    readonly data?: unknown;
     readonly op: "send" | "done" | "fail";
     readonly replyToMessageId?: string;
 }
@@ -334,8 +338,59 @@ function isSafeHttpsUrl(rawUrl: string): boolean {
     }
 }
 
+export function extractPlurnkProblem(
+    error: unknown,
+    seen = new Set<unknown>(),
+): ProblemDetails | null {
+    const direct = Problems.fromError(error);
+    if (direct !== null) {
+        return direct;
+    }
+    if (typeof error !== "object" || error === null || seen.has(error)) {
+        return null;
+    }
+    seen.add(error);
+    const errObj = error as {
+        readonly body?: unknown;
+        readonly data?: unknown;
+        readonly cause?: unknown;
+    };
+
+    const tryParseBody = (raw: unknown): ProblemDetails | null => {
+        if (typeof raw === "string") {
+            const trimmed = raw.trim();
+            if (!trimmed.startsWith("{")) return null;
+            try {
+                const parsed: unknown = JSON.parse(trimmed);
+                return Problems.fromError(parsed) ?? Problems.fromError({ problem: parsed });
+            } catch {
+                return null;
+            }
+        }
+        if (typeof raw === "object" && raw !== null) {
+            return Problems.fromError(raw) ?? Problems.fromError({ problem: raw });
+        }
+        return null;
+    };
+
+    const fromBody = tryParseBody(errObj.body);
+    if (fromBody !== null) {
+        return fromBody;
+    }
+    if (typeof errObj.data === "object" && errObj.data !== null) {
+        const fromDataBody = tryParseBody((errObj.data as { readonly body?: unknown }).body);
+        if (fromDataBody !== null) {
+            return fromDataBody;
+        }
+    }
+    if (errObj.cause !== undefined) {
+        return extractPlurnkProblem(errObj.cause, seen);
+    }
+    return null;
+}
+
 function isWorkspaceNotFoundError(error: unknown): boolean {
-    const problem = Problems.fromError(error);
+    const problem = extractPlurnkProblem(error);
     if (problem !== null) {
         return problem.status === 404;
     }
@@ -436,6 +491,7 @@ class ServiceConnection {
     readonly #inFlightReplyIds = new Set<number>();
     readonly #connectWaiters = new Set<() => void>();
 
+    #lastIssuedToken: string | null = null;
     #stopped = false;
 
     constructor(
@@ -461,12 +517,32 @@ class ServiceConnection {
         this.#onHibernating = options.onHibernating;
         this.#onError = options.onError;
 
+        const readAuthToken =
+            this.#getAuthToken !== undefined
+                ? async (): Promise<string | null> => {
+                      const token = await this.#getAuthToken!();
+                      this.#lastIssuedToken = token;
+                      return token;
+                  }
+                : undefined;
+        const refreshOnUnauthorized =
+            this.#getAuthToken !== undefined
+                ? async (): Promise<boolean> => {
+                      const previous = this.#lastIssuedToken;
+                      const next = await this.#getAuthToken!();
+                      this.#lastIssuedToken = next;
+                      return typeof next === "string" && next.length > 0 && next !== previous;
+                  }
+                : undefined;
+
         this.#notifications = new NotificationsClient({
             url: this.#origin,
             passive: true,
             events: SUBSCRIBED_NOTIFICATION_EVENTS,
             fetch: this.#fetchImpl,
-            ...(this.#getAuthToken !== undefined ? { getToken: this.#getAuthToken } : {}),
+            ...(readAuthToken !== undefined
+                ? { getToken: readAuthToken, onUnauthorized: refreshOnUnauthorized }
+                : {}),
             ...(options.initialReconnectMs !== undefined
                 ? { reconnectBaseMs: options.initialReconnectMs }
                 : {}),
@@ -513,7 +589,9 @@ class ServiceConnection {
             passive: true,
             replayOnReconnect: "cursor",
             fetch: this.#fetchImpl,
-            ...(this.#getAuthToken !== undefined ? { getToken: this.#getAuthToken } : {}),
+            ...(readAuthToken !== undefined
+                ? { getToken: readAuthToken, onUnauthorized: refreshOnUnauthorized }
+                : {}),
             clientInfo: { name: "plurnkbot", version: PACKAGE_VERSION },
             onSessionUpdate: async (notification) => {
                 await this.#handleSessionUpdate(notification);
@@ -540,7 +618,9 @@ class ServiceConnection {
             passive: true,
             replayOnReconnect: "none",
             fetch: this.#fetchImpl,
-            ...(this.#getAuthToken !== undefined ? { getToken: this.#getAuthToken } : {}),
+            ...(readAuthToken !== undefined
+                ? { getToken: readAuthToken, onUnauthorized: refreshOnUnauthorized }
+                : {}),
             clientInfo: { name: "plurnkbot-passive", version: PACKAGE_VERSION },
         });
     }
@@ -553,7 +633,10 @@ class ServiceConnection {
         if (this.#stopped) return;
         if (this.#notifications.state === "idle") {
             this.#notifications.start();
-        } else if (this.#notifications.state === "hibernated") {
+        } else if (
+            this.#notifications.state === "hibernated" ||
+            this.#notifications.state === "unauthorized"
+        ) {
             this.#notifications.wake();
         }
     }
@@ -680,6 +763,9 @@ class ServiceConnection {
                     ...(request.interactive !== undefined ? { interactive } : {}),
                     ...(request.reply !== undefined ? { reply: request.reply } : {}),
                     ...(request.wake !== undefined ? { wake: request.wake } : {}),
+                    ...(request.outputSchema !== undefined
+                        ? { outputSchema: request.outputSchema }
+                        : {}),
                 },
             },
         });
@@ -845,7 +931,7 @@ class ServiceConnection {
         try {
             await client.action("workspace.mcp.disable", { alias }, scope);
         } catch (error) {
-            const status = Problems.fromError(error)?.status;
+            const status = extractPlurnkProblem(error)?.status;
             if (status === 404 || status === 409) {
                 return false;
             }
@@ -942,7 +1028,7 @@ class ServiceConnection {
             try {
                 created = await runEnsure();
             } catch (error) {
-                if (reference !== undefined && Problems.fromError(error)?.status === 409) {
+                if (reference !== undefined && extractPlurnkProblem(error)?.status === 409) {
                     await client
                         .action("session.reference.unbind", {
                             namespace: reference.namespace,
@@ -1308,13 +1394,17 @@ class ServiceConnection {
             this.#inFlightReplyIds.add(replied.reply.id);
             try {
                 let text = replied.reply.excerpt;
+                let structuredData: { readonly value: unknown } | null = null;
                 if (replied.reply.continued && wsId !== null) {
                     const full = await this.#readFullReply(wsId, replied);
                     if (full !== null) {
-                        text = full;
+                        text = full.text;
+                        if (Object.hasOwn(full, "data") && full.data !== undefined) {
+                            structuredData = { value: full.data };
+                        }
                     }
                 }
-                if (text.trim().length === 0) return;
+                if (structuredData === null && text.trim().length === 0) return;
                 if (this.#hasDeliveredReply(replied.reply.id, coordKey)) return;
                 this.#rememberDeliveredReply(replied.reply.id, coordKey);
 
@@ -1326,7 +1416,11 @@ class ServiceConnection {
                         workspaceId: replied.workspaceName,
                         ...(wsId !== null ? { daemonWorkspaceId: wsId } : {}),
                         sessionName: replied.sessionName,
-                        text,
+                        text:
+                            text.trim().length > 0
+                                ? text
+                                : JSON.stringify(structuredData?.value, null, 2),
+                        ...(structuredData !== null ? { data: structuredData.value } : {}),
                         op: replied.op,
                         ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
                     });
@@ -1410,7 +1504,7 @@ class ServiceConnection {
     async #readFullReply(
         workspaceId: number,
         replied: SessionRepliedNotification,
-    ): Promise<string | null> {
+    ): Promise<{ readonly text: string; readonly data?: unknown } | null> {
         try {
             const client = await this.#activeClient();
             const rawRead = await client.action(
@@ -1426,10 +1520,29 @@ class ServiceConnection {
             if (readRes.status !== 200 || readRes.entry === null) {
                 return null;
             }
-            const channel = readRes.entry.channels[""] ?? readRes.entry.channels.body;
-            return typeof channel?.content === "string" && channel.content.trim().length > 0
-                ? channel.content
-                : null;
+            const jsonChannel = readRes.entry.channels.json;
+            let structuredData: { readonly value: unknown } | null = null;
+            if (typeof jsonChannel?.content === "string" && jsonChannel.content.trim().length > 0) {
+                try {
+                    structuredData = { value: JSON.parse(jsonChannel.content) as unknown };
+                } catch {
+                    structuredData = null;
+                }
+            }
+            const channel = readRes.entry.channels[""] ?? readRes.entry.channels.body ?? jsonChannel;
+            const content =
+                typeof channel?.content === "string" && channel.content.trim().length > 0
+                    ? channel.content
+                    : structuredData !== null
+                      ? JSON.stringify(structuredData.value, null, 2)
+                      : null;
+            if (content === null) {
+                return null;
+            }
+            return {
+                text: content,
+                ...(structuredData !== null ? { data: structuredData.value } : {}),
+            };
         } catch (error) {
             this.#onError?.(this.#ownerId, "reply-read", error);
             return null;
@@ -1448,15 +1561,23 @@ class ServiceConnection {
         ) {
             return;
         }
-        const text = update.content.text;
-        if (text.trim().length === 0) {
-            return;
-        }
         const plurnkMeta =
             isRecord(update._meta) && isRecord(update._meta.plurnk) ? update._meta.plurnk : null;
         if (plurnkMeta !== null && plurnkMeta.state === "proposed") {
             return;
         }
+        const structuredData =
+            plurnkMeta !== null &&
+            Object.hasOwn(plurnkMeta, "data") &&
+            plurnkMeta.data !== undefined
+                ? { value: plurnkMeta.data }
+                : null;
+        const rawText = update.content.text;
+        if (structuredData === null && rawText.trim().length === 0) {
+            return;
+        }
+        const text =
+            rawText.trim().length > 0 ? rawText : JSON.stringify(structuredData?.value, null, 2);
         const op: "send" | "done" | "fail" =
             plurnkMeta?.op === "send" || plurnkMeta?.op === "fail" ? plurnkMeta.op : "done";
 
@@ -1510,6 +1631,7 @@ class ServiceConnection {
                 workspaceId: resolved.workspaceName,
                 sessionName: resolved.sessionName,
                 text,
+                ...(structuredData !== null ? { data: structuredData.value } : {}),
                 op,
                 ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
             });

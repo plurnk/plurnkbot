@@ -14,6 +14,7 @@ import {
 import { Problems } from "@plurnk/plurnk-contracts";
 import TelegramAdapter, { TELEGRAM_ENGINE } from "../adapters/telegram/TelegramAdapter.ts";
 import TelegramClient, {
+    chunkTelegramMarkdown,
     TELEGRAM_WEBHOOK_PATH,
     type TelegramBotCommand,
     type TelegramCallbackAnswerOptions,
@@ -26,18 +27,25 @@ import TelegramClient, {
     type TelegramSendOptions,
     type TelegramTransport,
 } from "../adapters/telegram/TelegramClient.ts";
-import { markdownToTelegramHtml } from "../adapters/telegram/TelegramFormatting.ts";
+import {
+    fitMarkdownForTelegramHtml,
+    markdownToTelegramHtml,
+} from "../adapters/telegram/TelegramFormatting.ts";
 import { readConfig } from "../Config.ts";
 import Plurnkbot from "../Plurnkbot.ts";
 import type { ChatParticipant } from "./ChatAdapter.ts";
 import ChatBridge, {
     DEFAULT_GROUP_BOT_COMMANDS,
     DEFAULT_PRIVATE_BOT_COMMANDS,
+    fenceJsonCodeBlock,
+    formatAgentReplyMarkdown,
     GROUP_SESSION_NAME,
+    isStandaloneJsonPayload,
     sessionNameForThread,
 } from "./ChatBridge.ts";
 import { SqliteChatStateStore } from "./ChatStateStore.ts";
 import PlurnkAcpBridge, {
+    extractPlurnkProblem,
     type AcpBridgePort,
     type PassiveStreamAppendRequest,
     type PassiveStreamResult,
@@ -59,6 +67,11 @@ class InteractiveMockTelegram implements TelegramTransport {
     readonly edits: Array<{
         readonly chatId: string;
         readonly messageId: string;
+        readonly text: string;
+        readonly options?: TelegramEditOptions;
+    }> = [];
+    readonly inlineEdits: Array<{
+        readonly inlineMessageId: string;
         readonly text: string;
         readonly options?: TelegramEditOptions;
     }> = [];
@@ -140,6 +153,17 @@ class InteractiveMockTelegram implements TelegramTransport {
         this.edits.push({
             chatId,
             messageId,
+            text,
+            ...(options === undefined ? {} : { options }),
+        });
+    }
+    async editInlineMessageText(
+        inlineMessageId: string,
+        text: string,
+        options?: TelegramEditOptions,
+    ): Promise<void> {
+        this.inlineEdits.push({
+            inlineMessageId,
             text,
             ...(options === undefined ? {} : { options }),
         });
@@ -2663,5 +2687,678 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         assert.equal(roomReplies.at(-2)?.text, "First independent reply.");
         assert.equal(roomReplies.at(-1)?.text, "Second independent reply.");
         await bridge.drain();
+    });
+
+    it("{§plurnkbot-chat-bridge} fences structured outputSchema data and standalone JSON replies with variable-length backtick fences and fence-balanced Telegram chunking", async (t) => {
+        // 1. Pure formatting & variable-length CommonMark code fences (inner ``` inside JSON strings)
+        const hazardousData = {
+            patterns: ["src/*.ts", "lib/*.ts"],
+            flag: "_urgent_",
+            dunder: "__typename__",
+            strike: "~~deprecated~~",
+            docs: "[guide](https://example.com/path_with_underscores)",
+            cmd: "run `npm test`",
+            snippet: "```js\nconsole.log('hi');\n```",
+            bounds: "a < b && c > d",
+        };
+        const fenced = formatAgentReplyMarkdown({
+            text: JSON.stringify(hazardousData, null, 2),
+            data: hazardousData,
+        });
+        assert.ok(
+            fenced.startsWith("````json\n") && fenced.endsWith("\n````"),
+            `expected 4-backtick outer fence when JSON contains inner triple backticks, got:\n${fenced}`,
+        );
+        const html = markdownToTelegramHtml(fenced);
+        assert.ok(
+            html.startsWith('<pre><code class="language-json">{') &&
+                html.endsWith("}</code></pre>"),
+            `expected unbroken <pre><code class="language-json"> block, got:\n${html}`,
+        );
+        assert.ok(!html.includes("<i>") && !html.includes("<b>") && !html.includes("<s>") && !html.includes("<a "));
+        assert.ok(html.includes('"patterns": [\n    "src/*.ts",\n    "lib/*.ts"\n  ]'));
+        assert.ok(html.includes('"snippet": "```js\\nconsole.log(\'hi\');\\n```"'));
+        assert.ok(html.includes('"bounds": "a &lt; b &amp;&amp; c &gt; d"'));
+
+        // Double-backtick CommonMark inline code spans preserve embedded single backticks
+        assert.equal(
+            markdownToTelegramHtml("Run `` echo `uname` `` now"),
+            "Run <code>echo `uname`</code> now",
+        );
+
+        // Primitive structured data (data property present) fences cleanly, while ordinary prose is untouched
+        assert.equal(formatAgentReplyMarkdown({ text: "42", data: 42 }), "```json\n42\n```");
+        assert.equal(formatAgentReplyMarkdown({ text: "null", data: null }), "```json\nnull\n```");
+        assert.equal(formatAgentReplyMarkdown({ text: "42" }), "42");
+        assert.equal(
+            formatAgentReplyMarkdown({ text: "[guide](https://example.com)" }),
+            "[guide](https://example.com)",
+        );
+        assert.equal(formatAgentReplyMarkdown({ text: "[ref][1]" }), "[ref][1]");
+        assert.equal(isStandaloneJsonPayload('{"compact":true,"glob":"src/*.ts"}'), true);
+        assert.equal(isStandaloneJsonPayload('["a","b"]'), true);
+        assert.equal(isStandaloneJsonPayload("Plain **markdown** reply"), false);
+        assert.equal(
+            formatAgentReplyMarkdown({ text: '{"compact":true,"glob":"src/*.ts"}' }),
+            '```json\n{"compact":true,"glob":"src/*.ts"}\n```',
+        );
+
+        // fitMarkdownForTelegramHtml closes truncated 4-backtick fences even after an inner 3-backtick literal
+        const bigFourTick = fenceJsonCodeBlock(
+            JSON.stringify(
+                {
+                    snippet: "```js\nx\n```",
+                    items: Array.from({ length: 60 }, (_, idx) => `entry_${idx}_value`),
+                },
+                null,
+                2,
+            ),
+        );
+        const fitted = fitMarkdownForTelegramHtml(bigFourTick, 420);
+        assert.equal(fitted.truncated, true);
+        assert.ok(fitted.html.length <= 420);
+        assert.ok(
+            fitted.html.startsWith('<pre><code class="language-json">{') &&
+                fitted.html.includes("</code></pre>"),
+            `expected truncated 4-backtick block to close cleanly, got:\n${fitted.html}`,
+        );
+
+        // 2. chunkTelegramMarkdown balances code fences and preserves leading indentation across chunks
+        const largeJsonReply = fenceJsonCodeBlock(
+            JSON.stringify(
+                {
+                    records: Array.from({ length: 140 }, (_, i) => ({
+                        id: i + 1,
+                        glob: `packages/pkg_${i}/*.ts`,
+                        note: ` check <tag_${i}> & _italic_${i}_ `,
+                    })),
+                },
+                null,
+                2,
+            ),
+        );
+        const mdChunks = chunkTelegramMarkdown(largeJsonReply);
+        assert.ok(mdChunks.length >= 2, `expected multi-chunk JSON split, got ${mdChunks.length}`);
+        for (const [idx, chunk] of mdChunks.entries()) {
+            assert.ok(
+                chunk.startsWith("```json\n") && chunk.endsWith("\n```"),
+                `chunk ${idx} must be a balanced \`\`\`json code fence:\n${chunk.slice(0, 120)}`,
+            );
+            const chunkHtml = markdownToTelegramHtml(chunk);
+            assert.ok(chunkHtml.length <= 4096, `chunk ${idx} HTML exceeded 4096: ${chunkHtml.length}`);
+            assert.ok(
+                chunkHtml.startsWith('<pre><code class="language-json">') &&
+                    chunkHtml.endsWith("</code></pre>"),
+                `chunk ${idx} must render as <pre><code class="language-json">`,
+            );
+            assert.ok(!chunkHtml.includes("<i>"), `chunk ${idx} must not italicize JSON content`);
+        }
+        // Reassembling inner code lines across chunks must yield the exact original JSON!
+        const reassembledJson = mdChunks
+            .map((c) => c.replace(/^```json\n/u, "").replace(/\n```$/u, ""))
+            .join("\n");
+        assert.equal(
+            JSON.parse(reassembledJson).records.length,
+            140,
+            "reassembled multi-chunk JSON must remain lossless valid JSON with indentation intact",
+        );
+
+        // 3. End-to-end PlurnkAcpBridge + ChatBridge: outputSchema forwarding, _meta.plurnk.data, and Watch entry.read channels.json
+        let agentConn: AgentConnection | null = null;
+        const activeSseResponses = new Set<ServerResponse>();
+        const recordedPromptMeta: Array<Record<string, unknown>> = [];
+
+        const acpServer = new AcpServer({
+            createAgent: () =>
+                createAcpAgent()
+                    .onConnect((conn) => {
+                        agentConn = conn;
+                    })
+                    .onRequest(methods.agent.initialize, () => ({
+                        protocolVersion: PROTOCOL_VERSION,
+                        info: { name: "mock-plurnk-v13", version: "13.0.0" },
+                        capabilities: {},
+                    }))
+                    .onRequest(methods.agent.session.new, ({ params }) => {
+                        const p = (
+                            params._meta as {
+                                plurnk?: { workspaceName?: string; sessionName?: string };
+                            }
+                        )?.plurnk;
+                        const wsName = p?.workspaceName ?? "plurnkbot";
+                        const sessName = p?.sessionName ?? "dm";
+                        return {
+                            sessionId: `1#${sessName}`,
+                            _meta: {
+                                plurnk: {
+                                    sessionId: 11,
+                                    workspace: { id: 1, name: wsName },
+                                    session: { id: 11, name: sessName },
+                                },
+                            },
+                        };
+                    })
+                    .onRequest(methods.agent.session.prompt, ({ params }) => {
+                        const plurnkMeta =
+                            (params._meta as { plurnk?: Record<string, unknown> } | undefined)
+                                ?.plurnk ?? {};
+                        recordedPromptMeta.push(plurnkMeta);
+                        return {
+                            stopReason: "end_turn",
+                            messageId: String(plurnkMeta.messageId ?? "m-json-1"),
+                            _meta: { plurnk: { loopId: 91 } },
+                        };
+                    })
+                    .onRequest(
+                        "_plurnk/action",
+                        (raw) => raw as Record<string, unknown>,
+                        async ({ params }) => {
+                            if (params.kind === "entry.read") {
+                                const structuredWatch = {
+                                    verdict: "approved",
+                                    globs: ["apps/*.ts", "libs/*.ts"],
+                                };
+                                const pretty = JSON.stringify(structuredWatch, null, 2);
+                                const len = Array.from(pretty).length;
+                                return {
+                                    status: 200,
+                                    entry: {
+                                        entryId: 902,
+                                        target: "log:///2/1/1/done",
+                                        channels: {
+                                            "": {
+                                                content: pretty,
+                                                contentOffset: 0,
+                                                contentLength: len,
+                                                mimetype: "text/plain",
+                                                weight: len,
+                                                state: "static",
+                                            },
+                                            json: {
+                                                content: pretty,
+                                                contentOffset: 0,
+                                                contentLength: len,
+                                                mimetype: "application/json",
+                                                weight: len,
+                                                state: "static",
+                                            },
+                                        },
+                                    },
+                                };
+                            }
+                            return { results: [{ status: 200 }] };
+                        },
+                    ),
+        });
+        const acpHandler = createNodeHttpHandler(acpServer);
+        const mockDaemon = createServer((req: IncomingMessage, res: ServerResponse) => {
+            if (req.url?.startsWith("/acp")) {
+                void acpHandler(req, res);
+                return;
+            }
+            if (req.url?.startsWith("/notifications")) {
+                res.writeHead(200, {
+                    "Content-Type": "text/event-stream; charset=utf-8",
+                    "Cache-Control": "no-cache",
+                });
+                activeSseResponses.add(res);
+                req.on("close", () => activeSseResponses.delete(res));
+                res.write(
+                    `id: ep-1:1\nevent: notifications/snapshot\ndata: ${JSON.stringify({
+                        id: 1,
+                        event: "notifications/snapshot",
+                        timestamp: Date.now(),
+                        workspaceId: null,
+                        sessionId: null,
+                        data: {
+                            sessions: [],
+                            workspaces: [{ id: 1, name: "plurnkbot", projectRoot: null, projectLabel: null }],
+                            proposals: [],
+                            interactions: [],
+                            omitted: 0,
+                        },
+                    })}\n\n`,
+                );
+                return;
+            }
+            res.writeHead(404).end();
+        });
+        await new Promise<void>((resolve) => mockDaemon.listen(0, "127.0.0.1", resolve));
+        const daemonPort = (mockDaemon.address() as AddressInfo).port;
+        t.after(async () => {
+            for (const s of activeSseResponses) s.destroy();
+            activeSseResponses.clear();
+            await acpServer.close();
+            await new Promise<void>((resolve) => {
+                mockDaemon.close(() => resolve());
+                mockDaemon.closeAllConnections();
+            });
+        });
+
+        const store = await SqliteChatStateStore.open(":memory:");
+        t.after(() => store.close());
+        const telegram = new InteractiveMockTelegram("plurnkbot");
+        const adapter = new TelegramAdapter({ telegram, botHandle: "plurnkbot" });
+        const backend = new SingleServiceBackend({
+            plurnkUrl: `http://127.0.0.1:${daemonPort}`,
+            ownerIds: ["1001"],
+        });
+
+        let chatBridge!: ChatBridge;
+        const observedReplies: Array<{ text: string; data?: unknown }> = [];
+        const acpBridge = new PlurnkAcpBridge({
+            onReply: async (reply) => {
+                observedReplies.push({
+                    text: reply.text,
+                    ...(Object.hasOwn(reply, "data") ? { data: reply.data } : {}),
+                });
+                await chatBridge.deliverAcpReply(reply);
+            },
+        });
+        t.after(() => acpBridge.stopAll());
+
+        chatBridge = new ChatBridge({
+            botHandle: "plurnkbot",
+            store,
+            backend,
+            adapter,
+            acpBridge,
+        });
+
+        await store.upsertWorkspace({
+            ownerId: "1001",
+            workspaceId: "plurnkbot",
+            daemonWorkspaceId: 1,
+            label: "Direct Messages",
+            kind: "personal",
+            engine: TELEGRAM_ENGINE,
+            roomId: null,
+            active: true,
+        });
+
+        const outputSchema = {
+            type: "object",
+            additionalProperties: false,
+            required: ["status", "patterns"],
+            properties: {
+                status: { type: "string" },
+                patterns: { type: "array", items: { type: "string" } },
+            },
+        };
+        await acpBridge.promptSession({
+            ownerId: "1001",
+            origin: `http://127.0.0.1:${daemonPort}`,
+            workspaceId: "plurnkbot",
+            daemonWorkspaceId: 1,
+            sessionName: "dm",
+            actor: { id: "1001", handle: "alice", name: "Alice" },
+            text: "status json",
+            outputSchema,
+            messageId: "501",
+        });
+        assert.deepEqual(recordedPromptMeta.at(-1)?.outputSchema, outputSchema);
+        const conn = agentConn as AgentConnection | null;
+        assert.ok(conn !== null);
+
+        const structuredPayload = {
+            status: "ok",
+            patterns: ["src/*.ts", "test/*.ts"],
+        };
+        conn.client.notify(methods.client.session.update, {
+            sessionId: "1#dm",
+            update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "1/1/1",
+                content: { type: "text", text: JSON.stringify(structuredPayload, null, 2) },
+                _meta: {
+                    plurnk: {
+                        id: 901,
+                        coordinate: "1/1/1",
+                        op: "done",
+                        originMessageId: "501",
+                        data: structuredPayload,
+                    },
+                },
+            },
+        });
+        const liveDeadline = Date.now() + 3000;
+        while (observedReplies.length < 1 && Date.now() < liveDeadline) {
+            await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.deepEqual(observedReplies[0]?.data, structuredPayload);
+        assert.equal(
+            telegram.sent.at(-1)?.text,
+            `\`\`\`json\n${JSON.stringify(structuredPayload, null, 2)}\n\`\`\``,
+        );
+
+        // Watch session/replied (continued: true) populates data from entry.read channels.json
+        for (const sse of activeSseResponses) {
+            sse.write(
+                `id: ep-1:2\nevent: session/replied\ndata: ${JSON.stringify({
+                    id: 2,
+                    event: "session/replied",
+                    timestamp: Date.now(),
+                    workspaceId: 1,
+                    sessionId: 11,
+                    data: {
+                        workspaceId: 1,
+                        sessionId: 11,
+                        workspaceName: "plurnkbot",
+                        sessionName: "dm",
+                        loopId: 92,
+                        loopSeq: 2,
+                        op: "done",
+                        uri: "log:///2/1/1/done",
+                        originMessageId: "502",
+                        reply: {
+                            id: 902,
+                            coordinate: "2/1/1",
+                            completion: 200,
+                            at: Date.now(),
+                            excerpt: '{\n  "verdict": "approved"',
+                            continued: true,
+                        },
+                    },
+                })}\n\n`,
+            );
+        }
+        const deadline = Date.now() + 3000;
+        while (observedReplies.length < 2 && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.deepEqual(observedReplies[1]?.data, {
+            verdict: "approved",
+            globs: ["apps/*.ts", "libs/*.ts"],
+        });
+        assert.ok(telegram.sent.at(-1)?.text.startsWith("```json\n{"));
+    });
+
+    it("{§plurnkbot-chat-bridge} unwraps HTTP-transport WAG 403 insufficient-scope ProblemDetails, enforces audience-safe 401/403 notices, and rotates dynamic bearer tokens across 401", async (t) => {
+        // 1. Direct extractPlurnkProblem unwrapping for HTTP-stream string body and JSON-RPC data.body carriers
+        const wagProblem = Problems.create(
+            "acp:http",
+            "insufficient-scope",
+            403,
+            "The bearer token lacks the required capability scope (acp:12 session:12).",
+            {
+                code: "acp/http/insufficient-scope",
+                stage: "authorization",
+                requiredScopes: ["acp:12", "session:12"],
+                recovery: "Obtain an access token carrying `acp:12` or `session:12`.",
+                retryable: false,
+            },
+        );
+        const httpStreamError = Object.assign(
+            new Error(`ACP initialize failed: 403 Forbidden: ${JSON.stringify(wagProblem)}`),
+            { status: 403, body: JSON.stringify(wagProblem) },
+        );
+        assert.deepEqual(extractPlurnkProblem(httpStreamError), wagProblem);
+
+        const requestWrappedHttpError = Object.assign(new Error("ACP POST failed: 507"), {
+            code: -32603,
+            data: {
+                status: 507,
+                body: Problems.create("service", "storage-quota-exceeded", 507, "Quota full."),
+            },
+        });
+        assert.equal(extractPlurnkProblem(requestWrappedHttpError)?.status, 507);
+
+        // 2. Real HTTP daemon enforcing dynamic bearer rotation (401 -> rotated token succeeds) and WAG 403 insufficient-scope
+        let requiredBearer = "token-v2";
+        let rejectWithWag403 = false;
+        const activeSse = new Set<ServerResponse>();
+
+        const acpServer = new AcpServer({
+            createAgent: () =>
+                createAcpAgent()
+                    .onRequest(methods.agent.initialize, () => ({
+                        protocolVersion: PROTOCOL_VERSION,
+                        info: { name: "mock-wag-daemon", version: "13.0.0" },
+                        capabilities: {},
+                    }))
+                    .onRequest(methods.agent.session.new, ({ params }) => {
+                        const p = (
+                            params._meta as {
+                                plurnk?: { workspaceName?: string; sessionName?: string };
+                            }
+                        )?.plurnk;
+                        const wsName = p?.workspaceName ?? "plurnkbot";
+                        const sessName = p?.sessionName ?? "dm";
+                        return {
+                            sessionId: `12#${sessName}`,
+                            _meta: {
+                                plurnk: {
+                                    sessionId: 12,
+                                    workspace: { id: 12, name: wsName },
+                                    session: { id: 12, name: sessName },
+                                },
+                            },
+                        };
+                    })
+                    .onRequest(methods.agent.session.prompt, ({ params }) => {
+                        const plurnkMeta =
+                            (params._meta as { plurnk?: Record<string, unknown> } | undefined)
+                                ?.plurnk ?? {};
+                        return {
+                            stopReason: "end_turn",
+                            messageId: String(plurnkMeta.messageId ?? "m-auth-1"),
+                            _meta: { plurnk: { loopId: 12 } },
+                        };
+                    })
+                    .onRequest(
+                        "_plurnk/action",
+                        (raw) => raw as Record<string, unknown>,
+                        async ({ params }) => {
+                            if (params.kind === "stream.append") {
+                                return {
+                                    entryId: 1,
+                                    target: "telegram:///chat.jsonl",
+                                    channel: "",
+                                    mimetype: "application/jsonl",
+                                    state: "passive",
+                                    firstLine: 1,
+                                    lines: 1,
+                                    retainedBytes: 32,
+                                    created: true,
+                                };
+                            }
+                            return { results: [{ status: 200 }] };
+                        },
+                    ),
+        });
+        const acpHandler = createNodeHttpHandler(acpServer);
+        const unauthorizedProblem = Problems.create(
+            "acp:http",
+            "bearer-token-invalid",
+            401,
+            "Expired bearer token.",
+        );
+        const mockDaemon = createServer((req: IncomingMessage, res: ServerResponse) => {
+            const auth = req.headers.authorization ?? "";
+            if (auth !== `Bearer ${requiredBearer}`) {
+                res.writeHead(401, { "Content-Type": "application/problem+json; charset=utf-8" });
+                res.end(JSON.stringify(unauthorizedProblem));
+                return;
+            }
+            if (rejectWithWag403 && req.url?.startsWith("/acp")) {
+                res.writeHead(403, { "Content-Type": "application/problem+json; charset=utf-8" });
+                res.end(JSON.stringify(wagProblem));
+                return;
+            }
+            if (req.url?.startsWith("/acp")) {
+                void acpHandler(req, res);
+                return;
+            }
+            if (req.url?.startsWith("/notifications")) {
+                res.writeHead(200, {
+                    "Content-Type": "text/event-stream; charset=utf-8",
+                    "Cache-Control": "no-cache",
+                });
+                activeSse.add(res);
+                req.on("close", () => activeSse.delete(res));
+                res.write(
+                    `id: ep-1:1\nevent: notifications/snapshot\ndata: ${JSON.stringify({
+                        id: 1,
+                        event: "notifications/snapshot",
+                        timestamp: Date.now(),
+                        workspaceId: null,
+                        sessionId: null,
+                        data: {
+                            sessions: [],
+                            workspaces: [],
+                            proposals: [],
+                            interactions: [],
+                            omitted: 0,
+                        },
+                    })}\n\n`,
+                );
+                return;
+            }
+            res.writeHead(404).end();
+        });
+        await new Promise<void>((resolve) => mockDaemon.listen(0, "127.0.0.1", resolve));
+        const daemonPort = (mockDaemon.address() as AddressInfo).port;
+        const origin = `http://127.0.0.1:${daemonPort}`;
+        t.after(async () => {
+            for (const s of activeSse) s.destroy();
+            activeSse.clear();
+            await acpServer.close();
+            await new Promise<void>((resolve) => {
+                mockDaemon.close(() => resolve());
+                mockDaemon.closeAllConnections();
+            });
+        });
+
+        // Token starts stale ("token-v1") on the first fetch, then rotates to "token-v2" on onUnauthorized refresh!
+        const tokenQueue = ["token-v1", "token-v2"];
+        let activeToken = "token-v2";
+        const getRotatingToken = async (): Promise<string | null> => {
+            return tokenQueue.shift() ?? activeToken;
+        };
+
+        const store = await SqliteChatStateStore.open(":memory:");
+        t.after(() => store.close());
+        const telegram = new InteractiveMockTelegram("plurnkbot");
+        telegram.roles.set("-100555:1001", "admin");
+        const adapter = new TelegramAdapter({ telegram, botHandle: "plurnkbot" });
+        const backend = {
+            async authorizeOwner(participant: ChatParticipant) {
+                return participant.userId === "1001" ? "1001" : null;
+            },
+            async ensureService() {
+                return {
+                    origin,
+                    getAuthToken: getRotatingToken,
+                };
+            },
+        };
+
+        let chatBridge!: ChatBridge;
+        const acpBridge = new PlurnkAcpBridge({
+            onReply: async (reply) => {
+                await chatBridge.deliverAcpReply(reply);
+            },
+        });
+        t.after(() => acpBridge.stopAll());
+        chatBridge = new ChatBridge({
+            botHandle: "plurnkbot",
+            store,
+            backend,
+            adapter,
+            acpBridge,
+        });
+
+        const alice: ChatParticipant = {
+            engine: TELEGRAM_ENGINE,
+            userId: "1001",
+            username: "alice",
+            displayName: "Alice",
+            isBot: false,
+        };
+        const room = { engine: TELEGRAM_ENGINE, roomId: "-100555", title: "Scoped Ops" };
+        await chatBridge.processEvent({
+            kind: "bot_room_joined",
+            room,
+            actor: alice,
+            botRole: "admin",
+        });
+
+        // First DM turn starts with stale "token-v1", refreshes via onUnauthorized to "token-v2", and succeeds!
+        await chatBridge.processEvent({
+            kind: "direct_message",
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
+            sender: alice,
+            messageId: "701",
+            dateSec: 1_700_000_200,
+            text: "ping after token expiry",
+        });
+        assert.equal(
+            telegram.sent.filter((m) => m.chatId === "1001").length,
+            0,
+            "rotated dynamic bearer token must succeed without posting a failure reply",
+        );
+
+        // Now flip daemon to HTTP 403 WAG insufficient-scope (and drop current connection so HTTP POST hits 403)
+        await acpBridge.stopOwner("1001");
+        rejectWithWag403 = true;
+        activeToken = "token-v2";
+
+        // Group room wake -> audience-safe authorization message (never leaking acp:12 or token scopes to room!)
+        await chatBridge.processEvent({
+            kind: "room_message",
+            room,
+            sender: alice,
+            messageId: "702",
+            threadId: null,
+            topicTitle: null,
+            replyToMessageId: null,
+            dateSec: 1_700_000_201,
+            rawText: "@plurnkbot run deploy",
+            isMention: true,
+            isReplyToBot: false,
+            isCommand: false,
+            promptText: "run deploy",
+        });
+        const roomWagReply = telegram.sent.findLast((m) => m.chatId === "-100555");
+        assert.equal(
+            roomWagReply?.text,
+            "Plurnk authorization failed for this workspace. Ask the workspace owner to check credentials or permissions.",
+        );
+        assert.ok(!roomWagReply?.text.includes("acp:12"));
+
+        // Inline chosen result -> audience-safe inline authorization message (never leaking acp:12 into destination chat!)
+        await chatBridge.processEvent({
+            kind: "inline_chosen",
+            engine: TELEGRAM_ENGINE,
+            resultId: "ask_wag",
+            query: "check secrets",
+            sender: alice,
+            inlineMessageId: "inline_wag_1",
+        });
+        assert.ok(
+            telegram.inlineEdits.at(-1)?.text.includes(
+                "Plurnk authorization failed. Check your Plurnk credentials or token permissions.",
+            ) && !telegram.inlineEdits.at(-1)?.text.includes("acp:12"),
+            `expected audience-safe inline 403 notice, got: ${telegram.inlineEdits.at(-1)?.text}`,
+        );
+
+        // Owner private DM -> full unwrapped HTTP-transport RFC 9457 detail + Recovery!
+        await chatBridge.processEvent({
+            kind: "direct_message",
+            engine: TELEGRAM_ENGINE,
+            roomId: "1001",
+            sender: alice,
+            messageId: "703",
+            dateSec: 1_700_000_202,
+            text: "why did deploy fail?",
+        });
+        const ownerWagReply = telegram.sent.findLast((m) => m.chatId === "1001");
+        assert.ok(
+            ownerWagReply !== undefined &&
+                ownerWagReply.text.includes("acp:12 session:12") &&
+                ownerWagReply.text.includes("Recovery: Obtain an access token carrying `acp:12` or `session:12`."),
+            `expected unwrapped HTTP 403 WAG Problem detail + recovery in owner DM, got: ${ownerWagReply?.text}`,
+        );
     });
 });

@@ -10,7 +10,6 @@ import {
     formatStorageStatusReport,
     formatStorageUsageLine,
     parseStorageSummary,
-    Problems,
     sanitizeActorDisplayName,
     sanitizeActorHandle,
     SESSION_NAME,
@@ -38,21 +37,22 @@ import {
     type ChatSendOptions,
 } from "./ChatAdapter.ts";
 import type { BoundWorkspace, ChatStateStore } from "./ChatStateStore.ts";
-import type {
-    AcpBridgePort,
-    AcpProposalPolicy,
-    AgentElicitationRequest,
-    AgentLoopStateEvent,
-    AgentProposalRequest,
-    AgentReplyEvent,
-    ExteriorActorPayload,
-    PlurnkTargetCoords,
-    PromptAttachment,
-    RemoteWorkspaceSummary,
-    SessionExternalReference,
-    StorageChangedEvent,
-    WorkspaceDeletedEvent,
-    WorkspaceRenamedEvent,
+import {
+    extractPlurnkProblem,
+    type AcpBridgePort,
+    type AcpProposalPolicy,
+    type AgentElicitationRequest,
+    type AgentLoopStateEvent,
+    type AgentProposalRequest,
+    type AgentReplyEvent,
+    type ExteriorActorPayload,
+    type PlurnkTargetCoords,
+    type PromptAttachment,
+    type RemoteWorkspaceSummary,
+    type SessionExternalReference,
+    type StorageChangedEvent,
+    type WorkspaceDeletedEvent,
+    type WorkspaceRenamedEvent,
 } from "./PlurnkAcpBridge.ts";
 import type { PlurnkBackend, ResolvedPlurnkService } from "./PlurnkBackend.ts";
 import {
@@ -239,6 +239,56 @@ function formatInlineCode(raw: string): string {
 
 function sanitizeMarkdownInline(raw: string): string {
     return raw.replace(/[\r\n]+/gu, " ").replace(/[*_~`]/gu, "").trim();
+}
+
+function longestBacktickRun(value: string): number {
+    let max = 0;
+    let current = 0;
+    for (let i = 0; i < value.length; i += 1) {
+        if (value.charCodeAt(i) === 0x60) {
+            current += 1;
+            if (current > max) max = current;
+        } else {
+            current = 0;
+        }
+    }
+    return max;
+}
+
+export function fenceJsonCodeBlock(jsonText: string): string {
+    const trimmed = jsonText.trim();
+    const fence = "`".repeat(Math.max(3, longestBacktickRun(trimmed) + 1));
+    return `${fence}json\n${trimmed}\n${fence}`;
+}
+
+export function isStandaloneJsonPayload(rawText: string): boolean {
+    const trimmed = rawText.trim();
+    const isObject = trimmed.startsWith("{") && trimmed.endsWith("}");
+    const isArray = trimmed.startsWith("[") && trimmed.endsWith("]");
+    if (!isObject && !isArray) {
+        return false;
+    }
+    try {
+        const parsed: unknown = JSON.parse(trimmed);
+        return typeof parsed === "object" && parsed !== null;
+    } catch {
+        return false;
+    }
+}
+
+export function formatAgentReplyMarkdown(
+    reply: Pick<AgentReplyEvent, "text" | "data">,
+): string {
+    if (Object.hasOwn(reply, "data") && reply.data !== undefined) {
+        const serialized = JSON.stringify(reply.data, null, 2);
+        if (typeof serialized === "string" && serialized.length > 0) {
+            return fenceJsonCodeBlock(serialized);
+        }
+    }
+    if (isStandaloneJsonPayload(reply.text)) {
+        return fenceJsonCodeBlock(reply.text);
+    }
+    return reply.text;
 }
 
 export function formatChatActor(participant: ChatParticipant): ExteriorActorPayload {
@@ -1533,10 +1583,12 @@ export default class ChatBridge {
             this.#stopTyping(typingKey);
         }
 
+        const formattedText = formatAgentReplyMarkdown(reply);
+
         if (reply.sessionName === INLINE_SESSION_NAME) {
             const pending = this.#findPendingInlineTurn(reply);
             if (pending !== null) {
-                await this.#deliverInlineReply(pending, reply);
+                await this.#deliverInlineReply(pending, { ...reply, text: formattedText });
                 return;
             }
         }
@@ -1565,7 +1617,7 @@ export default class ChatBridge {
             };
             const sentMessageId = await adapter.sendMessage(
                 workspace.roomId,
-                reply.text,
+                formattedText,
                 sendOptions,
             );
             await this.recordOutboundGroupMessage(
@@ -1602,7 +1654,7 @@ export default class ChatBridge {
                     ? { replyToMessageId: reply.replyToMessageId }
                     : {}),
             };
-            await adapter.sendDirectMessage(ownerChatUserId, reply.text, sendOptions);
+            await adapter.sendDirectMessage(ownerChatUserId, formattedText, sendOptions);
         }
     }
 
@@ -2021,7 +2073,7 @@ export default class ChatBridge {
                     target: passiveStreamUri(event.room.engine, sessionName),
                 });
             } catch (error) {
-                if (Problems.fromError(error)?.status !== 404) {
+                if (extractPlurnkProblem(error)?.status !== 404) {
                     this.#onError?.("passive-stream-close", error);
                 }
             }
@@ -3845,7 +3897,7 @@ export default class ChatBridge {
                 mode: "append",
             });
         } catch (error) {
-            if (Problems.fromError(error)?.status === 507) {
+            if (extractPlurnkProblem(error)?.status === 507) {
                 void this.#notifyOwnerStorageExceeded(workspace.ownerId);
             }
             throw error;
@@ -4076,7 +4128,7 @@ export default class ChatBridge {
         ) {
             return error.message.trim();
         }
-        const problem = Problems.fromError(error);
+        const problem = extractPlurnkProblem(error);
         if (problem !== null) {
             if (problem.status === 507) {
                 if (audience === "room") {
@@ -4090,6 +4142,18 @@ export default class ChatBridge {
                     return summary;
                 }
                 return "Storage quota reached. Remove unneeded files or sessions in this workspace, or manage storage in Web Settings.";
+            }
+            if (problem.status === 401 || problem.status === 403) {
+                if (audience === "room") {
+                    return "Plurnk authorization failed for this workspace. Ask the workspace owner to check credentials or permissions.";
+                }
+                if (audience === "inline") {
+                    return "Plurnk authorization failed. Check your Plurnk credentials or token permissions.";
+                }
+                const summary = formatProblemSummary(problem);
+                if (summary.length > 0) {
+                    return summary;
+                }
             }
             const summary = formatProblemSummary(problem);
             if (summary.length > 0) {
