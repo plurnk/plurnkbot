@@ -21,6 +21,36 @@ function isSafeHttpUrl(raw: string): boolean {
     }
 }
 
+export interface UnclosedCodeFence {
+    readonly fence: string;
+    readonly lang: string;
+}
+
+export function findUnclosedCodeFence(markdown: string): UnclosedCodeFence | null {
+    const normalized = markdown.replace(/\r\n?/gu, "\n");
+    let pos = 0;
+    while (pos < normalized.length) {
+        const openRe = /(?<!`)(`{3,})([A-Za-z0-9_+#.-]*)[ \t]*\n/gu;
+        openRe.lastIndex = pos;
+        const openMatch = openRe.exec(normalized);
+        if (openMatch === null) {
+            return null;
+        }
+        const fence = openMatch[1]!;
+        const rawLang = openMatch[2]!.trim();
+        const lang = rawLang.length > 0 && SAFE_CODE_LANG.test(rawLang) ? rawLang : "";
+        const afterOpen = openMatch.index + openMatch[0].length;
+        const closeRe = new RegExp(`(?<!\`)\`{${fence.length},}`, "gu");
+        closeRe.lastIndex = afterOpen;
+        const closeMatch = closeRe.exec(normalized);
+        if (closeMatch === null) {
+            return { fence, lang };
+        }
+        pos = closeMatch.index + closeMatch[0].length;
+    }
+    return null;
+}
+
 export function markdownToTelegramHtml(markdown: string): string {
     const normalized = markdown.replace(/\r\n?/gu, "\n");
     const tokens: string[] = [];
@@ -30,10 +60,10 @@ export function markdownToTelegramHtml(markdown: string): string {
         return `\u0000TGHTML${idx}\u0000`;
     };
 
-    // 1. Protect fenced code blocks first so inner markdown and HTML stay untouched.
+    // 1. Protect fenced code blocks (3+ CommonMark backtick runs) first so inner markdown, backticks, and HTML stay untouched.
     let work = normalized.replace(
-        /```([A-Za-z0-9_+#.-]*)[ \t]*\n([\s\S]*?)```/gu,
-        (_match, rawLang: string, code: string) => {
+        /(?<!`)(`{3,})([A-Za-z0-9_+#.-]*)[ \t]*\n([\s\S]*?)(?<!`)\1`*/gu,
+        (_match, _fence: string, rawLang: string, code: string) => {
             const trimmedCode = code.replace(/\n$/u, "");
             const escaped = escapeTelegramHtml(trimmedCode);
             const lang = rawLang.trim();
@@ -44,10 +74,18 @@ export function markdownToTelegramHtml(markdown: string): string {
         },
     );
 
-    // 2. Protect inline code spans before escaping and inline formatting.
-    work = work.replace(/`([^`\n]+)`/gu, (_match, code: string) =>
-        stash(`<code>${escapeTelegramHtml(code)}</code>`),
-    );
+    // 2. Protect inline code spans (single or multi-backtick CommonMark spans) before escaping and inline formatting.
+    work = work.replace(/(?<!`)(`+)(?!`)([^\n]+?)(?<!`)\1(?!`)/gu, (_match, ticks: string, rawCode: string) => {
+        const code =
+            ticks.length > 1 &&
+            rawCode.length >= 2 &&
+            rawCode.startsWith(" ") &&
+            rawCode.endsWith(" ") &&
+            rawCode.trim().length > 0
+                ? rawCode.slice(1, -1)
+                : rawCode;
+        return stash(`<code>${escapeTelegramHtml(code)}</code>`);
+    });
 
     // 3. Escape all remaining raw HTML characters.
     work = escapeTelegramHtml(work);
@@ -118,23 +156,29 @@ function isHighSurrogateCodeUnit(code: number): boolean {
 
 function finalizeTruncatedMarkdown(prefix: string): string {
     let trimmed = prefix.replace(/\s+$/u, "");
-    const fenceMatches = trimmed.match(/```/gu);
-    const inFence = fenceMatches !== null && fenceMatches.length % 2 === 1;
-    if (inFence) {
+    const unclosed = findUnclosedCodeFence(trimmed);
+    if (unclosed !== null) {
         // Drop a trailing incomplete fence line opener if present, then close the open fence cleanly.
-        trimmed = `${trimmed.replace(/\n?`{1,2}$/u, "")}\n\`\`\``;
+        trimmed = `${trimmed.replace(/\n?`+$/u, "")}\n${unclosed.fence}`;
         return `${trimmed}\n\n…`;
     }
-    const lastFenceEnd = trimmed.lastIndexOf("```");
-    const tail = lastFenceEnd >= 0 ? trimmed.slice(lastFenceEnd + 3) : trimmed;
+    const closedFenceRe = /(?<!`)(`{3,})([A-Za-z0-9_+#.-]*)[ \t]*\n[\s\S]*?(?<!`)\1`*/gu;
+    let lastFenceEnd = -1;
+    for (const match of trimmed.matchAll(closedFenceRe)) {
+        lastFenceEnd = (match.index ?? 0) + match[0].length;
+    }
+    const tail = lastFenceEnd >= 0 ? trimmed.slice(lastFenceEnd) : trimmed;
     const lastNewline = tail.lastIndexOf("\n");
     const lastLine = lastNewline >= 0 ? tail.slice(lastNewline + 1) : tail;
-    const inlineTickMatches = lastLine.match(/`/gu);
-    if (inlineTickMatches !== null && inlineTickMatches.length % 2 === 1) {
-        const lastTick = trimmed.lastIndexOf("`");
-        if (lastTick >= 0) {
-            trimmed = trimmed.slice(0, lastTick).replace(/\s+$/u, "");
+    const strippedSpans = lastLine.replace(/(?<!`)(`+)(?!`)([^\n]+?)(?<!`)\1(?!`)/gu, "");
+    if (strippedSpans.includes("`")) {
+        const lineStart = trimmed.length - lastLine.length;
+        const openIdxInLine = lastLine.lastIndexOf("`");
+        let runStart = lineStart + openIdxInLine;
+        while (runStart > lineStart && trimmed.charCodeAt(runStart - 1) === 0x60) {
+            runStart -= 1;
         }
+        trimmed = trimmed.slice(0, runStart).replace(/\s+$/u, "");
     }
     return trimmed.length > 0 ? `${trimmed}\n\n…` : "…";
 }

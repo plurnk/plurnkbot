@@ -3,12 +3,15 @@
 // (TelegramPoller, TelegramClient, TelegramAdapter, ChatBridge, PlurnkAcpBridge, NotificationsClient,
 // PlurnkbotMcpServer) + loopback Fake Telegram Bot API + deterministic OpenAI SSE server.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { PlurnkAcpBridge, Plurnkbot, readConfig, type DiagnosticEvent } from "../../src/index.ts";
 import {
     bootRealPlurnkService,
     flattenChatMessages,
     getFreePort,
+    resolvePlurnkServiceCommand,
     startFakeTelegramServer,
     startScriptedOpenAiServer,
     waitFor,
@@ -1020,6 +1023,87 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
             0,
             "broadcast channel linking must never spam channel subscribers",
         );
+
+        // ------------------------------------------------------------------
+        // Scenario 8: Structured done({ data }) / JSON terminal reply renders as
+        //             fenced <pre><code class="language-json"> HTML without Markdown corruption
+        // ------------------------------------------------------------------
+        const resolvedCmd = resolvePlurnkServiceCommand();
+        const supportsStructuredDoneData = (() => {
+            try {
+                if (resolvedCmd.source.endsWith("plurnk-core/src/service.ts")) {
+                    return readFileSync(
+                        resolve(
+                            dirname(resolvedCmd.source),
+                            "../../plurnk-contracts/schema/SendBody.json",
+                        ),
+                        "utf8",
+                    ).includes('"structured"');
+                }
+                if (resolvedCmd.source.endsWith("dist/service.js")) {
+                    const pkg = JSON.parse(
+                        readFileSync(
+                            resolve(dirname(resolvedCmd.source), "../package.json"),
+                            "utf8",
+                        ),
+                    ) as { version?: string };
+                    return Number((pkg.version ?? "0").split(".")[0]) >= 13;
+                }
+            } catch {
+                return false;
+            }
+            return false;
+        })();
+
+        const structuredE2ePayload = {
+            status: "green",
+            patterns: ["src/*.ts", "lib/*.ts"],
+            flag: "_urgent_",
+            snippet: "```js\nconsole.log(1);\n```",
+        };
+        scriptedTurns.push(() => ({
+            toolCalls: [
+                {
+                    server: "plurnk",
+                    tool: "done",
+                    arguments: supportsStructuredDoneData
+                        ? { data: structuredE2ePayload }
+                        : { text: JSON.stringify(structuredE2ePayload, null, 2) },
+                },
+            ],
+        }));
+        fakeTg.pushUpdate({
+            message: {
+                message_id: 95,
+                from: alice,
+                chat: groupChat,
+                date: Math.floor(Date.now() / 1000),
+                text: "@plurnkbot export json status",
+                entities: [{ type: "mention", offset: 0, length: 10 }],
+            },
+        });
+        await waitFor(
+            () =>
+                fakeTg.sentMessages.some(
+                    (m) =>
+                        m.chatId === String(groupChatId) &&
+                        m.replyToMessageId === 95 &&
+                        m.text.includes('"status": "green"'),
+                ),
+            "Scenario 8 structured JSON reply",
+        );
+        const jsonReplyMsg = fakeTg.sentMessages.findLast(
+            (m) => m.chatId === String(groupChatId) && m.replyToMessageId === 95,
+        );
+        assert.ok(jsonReplyMsg !== undefined);
+        assert.equal(jsonReplyMsg.parseMode, "HTML");
+        assert.ok(
+            jsonReplyMsg.text.startsWith('<pre><code class="language-json">{') &&
+                jsonReplyMsg.text.endsWith("}</code></pre>"),
+            `expected <pre><code class="language-json"> block, got:\n${jsonReplyMsg.text}`,
+        );
+        assert.ok(!jsonReplyMsg.text.includes("<i>"), "JSON globs/underscores must never italicize");
+        assert.ok(jsonReplyMsg.text.includes('"snippet": "```js\\nconsole.log(1);\\n```"'));
 
         // Verify passive ACP + passive /notifications + passive ACP service.storage.status leave daemon quiescent
         const quiescenceDeadline = Date.now() + 5_000;
