@@ -5,11 +5,13 @@
 // transcripts (<engine>:///<session>.jsonl), DM workspace/session/storage commands, and ACP/Watch reply delivery.
 import { createHash } from "node:crypto";
 import {
-    buildMcpResourceUri,
     formatProblemSummary,
     formatStorageStatusReport,
     formatStorageUsageLine,
     parseStorageSummary,
+} from "@plurnk/plurnk-client-kit";
+import {
+    buildMcpResourceUri,
     sanitizeActorDisplayName,
     sanitizeActorHandle,
     SESSION_NAME,
@@ -23,6 +25,7 @@ import {
 import HttpError from "../HttpError.ts";
 import { buildChatMediaResourceUri } from "../mcp/PlurnkbotMcpServer.ts";
 import {
+    classifyOutboundMediaKind,
     DEFAULT_MAX_MEDIA_BYTES,
     isSupportedMediaMimeType,
     type ChatAdapter,
@@ -49,6 +52,7 @@ import {
     type PlurnkTargetCoords,
     type PromptAttachment,
     type RemoteWorkspaceSummary,
+    type ReplyAttachment,
     type SessionExternalReference,
     type StorageChangedEvent,
     type WorkspaceDeletedEvent,
@@ -597,6 +601,7 @@ export default class ChatBridge {
     readonly #typingHandles = new Map<string, TypingHandle>();
     readonly #ownerAdminVerifiedAt = new Map<string, number>();
     readonly #lastDmEngineByOwner = new Map<string, ChatEngine>();
+    readonly #lastDmRoomIdByOwner = new Map<string, string>();
     readonly #storageWarningSentAtByOwner = new Map<string, number>();
     readonly #pendingRoomWakes = new Map<string, PendingRoomWakeBatch>();
     readonly #pendingDmWakes = new Map<string, PendingDmWakeBatch>();
@@ -1579,13 +1584,14 @@ export default class ChatBridge {
 
     async deliverAcpReply(reply: AgentReplyEvent): Promise<void> {
         const typingKey = `${reply.ownerId}:${reply.workspaceId}:${reply.sessionName}`;
-        if (reply.op === "done" || reply.op === "fail") {
+        if (reply.targetActorId === undefined && (reply.op === "done" || reply.op === "fail")) {
             this.#stopTyping(typingKey);
         }
 
         const formattedText = formatAgentReplyMarkdown(reply);
+        const attachments = reply.attachments ?? [];
 
-        if (reply.sessionName === INLINE_SESSION_NAME) {
+        if (reply.targetActorId === undefined && reply.sessionName === INLINE_SESSION_NAME) {
             const pending = this.#findPendingInlineTurn(reply);
             if (pending !== null) {
                 await this.#deliverInlineReply(pending, { ...reply, text: formattedText });
@@ -1597,6 +1603,41 @@ export default class ChatBridge {
             reply.ownerId,
             reply.workspaceId,
         );
+
+        if (reply.targetActorId !== undefined) {
+            const engine =
+                this.#lastDmEngineByOwner.get(reply.ownerId) ??
+                workspace?.engine ??
+                this.#defaultEngine;
+            const adapter = this.#adapterFor(engine);
+            if (adapter === null) return;
+            const ownerChatUserId = await this.#resolveOwnerChatUserId(
+                reply.ownerId,
+                adapter.engine,
+            );
+            const isOwnerTarget =
+                reply.targetActorId === reply.ownerId ||
+                (ownerChatUserId !== null && reply.targetActorId === ownerChatUserId);
+            if (!isOwnerTarget || ownerChatUserId === null) {
+                this.#onError?.(
+                    "proactive-actor-refused",
+                    new Error(
+                        `Refused proactive acp://${reply.targetActorId} DM from workspace '${reply.workspaceId}': target is not the workspace owner.`,
+                    ),
+                );
+                return;
+            }
+            await this.#deliverDirectReply(
+                reply.ownerId,
+                adapter,
+                ownerChatUserId,
+                reply,
+                formattedText,
+                attachments,
+            );
+            return;
+        }
+
         if (
             workspace !== null &&
             workspace.kind === "group" &&
@@ -1608,25 +1649,14 @@ export default class ChatBridge {
             const adapter = this.#adapterFor(workspace.engine);
             if (adapter === null) return;
             const threadId = threadIdFromSessionName(reply.sessionName);
-            const sendOptions: ChatSendOptions = {
-                format: "markdown",
-                ...(threadId !== null ? { threadId } : {}),
-                ...(reply.replyToMessageId !== undefined
-                    ? { replyToMessageId: reply.replyToMessageId }
-                    : {}),
-            };
-            const sentMessageId = await adapter.sendMessage(
-                workspace.roomId,
-                formattedText,
-                sendOptions,
-            );
-            await this.recordOutboundGroupMessage(
+            await this.#deliverGroupReply(
                 workspace,
-                reply.text,
-                sentMessageId,
-                Math.floor(Date.now() / 1000),
-                reply.replyToMessageId ?? null,
-                reply.sessionName,
+                adapter,
+                workspace.roomId,
+                threadId,
+                reply,
+                formattedText,
+                attachments,
             );
             return;
         }
@@ -1648,13 +1678,218 @@ export default class ChatBridge {
                 adapter.engine,
             );
             if (ownerChatUserId === null) return;
-            const sendOptions: ChatSendOptions = {
-                format: "markdown",
+            await this.#deliverDirectReply(
+                reply.ownerId,
+                adapter,
+                ownerChatUserId,
+                reply,
+                formattedText,
+                attachments,
+            );
+        }
+    }
+
+    #canInlineSingleMediaCaption(
+        reply: Pick<AgentReplyEvent, "text" | "data">,
+        formattedText: string,
+    ): boolean {
+        const trimmed = formattedText.trim();
+        if (trimmed.length === 0) return false;
+        if (trimmed.length > 900) return false;
+        if (Object.hasOwn(reply, "data") && reply.data !== undefined) return false;
+        return !isStandaloneJsonPayload(reply.text);
+    }
+
+    async #deliverGroupReply(
+        workspace: BoundWorkspace,
+        adapter: ChatAdapter,
+        roomId: string,
+        threadId: string | null,
+        reply: AgentReplyEvent,
+        formattedText: string,
+        attachments: readonly ReplyAttachment[],
+    ): Promise<void> {
+        const hasText = formattedText.trim().length > 0;
+        const baseSendOptions: ChatSendOptions = {
+            format: "markdown",
+            ...(threadId !== null ? { threadId } : {}),
+            ...(reply.replyToMessageId !== undefined
+                ? { replyToMessageId: reply.replyToMessageId }
+                : {}),
+        };
+
+        if (attachments.length === 0) {
+            if (!hasText) return;
+            const sentMessageId = await adapter.sendMessage(roomId, formattedText, baseSendOptions);
+            await this.recordOutboundGroupMessage(
+                workspace,
+                reply.text,
+                sentMessageId,
+                Math.floor(Date.now() / 1000),
+                reply.replyToMessageId ?? null,
+                reply.sessionName,
+            );
+            return;
+        }
+
+        if (adapter.sendMedia === undefined) {
+            const notes = attachments.map(
+                (att) => `[Attachment unsupported on ${adapter.engine}: ${att.name}]`,
+            );
+            const fallbackBody = [formattedText.trim(), ...notes]
+                .filter((part) => part.length > 0)
+                .join("\n");
+            const sentMessageId = await adapter.sendMessage(roomId, fallbackBody, baseSendOptions);
+            await this.recordOutboundGroupMessage(
+                workspace,
+                fallbackBody,
+                sentMessageId,
+                Math.floor(Date.now() / 1000),
+                reply.replyToMessageId ?? null,
+                reply.sessionName,
+            );
+            return;
+        }
+
+        if (
+            attachments.length === 1 &&
+            (!hasText || this.#canInlineSingleMediaCaption(reply, formattedText))
+        ) {
+            const att = attachments[0]!;
+            const kind = classifyOutboundMediaKind(att.mimeType, att.name, att.bytes.byteLength);
+            const sentId = await adapter.sendMedia(roomId, {
+                kind,
+                media: { bytes: att.bytes, fileName: att.name, mimeType: att.mimeType },
+                ...(hasText ? { caption: formattedText, format: "markdown" } : {}),
+                ...(threadId !== null ? { threadId } : {}),
                 ...(reply.replyToMessageId !== undefined
                     ? { replyToMessageId: reply.replyToMessageId }
                     : {}),
-            };
-            await adapter.sendDirectMessage(ownerChatUserId, formattedText, sendOptions);
+            });
+            await this.recordOutboundGroupMessage(
+                workspace,
+                hasText ? `${reply.text.trim()} [${kind}: ${att.name}]` : `[Sent ${kind}: ${att.name}]`,
+                sentId,
+                Math.floor(Date.now() / 1000),
+                reply.replyToMessageId ?? null,
+                reply.sessionName,
+            );
+            return;
+        }
+
+        if (hasText) {
+            const sentMessageId = await adapter.sendMessage(roomId, formattedText, baseSendOptions);
+            await this.recordOutboundGroupMessage(
+                workspace,
+                reply.text,
+                sentMessageId,
+                Math.floor(Date.now() / 1000),
+                reply.replyToMessageId ?? null,
+                reply.sessionName,
+            );
+        }
+
+        for (const [idx, att] of attachments.entries()) {
+            const kind = classifyOutboundMediaKind(att.mimeType, att.name, att.bytes.byteLength);
+            const sentId = await adapter.sendMedia(roomId, {
+                kind,
+                media: { bytes: att.bytes, fileName: att.name, mimeType: att.mimeType },
+                ...(threadId !== null ? { threadId } : {}),
+                ...(!hasText && idx === 0 && reply.replyToMessageId !== undefined
+                    ? { replyToMessageId: reply.replyToMessageId }
+                    : {}),
+            });
+            await this.recordOutboundGroupMessage(
+                workspace,
+                `[Sent ${kind}: ${att.name}]`,
+                sentId,
+                Math.floor(Date.now() / 1000),
+                !hasText && idx === 0 ? (reply.replyToMessageId ?? null) : null,
+                reply.sessionName,
+            );
+        }
+    }
+
+    async #deliverDirectReply(
+        ownerId: string,
+        adapter: ChatAdapter,
+        ownerChatUserId: string,
+        reply: AgentReplyEvent,
+        formattedText: string,
+        attachments: readonly ReplyAttachment[],
+    ): Promise<void> {
+        const hasText = formattedText.trim().length > 0;
+        const baseSendOptions: ChatSendOptions = {
+            format: "markdown",
+            ...(reply.replyToMessageId !== undefined
+                ? { replyToMessageId: reply.replyToMessageId }
+                : {}),
+        };
+
+        if (attachments.length === 0) {
+            if (!hasText) return;
+            const sent = await adapter.sendDirectMessage(
+                ownerChatUserId,
+                formattedText,
+                baseSendOptions,
+            );
+            this.#lastDmRoomIdByOwner.set(ownerId, sent.roomId);
+            return;
+        }
+
+        if (adapter.sendMedia === undefined) {
+            const notes = attachments.map(
+                (att) => `[Attachment unsupported on ${adapter.engine}: ${att.name}]`,
+            );
+            const fallbackBody = [formattedText.trim(), ...notes]
+                .filter((part) => part.length > 0)
+                .join("\n");
+            const sent = await adapter.sendDirectMessage(
+                ownerChatUserId,
+                fallbackBody,
+                baseSendOptions,
+            );
+            this.#lastDmRoomIdByOwner.set(ownerId, sent.roomId);
+            return;
+        }
+
+        let mediaRoomId = this.#lastDmRoomIdByOwner.get(ownerId) ?? ownerChatUserId;
+        if (
+            attachments.length === 1 &&
+            (!hasText || this.#canInlineSingleMediaCaption(reply, formattedText))
+        ) {
+            const att = attachments[0]!;
+            const kind = classifyOutboundMediaKind(att.mimeType, att.name, att.bytes.byteLength);
+            await adapter.sendMedia(mediaRoomId, {
+                kind,
+                media: { bytes: att.bytes, fileName: att.name, mimeType: att.mimeType },
+                ...(hasText ? { caption: formattedText, format: "markdown" } : {}),
+                ...(reply.replyToMessageId !== undefined
+                    ? { replyToMessageId: reply.replyToMessageId }
+                    : {}),
+            });
+            return;
+        }
+
+        if (hasText) {
+            const sent = await adapter.sendDirectMessage(
+                ownerChatUserId,
+                formattedText,
+                baseSendOptions,
+            );
+            mediaRoomId = sent.roomId;
+            this.#lastDmRoomIdByOwner.set(ownerId, sent.roomId);
+        }
+
+        for (const [idx, att] of attachments.entries()) {
+            const kind = classifyOutboundMediaKind(att.mimeType, att.name, att.bytes.byteLength);
+            await adapter.sendMedia(mediaRoomId, {
+                kind,
+                media: { bytes: att.bytes, fileName: att.name, mimeType: att.mimeType },
+                ...(!hasText && idx === 0 && reply.replyToMessageId !== undefined
+                    ? { replyToMessageId: reply.replyToMessageId }
+                    : {}),
+            });
         }
     }
 
@@ -3242,6 +3477,7 @@ export default class ChatBridge {
             return;
         }
         this.#lastDmEngineByOwner.set(ownerId, event.engine);
+        this.#lastDmRoomIdByOwner.set(ownerId, event.roomId);
 
         const trimmed = event.text.trim();
         const slash = parseSlashCommand(trimmed, this.#botHandleLower);

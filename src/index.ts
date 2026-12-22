@@ -2,14 +2,16 @@ export {
     buildNotificationsUrl,
     NotificationsClient,
     parseSseByteStream,
-    type DaemonNotification,
-    type DaemonNotificationEvent,
-    type DaemonNotificationStreamEnvelope,
     type NotificationsClientOptions,
     type NotificationsConnectionState,
-    type NotificationsResyncPayload,
-    type NotificationsSnapshotPayload,
     type SseFrame,
+} from "@plurnk/plurnk-client-kit";
+export type {
+    DaemonNotification,
+    DaemonNotificationEvent,
+    DaemonNotificationStreamEnvelope,
+    NotificationsResyncPayload,
+    NotificationsSnapshotPayload,
 } from "@plurnk/plurnk-contracts";
 export {
     default as TelegramAdapter,
@@ -76,6 +78,7 @@ export {
 } from "./adapters/telegram/TelegramRateLimiter.ts";
 export {
     CHAT_TOPIC_ICON_COLORS,
+    classifyOutboundMediaKind,
     DEFAULT_MAX_MEDIA_BYTES,
     isSupportedMediaMimeType,
     isTextMediaMimeType,
@@ -104,6 +107,7 @@ export {
     type ChatJoinDisclosureContext,
     type ChatMediaItem,
     type ChatMediaKind,
+    type ChatMediaUpload,
     type ChatMemberDetails,
     type ChatMemberRole,
     type ChatMemberStatus,
@@ -161,6 +165,7 @@ export {
 } from "./chat/ChatStateStore.ts";
 export {
     default as PlurnkAcpBridge,
+    extractDirectAcpActorId,
     extractPlurnkProblem,
     SUBSCRIBED_NOTIFICATION_EVENTS,
     type AcpBridgePort,
@@ -185,6 +190,7 @@ export {
     type RefreshWorkspaceMcpRequest,
     type RemoteSessionSummary,
     type RemoteWorkspaceSummary,
+    type ReplyAttachment,
     type ServiceHibernatingEvent,
     type ServiceHibernatingNotification,
     type ServiceStorageQuotaState,
@@ -243,8 +249,10 @@ export {
     CHAT_MEDIA_URI_TEMPLATE,
     DEFAULT_MCP_ALIAS,
     default as PlurnkbotMcpServer,
+    extractPlurnkActors,
     MCP_ENDPOINT_PATH,
     parseChatMediaResourceUri,
+    type McpToolInvocationContext,
     type PlurnkbotMcpServerOptions,
 } from "./mcp/PlurnkbotMcpServer.ts";
 export {

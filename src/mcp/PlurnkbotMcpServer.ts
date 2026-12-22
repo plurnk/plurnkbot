@@ -21,7 +21,13 @@ import {
     type Resource,
     type Tool,
 } from "@modelcontextprotocol/server";
-import { buildMcpResourceUri, isLoopbackHost, isRecord } from "@plurnk/plurnk-contracts";
+import {
+    buildMcpResourceUri,
+    isLoopbackHost,
+    isRecord,
+    normalizeExteriorActorProfiles,
+    type ExteriorActorProfile,
+} from "@plurnk/plurnk-contracts";
 import {
     CHAT_TOPIC_ICON_COLORS,
     DEFAULT_MAX_MEDIA_BYTES,
@@ -1321,6 +1327,14 @@ const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = Object.freeze<McpTool
     },
 ]);
 
+export interface McpToolInvocationContext {
+    readonly ownerId: string;
+    readonly workspaceId: string;
+    readonly sessionName: string;
+    readonly toolName: string;
+    readonly plurnkActors: readonly ExteriorActorProfile[];
+}
+
 export interface PlurnkbotMcpServerOptions {
     readonly store: ChatStateStore;
     readonly authenticateToken: (token: string) => Promise<string | null>;
@@ -1339,12 +1353,14 @@ export interface PlurnkbotMcpServerOptions {
         replyToMessageId: string | null,
         sessionName?: string,
     ) => Promise<void> | void;
+    readonly onToolInvoked?: (context: McpToolInvocationContext) => void;
 }
 
 interface McpCallContext {
     readonly ownerId: string;
     readonly headerWorkspaceId: string | null;
     readonly headerSessionName: string | null;
+    readonly plurnkActors: readonly ExteriorActorProfile[];
 }
 
 function isDirectLoopback(req: Pick<IncomingMessage, "headers" | "socket">): boolean {
@@ -1446,6 +1462,13 @@ function extractMetaString(meta: unknown, key: string): string | null {
     return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
+export function extractPlurnkActors(meta: unknown): readonly ExteriorActorProfile[] {
+    if (!isRecord(meta) || !Array.isArray(meta.plurnkActors)) {
+        return [];
+    }
+    return normalizeExteriorActorProfiles(meta.plurnkActors);
+}
+
 function parseDefaultPermissionsArg(raw: unknown): ChatDefaultPermissions {
     if (!isRecord(raw)) return {};
     const out: Record<string, boolean> = {};
@@ -1472,6 +1495,7 @@ export default class PlurnkbotMcpServer {
     readonly #resolveOwnerChatUserId: PlurnkbotMcpServerOptions["resolveOwnerChatUserId"];
     readonly #maxMediaBytes: number;
     readonly #onGroupMessageSent: PlurnkbotMcpServerOptions["onGroupMessageSent"];
+    readonly #onToolInvoked: PlurnkbotMcpServerOptions["onToolInvoked"];
     readonly #callContext = new AsyncLocalStorage<McpCallContext>();
     readonly #handler: McpHttpHandler;
 
@@ -1488,6 +1512,7 @@ export default class PlurnkbotMcpServer {
         this.#resolveOwnerChatUserId = options.resolveOwnerChatUserId;
         this.#maxMediaBytes = options.maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
         this.#onGroupMessageSent = options.onGroupMessageSent;
+        this.#onToolInvoked = options.onToolInvoked;
         this.#handler = createMcpHandler(() => this.#buildServer(), {
             legacy: "reject",
             keepAliveMs: 0,
@@ -1750,10 +1775,13 @@ export default class PlurnkbotMcpServer {
         if (!isRecord(parsedBody)) {
             throw new HttpError(400, "invalid-rpc", "Bad Request", "MCP request must be a JSON object.");
         }
-        const metaWorkspace =
+        const requestMeta =
             isRecord(parsedBody.params) && isRecord(parsedBody.params._meta)
-                ? extractMetaString(parsedBody.params._meta, "plurnkWorkspace")
+                ? parsedBody.params._meta
                 : null;
+        const metaWorkspace =
+            requestMeta !== null ? extractMetaString(requestMeta, "plurnkWorkspace") : null;
+        const requestActors = extractPlurnkActors(requestMeta);
         if (headerWorkspaceId === null && metaWorkspace === null) {
             throw new HttpError(
                 400,
@@ -1801,7 +1829,7 @@ export default class PlurnkbotMcpServer {
         );
 
         const response = await this.#callContext.run(
-            { ownerId, headerWorkspaceId, headerSessionName },
+            { ownerId, headerWorkspaceId, headerSessionName, plurnkActors: requestActors },
             async () => {
                 if (
                     await isLegacyRequest(webRequest, parsedBody, {
@@ -1939,6 +1967,17 @@ export default class PlurnkbotMcpServer {
         }
 
         const sessionName = this.#resolveSessionName(workspace, meta);
+        const plurnkActors =
+            isRecord(meta) && Array.isArray(meta.plurnkActors)
+                ? extractPlurnkActors(meta)
+                : ctx.plurnkActors;
+        this.#onToolInvoked?.({
+            ownerId: ctx.ownerId,
+            workspaceId: workspace.workspaceId,
+            sessionName,
+            toolName: name,
+            plurnkActors,
+        });
         const adapter = this.#adapterFor(workspace.engine);
         const targetRoomId =
             workspace.kind === "group" ? (workspace.active ? workspace.roomId : null) : null;

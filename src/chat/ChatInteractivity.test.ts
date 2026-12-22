@@ -33,7 +33,11 @@ import {
 } from "../adapters/telegram/TelegramFormatting.ts";
 import { readConfig } from "../Config.ts";
 import Plurnkbot from "../Plurnkbot.ts";
-import type { ChatParticipant } from "./ChatAdapter.ts";
+import {
+    classifyOutboundMediaKind,
+    type ChatParticipant,
+    type ChatSendMediaOptions,
+} from "./ChatAdapter.ts";
 import ChatBridge, {
     DEFAULT_GROUP_BOT_COMMANDS,
     DEFAULT_PRIVATE_BOT_COMMANDS,
@@ -45,14 +49,17 @@ import ChatBridge, {
 } from "./ChatBridge.ts";
 import { SqliteChatStateStore } from "./ChatStateStore.ts";
 import PlurnkAcpBridge, {
+    extractDirectAcpActorId,
     extractPlurnkProblem,
     type AcpBridgePort,
+    type AgentElicitationRequest,
     type PassiveStreamAppendRequest,
     type PassiveStreamResult,
     type PromptSessionReceipt,
     type PromptSessionRequest,
     type SetSessionTitleRequest,
 } from "./PlurnkAcpBridge.ts";
+import { extractPlurnkActors } from "../mcp/PlurnkbotMcpServer.ts";
 import { SingleServiceBackend } from "./PlurnkBackend.ts";
 
 class InteractiveMockTelegram implements TelegramTransport {
@@ -3360,5 +3367,673 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
                 ownerWagReply.text.includes("Recovery: Obtain an access token carrying `acp:12` or `session:12`."),
             `expected unwrapped HTTP 403 WAG Problem detail + recovery in owner DM, got: ${ownerWagReply?.text}`,
         );
+    });
+
+    it("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} {§plurnkbot-mcp} delivers native ACP/Watch reply attachments, enforces owner-only acp://<id> proactive DMs, uploads multipart media, and normalizes causal plurnkActors", async (t) => {
+        // 1. Pure contract helpers: classifyOutboundMediaKind, extractDirectAcpActorId, extractPlurnkActors
+        assert.equal(classifyOutboundMediaKind("image/png", "chart.png", 2048), "photo");
+        assert.equal(classifyOutboundMediaKind("image/svg+xml", "icon.svg", 1024), "document");
+        assert.equal(classifyOutboundMediaKind("image/png", "huge.png", 12 * 1024 * 1024), "document");
+        assert.equal(classifyOutboundMediaKind("audio/ogg; codecs=opus", "voice.ogg"), "audio");
+        assert.equal(classifyOutboundMediaKind("video/mp4", "clip.mp4"), "video");
+        assert.equal(classifyOutboundMediaKind("application/octet-stream", "photo.webp"), "photo");
+        assert.equal(classifyOutboundMediaKind("application/pdf", "report.pdf"), "document");
+
+        assert.equal(extractDirectAcpActorId("acp://1001"), "1001");
+        assert.equal(extractDirectAcpActorId("acp://%40alice%3Aexample.org"), "@alice:example.org");
+        assert.equal(extractDirectAcpActorId("acp://1001/sessions/1%23chat/messages/42"), undefined);
+        assert.equal(extractDirectAcpActorId("message://chat/1001_00"), undefined);
+        assert.equal(extractDirectAcpActorId("session://worker"), undefined);
+
+        assert.deepEqual(
+            extractPlurnkActors({
+                plurnkActors: [
+                    { id: "1001", handle: "alice", name: "Alice" },
+                    { id: "1001", handle: "alice" },
+                    { invalid: true },
+                ],
+            }),
+            [{ id: "1001", handle: "alice", name: "Alice" }],
+        );
+        assert.deepEqual(extractPlurnkActors({}), []);
+
+        // 2. TelegramClient.sendMedia multipart/form-data upload + HTML entity parse error plain-text fallback
+        const multipartCalls: Array<{
+            readonly url: string;
+            readonly contentType: string;
+            readonly parseMode: string | null;
+            readonly caption: string | null;
+            readonly fileName: string | null;
+            readonly bytes: Uint8Array | null;
+        }> = [];
+        let failFirstHtmlAttempt = true;
+        const tgClient = new TelegramClient({
+            botToken: "111222:multipart-test-token",
+            botHandle: "plurnkbot",
+            apiOrigin: "http://127.0.0.1:19999",
+            fetchImpl: async (input, init) => {
+                const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+                const ct = new Headers(init?.headers).get("content-type") ?? "";
+                const form = await new Request("http://127.0.0.1/", {
+                    method: "POST",
+                    headers: { "content-type": ct },
+                    body: init?.body ?? null,
+                }).formData();
+                const parseMode = typeof form.get("parse_mode") === "string" ? String(form.get("parse_mode")) : null;
+                const caption = typeof form.get("caption") === "string" ? String(form.get("caption")) : null;
+                const photo = form.get("photo");
+                const file = photo instanceof File ? photo : null;
+                multipartCalls.push({
+                    url,
+                    contentType: ct,
+                    parseMode,
+                    caption,
+                    fileName: file?.name ?? null,
+                    bytes: file !== null ? new Uint8Array(await file.arrayBuffer()) : null,
+                });
+                if (failFirstHtmlAttempt && parseMode === "HTML") {
+                    failFirstHtmlAttempt = false;
+                    return new Response(
+                        JSON.stringify({
+                            ok: false,
+                            error_code: 400,
+                            description: "Bad Request: can't parse entities: Unsupported start tag",
+                        }),
+                        { status: 400, headers: { "content-type": "application/json" } },
+                    );
+                }
+                return new Response(
+                    JSON.stringify({ ok: true, result: { message_id: 777 } }),
+                    { status: 200, headers: { "content-type": "application/json" } },
+                );
+            },
+        });
+        const sampleBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+        const uploadedMsgId = await tgClient.sendMedia("-100555", {
+            kind: "photo",
+            media: { bytes: sampleBytes, fileName: "dir/chart.png", mimeType: "image/png" },
+            caption: "Here is **chart**",
+            format: "markdown",
+            replyToMessageId: "42",
+        });
+        assert.equal(uploadedMsgId, "777");
+        assert.equal(multipartCalls.length, 2, "must retry multipart upload in plain text on HTML entity parse error");
+        assert.equal(multipartCalls[0]!.parseMode, "HTML");
+        assert.equal(multipartCalls[0]!.caption, "Here is <b>chart</b>");
+        assert.equal(multipartCalls[1]!.parseMode, null);
+        assert.equal(multipartCalls[1]!.caption, "Here is **chart**");
+        assert.equal(multipartCalls[1]!.fileName, "dir_chart.png");
+        assert.deepEqual(multipartCalls[1]!.bytes, sampleBytes);
+
+        // 3. Live ACP + Cold Watch (/notifications session/replied) Seam A & Seam B end-to-end
+        const entryPayloads = new Map<string, { readonly contentType: string; readonly bytes: Uint8Array }>([
+            ["plurnk:///messages/chat/1/101/0/plot.png", { contentType: "image/png", bytes: sampleBytes }],
+            ["plurnk:///messages/chat/1/102/0/report.pdf", { contentType: "application/pdf", bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]) }],
+            ["plurnk:///messages/chat/1/103/0/big.bin", { contentType: "application/octet-stream", bytes: new Uint8Array(4096) }],
+            ["plurnk:///messages/chat/2/201/0/cold.png", { contentType: "image/png", bytes: sampleBytes }],
+        ]);
+        const sseClients = new Set<ServerResponse>();
+        let agentConn: AgentConnection | null = null;
+        const capturedElicitations: AgentElicitationRequest[] = [];
+
+        const waitFor = async (predicate: () => boolean, label: string): Promise<void> => {
+            const deadline = Date.now() + 5000;
+            while (!predicate()) {
+                if (Date.now() > deadline) {
+                    throw new Error(`Timed out waiting for: ${label}`);
+                }
+                await new Promise((r) => setTimeout(r, 15));
+            }
+        };
+
+        const acpServer = new AcpServer({
+            createAgent: () =>
+                createAcpAgent()
+                    .onConnect((conn) => {
+                        agentConn = conn;
+                    })
+                    .onRequest(methods.agent.initialize, () => ({
+                        protocolVersion: PROTOCOL_VERSION,
+                        info: { name: "plurnk-aoe-mock", version: "14.1.0" },
+                        capabilities: {},
+                    }))
+                    .onRequest(methods.agent.session.list, () => ({
+                        sessions: [],
+                        _meta: {
+                            plurnk: {
+                                workspaces: [{ id: 1, name: "plurnkbot_ops" }],
+                            },
+                        },
+                    }))
+                    .onRequest(methods.agent.session.new, ({ params }) => {
+                        const meta = (
+                            params._meta as
+                                | { plurnk?: { workspaceName?: string; sessionName?: string } }
+                                | undefined
+                        )?.plurnk;
+                        const sessName = meta?.sessionName ?? "chat";
+                        return {
+                            sessionId: `1#${sessName}`,
+                            _meta: {
+                                plurnk: {
+                                    sessionId: 1,
+                                    workspace: { id: 1, name: meta?.workspaceName ?? "plurnkbot_ops" },
+                                    session: { id: 1, name: sessName },
+                                },
+                            },
+                        };
+                    })
+                    .onRequest(methods.agent.session.prompt, ({ params }) => ({
+                        stopReason: "end_turn",
+                        messageId: String(
+                            (params._meta as { plurnk?: { messageId?: string } } | undefined)?.plurnk
+                                ?.messageId ?? "m-1",
+                        ),
+                        _meta: { plurnk: { loopId: 1 } },
+                    }))
+                    .onRequest(
+                        "_plurnk/action",
+                        (raw) => raw as Record<string, unknown>,
+                        async ({ params }) => {
+                            if (params.kind === "stream.append") {
+                                return {
+                                    entryId: 1,
+                                    target: "telegram:///chat.jsonl",
+                                    channel: "",
+                                    mimetype: "application/jsonl",
+                                    state: "passive",
+                                    firstLine: 1,
+                                    lines: 1,
+                                    retainedBytes: 32,
+                                    created: true,
+                                };
+                            }
+                            if (params.kind === "entry.read") {
+                                const jsonStr = JSON.stringify({ coldStructured: true, count: 7 }, null, 2);
+                                const len = Array.from(jsonStr).length;
+                                return {
+                                    status: 200,
+                                    entry: {
+                                        entryId: 202,
+                                        target: "log:///2/1/2/done",
+                                        channels: {
+                                            json: {
+                                                content: jsonStr,
+                                                contentOffset: 0,
+                                                contentLength: len,
+                                                mimetype: "application/json",
+                                                weight: len,
+                                                state: "static",
+                                            },
+                                        },
+                                    },
+                                };
+                            }
+                            return { workspaces: [{ id: 1, name: "plurnkbot_ops" }] };
+                        },
+                    ),
+        });
+        const acpHttpHandler = createNodeHttpHandler(acpServer);
+
+        const httpSrv = createServer((req, res) => {
+            const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+            if (parsed.pathname === "/notifications") {
+                res.writeHead(200, {
+                    "Content-Type": "text/event-stream; charset=utf-8",
+                    "Cache-Control": "no-store",
+                });
+                const snap = JSON.stringify({
+                    id: 0,
+                    event: "notifications/snapshot",
+                    timestamp: Date.now(),
+                    workspaceId: null,
+                    sessionId: null,
+                    data: {
+                        reason: "initial",
+                        epoch: "ep-aoe",
+                        latestId: 1,
+                        workspaces: [{ id: 1, name: "plurnkbot_ops", projectRoot: null, projectLabel: null }],
+                        sessions: [],
+                        proposals: [],
+                        interactions: [],
+                        omitted: 0,
+                    },
+                });
+                res.write(`id: ep-aoe:1\nevent: notifications/snapshot\ndata: ${snap}\n\n`);
+                sseClients.add(res);
+                req.once("close", () => sseClients.delete(res));
+                return;
+            }
+            if (parsed.pathname.startsWith("/acp/") && parsed.pathname.endsWith("/entries")) {
+                const target = parsed.searchParams.get("target") ?? "";
+                const found = entryPayloads.get(target);
+                if (!found) {
+                    res.writeHead(404, { "Content-Type": "application/problem+json" });
+                    res.end(JSON.stringify(Problems.create("entry-not-found", "Not Found", 404, `Missing ${target}`)));
+                    return;
+                }
+                res.writeHead(200, {
+                    "Content-Type": found.contentType,
+                    "Content-Length": String(found.bytes.byteLength),
+                });
+                res.end(found.bytes);
+                return;
+            }
+            void acpHttpHandler(req, res);
+        });
+        await new Promise<void>((resolveListen) => httpSrv.listen(0, "127.0.0.1", resolveListen));
+        t.after(async () => {
+            for (const c of sseClients) c.destroy();
+            sseClients.clear();
+            await acpServer.close();
+            await new Promise<void>((resolveClose) => {
+                httpSrv.close(() => resolveClose());
+                httpSrv.closeAllConnections();
+            });
+        });
+        const origin = `http://127.0.0.1:${(httpSrv.address() as AddressInfo).port}`;
+
+        const store = await SqliteChatStateStore.open(":memory:");
+        t.after(() => store.close());
+        await store.upsertWorkspace({
+            ownerId: "1001",
+            workspaceId: "plurnkbot_ops",
+            daemonWorkspaceId: 1,
+            label: "Ops Room",
+            kind: "group",
+            engine: TELEGRAM_ENGINE,
+            roomId: "-100555",
+            active: true,
+        });
+
+        const sentMessages: Array<{ readonly chatId: string; readonly text: string; readonly replyTo?: string }> = [];
+        const sentMediaCalls: Array<{ readonly chatId: string; readonly options: ChatSendMediaOptions }> = [];
+        const bridgeErrors: Array<{ readonly stage: string; readonly message: string }> = [];
+
+        let chatBridgeRef: ChatBridge | null = null;
+        const acpBridge = new PlurnkAcpBridge({
+            maxMediaBytes: 2048,
+            onReply: async (reply) => {
+                await chatBridgeRef?.deliverAcpReply(reply);
+            },
+            onElicitation: async (elic) => {
+                capturedElicitations.push(elic);
+                await chatBridgeRef?.deliverElicitation(elic);
+            },
+        });
+        t.after(() => acpBridge.stopAll());
+
+        const mockAdapter = new TelegramAdapter({
+            botHandle: "plurnkbot",
+            telegram: {
+                verifyWebhookSecret: () => undefined,
+                registerWebhook: async () => undefined,
+                parseUpdate: () => [],
+                getChatMember: async (_chatId, tgid) => (tgid === "1001" ? "admin" : "member"),
+                listChatAdministrators: async () => [
+                    { tgid: "1001", username: "alice", displayName: "Alice", isBot: false },
+                ],
+                sendMessage: async (chatId, text, opts) => {
+                    sentMessages.push({ chatId, text, replyTo: opts?.replyToMessageId });
+                    return String(500 + sentMessages.length);
+                },
+                sendMedia: async (chatId, options) => {
+                    sentMediaCalls.push({ chatId, options });
+                    return String(800 + sentMediaCalls.length);
+                },
+                sendChatAction: async () => undefined,
+                setMessageReaction: async () => undefined,
+            },
+        });
+
+        const chatBridge = new ChatBridge({
+            botHandle: "plurnkbot",
+            store,
+            backend: {
+                authorizeOwner: async (p) => (p.userId === "1001" ? "1001" : null),
+                ensureService: async () => ({ origin }),
+            },
+            adapter: mockAdapter,
+            acpBridge,
+            onError: (stage, err) => {
+                bridgeErrors.push({
+                    stage,
+                    message: err instanceof Error ? err.message : String(err),
+                });
+            },
+        });
+        chatBridgeRef = chatBridge;
+
+        const alice: ChatParticipant = {
+            engine: TELEGRAM_ENGINE,
+            userId: "1001",
+            username: "alice",
+            displayName: "Alice",
+            isBot: false,
+        };
+        await chatBridge.processEvent({
+            kind: "room_message",
+            room: { engine: TELEGRAM_ENGINE, roomId: "-100555", title: "Ops Room", roomType: "supergroup" },
+            sender: alice,
+            messageId: "50",
+            threadId: null,
+            topicTitle: null,
+            replyToMessageId: null,
+            dateSec: 1_700_000_300,
+            rawText: "@plurnkbot generate chart and DM me",
+            isMention: true,
+            isReplyToBot: false,
+            isCommand: false,
+            promptText: "generate chart and DM me",
+        });
+        await waitFor(() => agentConn !== null, "ACP session established");
+        const conn = agentConn!;
+
+        // 3a. Live ACP text + single PNG attachment -> single combined sendMedia("photo") with caption & deduplicated trailing image chunk
+        await conn.client.notify(methods.client.session.update, {
+            sessionId: "1#chat",
+            update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "1/1/2",
+                content: { type: "text", text: "Here is the plot:" },
+                _meta: {
+                    plurnk: {
+                        id: 101,
+                        coordinate: "1/1/2",
+                        op: "send",
+                        originMessageId: "50",
+                        attachments: [
+                            {
+                                uri: "plurnk:///messages/chat/1/101/0/plot.png",
+                                url: `${origin}/acp/1/entries?target=plurnk%3A%2F%2F%2Fmessages%2Fchat%2F1%2F101%2F0%2Fplot.png`,
+                                name: "plot.png",
+                                mimeType: "image/png",
+                            },
+                        ],
+                    },
+                },
+            },
+        });
+        // Second chunk for the same coordinate (content: resource_link) MUST be deduplicated!
+        await conn.client.notify(methods.client.session.update, {
+            sessionId: "1#chat",
+            update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "1/1/2",
+                content: {
+                    type: "resource_link",
+                    name: "plot.png",
+                    uri: `${origin}/acp/1/entries?target=plurnk%3A%2F%2F%2Fmessages%2Fchat%2F1%2F101%2F0%2Fplot.png`,
+                    mimeType: "image/png",
+                },
+                _meta: { plurnk: { id: 101, coordinate: "1/1/2", op: "send" } },
+            },
+        });
+        await waitFor(() => sentMediaCalls.length === 1, "combined text+photo reply delivered");
+        assert.equal(sentMediaCalls[0]!.chatId, "-100555");
+        assert.equal(sentMediaCalls[0]!.options.kind, "photo");
+        assert.equal(sentMediaCalls[0]!.options.caption, "Here is the plot:");
+        assert.equal(sentMediaCalls[0]!.options.replyToMessageId, "50");
+
+        // 3b. Live ACP attachment-only chunk (emittedTextChunk === false, content.type === "resource_link"!)
+        await conn.client.notify(methods.client.session.update, {
+            sessionId: "1#chat",
+            update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "1/1/3",
+                content: {
+                    type: "resource_link",
+                    name: "report.pdf",
+                    uri: `${origin}/acp/1/entries?target=plurnk%3A%2F%2F%2Fmessages%2Fchat%2F1%2F102%2F0%2Freport.pdf`,
+                    mimeType: "application/pdf",
+                },
+                _meta: {
+                    plurnk: {
+                        id: 102,
+                        coordinate: "1/1/3",
+                        op: "done",
+                        originMessageId: "50",
+                        attachments: [
+                            {
+                                uri: "plurnk:///messages/chat/1/102/0/report.pdf",
+                                url: `${origin}/acp/1/entries?target=plurnk%3A%2F%2F%2Fmessages%2Fchat%2F1%2F102%2F0%2Freport.pdf`,
+                                name: "report.pdf",
+                                mimeType: "application/pdf",
+                            },
+                        ],
+                    },
+                },
+            },
+        });
+        await waitFor(() => sentMediaCalls.length === 2, "attachment-only PDF reply delivered");
+        assert.equal(sentMediaCalls[1]!.chatId, "-100555");
+        assert.equal(sentMediaCalls[1]!.options.kind, "document");
+        assert.equal(sentMediaCalls[1]!.options.caption, undefined);
+
+        // 3c. Oversized attachment (> maxMediaBytes=2048) degrades cleanly to bracketed note
+        await conn.client.notify(methods.client.session.update, {
+            sessionId: "1#chat",
+            update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "1/1/4",
+                content: {
+                    type: "resource_link",
+                    name: "big.bin",
+                    uri: `${origin}/acp/1/entries?target=plurnk%3A%2F%2F%2Fmessages%2Fchat%2F1%2F103%2F0%2Fbig.bin`,
+                },
+                _meta: {
+                    plurnk: {
+                        id: 103,
+                        coordinate: "1/1/4",
+                        op: "done",
+                        attachments: [
+                            {
+                                uri: "plurnk:///messages/chat/1/103/0/big.bin",
+                                url: `${origin}/acp/1/entries?target=plurnk%3A%2F%2F%2Fmessages%2Fchat%2F1%2F103%2F0%2Fbig.bin`,
+                                name: "big.bin",
+                            },
+                        ],
+                    },
+                },
+            },
+        });
+        await waitFor(
+            () => sentMessages.some((m) => m.chatId === "-100555" && m.text.includes("[Attachment omitted: big.bin")),
+            "oversized attachment degradation note",
+        );
+
+        // 3d. Seam B: Proactive send({ target: "acp://1001" }) -> delivers to owner DM ("1001");
+        //             Proactive send({ target: "acp://2002" }) -> REFUSED (zero cross-user DM spoofing!)
+        await conn.client.notify(methods.client.session.update, {
+            sessionId: "1#chat",
+            update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "1/1/5",
+                content: { type: "text", text: "Private owner digest!" },
+                _meta: {
+                    plurnk: {
+                        id: 104,
+                        coordinate: "1/1/5",
+                        op: "send",
+                        target: "acp://1001",
+                        origin: "_plurnk",
+                    },
+                },
+            },
+        });
+        await conn.client.notify(methods.client.session.update, {
+            sessionId: "1#chat",
+            update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "1/1/6",
+                content: { type: "text", text: "Unsolicited spoofed DM to Bob!" },
+                _meta: {
+                    plurnk: {
+                        id: 105,
+                        coordinate: "1/1/6",
+                        op: "send",
+                        target: "acp://2002",
+                    },
+                },
+            },
+        });
+        await waitFor(
+            () => sentMessages.some((m) => m.chatId === "1001" && m.text.includes("Private owner digest!")),
+            "owner proactive acp://1001 DM delivery",
+        );
+        await waitFor(
+            () => bridgeErrors.some((e) => e.stage === "proactive-actor-refused"),
+            "non-owner acp://2002 DM refusal",
+        );
+        assert.equal(
+            sentMessages.some((m) => m.chatId === "2002"),
+            false,
+            "must never send 1:1 DM to non-owner actor",
+        );
+
+        // 3e. Cold /notifications Watch session/replied parity:
+        //     - attachment-only cold reply (excerpt === "")
+        //     - short/bodyless hasData: true cold reply -> fetches entry.read channels.json
+        //     - cold proactive target: "acp://1001" DM
+        const broadcastSse = (id: number, event: string, data: unknown): void => {
+            const frame = `id: ep-aoe:${id}\nevent: ${event}\ndata: ${JSON.stringify({
+                id,
+                event,
+                timestamp: Date.now(),
+                workspaceId: 1,
+                sessionId: 1,
+                data,
+            })}\n\n`;
+            for (const c of sseClients) {
+                c.write(frame);
+            }
+        };
+        broadcastSse(2, "session/replied", {
+            workspaceId: 1,
+            sessionId: 1,
+            workspaceName: "plurnkbot_ops",
+            sessionName: "chat",
+            loopId: 2,
+            loopSeq: 2,
+            op: "done",
+            uri: "log:///2/1/1/done",
+            reply: {
+                id: 201,
+                coordinate: "2/1/1",
+                completion: 200,
+                at: Date.now(),
+                excerpt: "",
+                continued: false,
+            },
+            attachments: [
+                {
+                    uri: "plurnk:///messages/chat/2/201/0/cold.png",
+                    name: "cold.png",
+                    mimeType: "image/png",
+                    contentHash: "sha256:abc",
+                },
+            ],
+        });
+        broadcastSse(3, "session/replied", {
+            workspaceId: 1,
+            sessionId: 1,
+            workspaceName: "plurnkbot_ops",
+            sessionName: "chat",
+            loopId: 2,
+            loopSeq: 2,
+            op: "done",
+            uri: "log:///2/1/2/done",
+            reply: {
+                id: 202,
+                coordinate: "2/1/2",
+                completion: 200,
+                at: Date.now(),
+                excerpt: "",
+                continued: false,
+            },
+            hasData: true,
+        });
+        broadcastSse(4, "session/replied", {
+            workspaceId: 1,
+            sessionId: 1,
+            workspaceName: "plurnkbot_ops",
+            sessionName: "chat",
+            loopId: 2,
+            loopSeq: 2,
+            op: "send",
+            origin: "_plurnk",
+            target: "acp://1001",
+            uri: "log:///2/1/3/send",
+            reply: {
+                id: 203,
+                coordinate: "2/1/3",
+                completion: 200,
+                at: Date.now(),
+                excerpt: "Scheduled Watch reminder!",
+                continued: false,
+            },
+        });
+
+        await waitFor(() => sentMediaCalls.length === 3, "cold Watch attachment-only photo delivered");
+        assert.equal(sentMediaCalls[2]!.chatId, "-100555");
+        assert.equal(sentMediaCalls[2]!.options.kind, "photo");
+
+        await waitFor(
+            () => sentMessages.some((m) => m.chatId === "-100555" && m.text.includes('"coldStructured": true')),
+            "cold Watch hasData structured JSON reply delivered",
+        );
+        await waitFor(
+            () => sentMessages.some((m) => m.chatId === "1001" && m.text.includes("Scheduled Watch reminder!")),
+            "cold Watch _plurnk scheduled acp://1001 DM delivered",
+        );
+
+        // 3f. Causal targetActor on elicitation/create (#695)
+        const elicPromise = conn.client
+            .request(methods.client.elicitation.create, {
+                scope: "session",
+                sessionId: "1#chat",
+                mode: "form",
+                message: "Pick branch:",
+                requestedSchema: {
+                    type: "object",
+                    required: ["branch"],
+                    properties: {
+                        branch: { type: "string", enum: ["main", "rc"] },
+                    },
+                },
+                _meta: {
+                    plurnk: {
+                        interaction: {
+                            interactionId: 91,
+                            sessionId: 1,
+                            loopId: 1,
+                            turnId: 1,
+                            recipient: "acp://1001",
+                            originMessageId: "50",
+                            targetActor: { id: "1001", handle: "alice", name: "Alice" },
+                            request: {
+                                toolName: "question",
+                                mode: "form",
+                                message: "Pick branch:",
+                                requestedSchema: {
+                                    type: "object",
+                                    required: ["branch"],
+                                    properties: { branch: { type: "string", enum: ["main", "rc"] } },
+                                },
+                            },
+                        },
+                    },
+                },
+            })
+            .catch(() => ({ action: "cancel" }));
+        await waitFor(() => capturedElicitations.length === 1, "elicitation with targetActor captured");
+        assert.deepEqual(capturedElicitations[0]!.targetActor, {
+            id: "1001",
+            handle: "alice",
+            name: "Alice",
+        });
+        assert.equal(capturedElicitations[0]!.replyToMessageId, "50");
+        capturedElicitations[0]!.cancel();
+        await elicPromise;
     });
 });

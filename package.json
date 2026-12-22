@@ -63,21 +63,22 @@
         "prepublishOnly": "npm test && npm run deps:drift"
     },
     "dependencies": {
-        "@agentclientprotocol/sdk": "^2.15.0",
-        "@modelcontextprotocol/server": "2.5.0",
-        "@plurnk/plurnk-acp": "^13.0.0",
-        "@plurnk/plurnk-contracts": "^13.0.0",
-        "@plurnk/plurnk-meta": "^13.0.0",
+        "@agentclientprotocol/sdk": "^2.16.0",
+        "@modelcontextprotocol/server": "2.6.0",
+        "@plurnk/plurnk-acp": "^14.1.0",
+        "@plurnk/plurnk-client-kit": "^14.1.0",
+        "@plurnk/plurnk-contracts": "^14.1.0",
+        "@plurnk/plurnk-meta": "^14.1.0",
         "@possumtech/sqlrite": "^7.0.0"
     },
     "devDependencies": {
         "@eslint/js": "^10.0.1",
-        "@plurnk/plurnk-service": "^13.0.0",
+        "@plurnk/plurnk-service": "^14.1.0",
         "@plurnk/plurnk-spec-check": "^0.3.0",
         "@types/node": "^26.6.12",
         "eslint": "^10.17.0",
-        "globals": "^17.15.0",
-        "typescript": "^7.0.2"
+        "globals": "^17.15.1",
+        "typescript": "^7.1.2"
     },
     "allowScripts": {
         "exifreader@4.58.0": false,

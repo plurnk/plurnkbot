@@ -16,6 +16,7 @@ import {
     type ChatDefaultPermissions,
     type ChatInviteLink,
     type ChatInviteLinkOptions,
+    type ChatMediaUpload,
     type ChatMemberDetails,
     type ChatMemberStatus,
     type ChatPollResult,
@@ -2326,10 +2327,6 @@ export default class TelegramClient implements TelegramTransport {
     }
 
     async sendMedia(chatId: string, options: ChatSendMediaOptions): Promise<string | null> {
-        const mediaRef = options.media.trim();
-        if (mediaRef.length === 0) {
-            throw new HttpError(400, "invalid-params", "Bad Request", "media reference is required.");
-        }
         const methodMap = {
             photo: { method: "sendPhoto", field: "photo" },
             document: { method: "sendDocument", field: "document" },
@@ -2338,31 +2335,192 @@ export default class TelegramClient implements TelegramTransport {
         } as const;
         const spec = methodMap[options.kind];
         const threadId =
-            options.threadId !== undefined ? this.#requirePositiveNumericId(options.threadId, "threadId") : null;
+            options.threadId !== undefined
+                ? this.#requirePositiveNumericId(options.threadId, "threadId")
+                : null;
         const replyId =
             options.replyToMessageId !== undefined
                 ? this.#requirePositiveNumericId(options.replyToMessageId, "replyToMessageId")
                 : null;
-        const body: Record<string, unknown> = {
-            chat_id: chatId,
-            [spec.field]: mediaRef,
-            ...(threadId !== null ? { message_thread_id: threadId } : {}),
-            ...(replyId !== null
-                ? { reply_parameters: { message_id: replyId, allow_sending_without_reply: true } }
-                : {}),
-        };
-        if (options.caption !== undefined && options.caption.trim().length > 0) {
-            const format = options.format ?? "markdown";
-            if (format === "markdown") {
-                body.caption = markdownToTelegramHtml(options.caption).slice(0, 1024);
-                body.parse_mode = "HTML";
-            } else {
-                body.caption = options.caption.slice(0, 1024);
+        const rawCaption =
+            options.caption !== undefined && options.caption.trim().length > 0
+                ? options.caption
+                : null;
+        const format = options.format ?? "markdown";
+
+        if (typeof options.media === "string") {
+            const mediaRef = options.media.trim();
+            if (mediaRef.length === 0) {
+                throw new HttpError(
+                    400,
+                    "invalid-params",
+                    "Bad Request",
+                    "media reference is required.",
+                );
             }
+            const baseBody: Record<string, unknown> = {
+                chat_id: chatId,
+                [spec.field]: mediaRef,
+                ...(threadId !== null ? { message_thread_id: threadId } : {}),
+                ...(replyId !== null
+                    ? {
+                          reply_parameters: {
+                              message_id: replyId,
+                              allow_sending_without_reply: true,
+                          },
+                      }
+                    : {}),
+            };
+            if (rawCaption !== null && format === "markdown") {
+                const attempt = await this.#postRaw<{ readonly message_id?: unknown }>(
+                    spec.method,
+                    {
+                        ...baseBody,
+                        caption: fitMarkdownForTelegramHtml(rawCaption, 1024).html,
+                        parse_mode: "HTML",
+                    },
+                );
+                if (attempt.ok) {
+                    return typeof attempt.result === "object" &&
+                        attempt.result !== null &&
+                        isSafeInt(attempt.result.message_id)
+                        ? String(attempt.result.message_id)
+                        : null;
+                }
+                if (isEntityParseError(attempt.status, attempt.description)) {
+                    const plainSent = await this.#callApi<{ readonly message_id?: unknown }>(
+                        spec.method,
+                        {
+                            ...baseBody,
+                            caption: rawCaption.slice(0, 1024),
+                        },
+                    );
+                    return typeof plainSent === "object" &&
+                        plainSent !== null &&
+                        isSafeInt(plainSent.message_id)
+                        ? String(plainSent.message_id)
+                        : null;
+                }
+                throw new Error(
+                    `Telegram Bot API ${spec.method} failed (HTTP ${attempt.status}): ${attempt.description}`,
+                );
+            }
+            const sent = await this.#callApi<{ readonly message_id?: unknown }>(spec.method, {
+                ...baseBody,
+                ...(rawCaption !== null ? { caption: rawCaption.slice(0, 1024) } : {}),
+            });
+            return typeof sent === "object" && sent !== null && isSafeInt(sent.message_id)
+                ? String(sent.message_id)
+                : null;
         }
-        const sent = await this.#callApi<{ readonly message_id?: unknown }>(spec.method, body);
-        return typeof sent === "object" && sent !== null && isSafeInt(sent.message_id)
-            ? String(sent.message_id)
+
+        const upload: ChatMediaUpload = options.media;
+        if (!(upload.bytes instanceof Uint8Array) || upload.bytes.byteLength === 0) {
+            throw new HttpError(
+                400,
+                "invalid-params",
+                "Bad Request",
+                "media upload bytes must be a non-empty Uint8Array.",
+            );
+        }
+        const cleanedName = upload.fileName
+            .replace(/[\u0000-\u001f\u007f/\\]+/gu, "_")
+            .trim()
+            .slice(0, 180);
+        const cleanMime =
+            typeof upload.mimeType === "string" && stripMimetypeParameters(upload.mimeType).length > 0
+                ? stripMimetypeParameters(upload.mimeType)
+                : "application/octet-stream";
+        const defaultExt = extensionForMimetype(cleanMime);
+        const safeFileName =
+            cleanedName.length > 0
+                ? cleanedName
+                : defaultExt !== undefined
+                  ? `attachment${defaultExt}`
+                  : "attachment";
+
+        const sendMultipart = async (
+            captionValue: string | null,
+            htmlMode: boolean,
+        ) => {
+            const form = new FormData();
+            form.set("chat_id", chatId);
+            if (threadId !== null) {
+                form.set("message_thread_id", String(threadId));
+            }
+            if (replyId !== null) {
+                form.set(
+                    "reply_parameters",
+                    JSON.stringify({
+                        message_id: replyId,
+                        allow_sending_without_reply: true,
+                    }),
+                );
+            }
+            if (captionValue !== null) {
+                form.set("caption", captionValue);
+                if (htmlMode) {
+                    form.set("parse_mode", "HTML");
+                }
+            }
+            const copy = new Uint8Array(upload.bytes.byteLength);
+            copy.set(upload.bytes);
+            form.set(spec.field, new Blob([copy], { type: cleanMime }), safeFileName);
+            const encoded = new Response(form);
+            const contentType =
+                encoded.headers.get("content-type") ?? "application/octet-stream";
+            const bodyBytes = new Uint8Array(await encoded.arrayBuffer());
+            return await this.#postPayload<{ readonly message_id?: unknown }>(
+                spec.method,
+                chatId,
+                contentType,
+                bodyBytes,
+            );
+        };
+
+        if (rawCaption !== null && format === "markdown") {
+            const attempt = await sendMultipart(
+                fitMarkdownForTelegramHtml(rawCaption, 1024).html,
+                true,
+            );
+            if (attempt.ok) {
+                return typeof attempt.result === "object" &&
+                    attempt.result !== null &&
+                    isSafeInt(attempt.result.message_id)
+                    ? String(attempt.result.message_id)
+                    : null;
+            }
+            if (isEntityParseError(attempt.status, attempt.description)) {
+                const retry = await sendMultipart(rawCaption.slice(0, 1024), false);
+                if (!retry.ok) {
+                    throw new Error(
+                        `Telegram Bot API ${spec.method} failed (HTTP ${retry.status}): ${retry.description}`,
+                    );
+                }
+                return typeof retry.result === "object" &&
+                    retry.result !== null &&
+                    isSafeInt(retry.result.message_id)
+                    ? String(retry.result.message_id)
+                    : null;
+            }
+            throw new Error(
+                `Telegram Bot API ${spec.method} failed (HTTP ${attempt.status}): ${attempt.description}`,
+            );
+        }
+
+        const outcome = await sendMultipart(
+            rawCaption !== null ? rawCaption.slice(0, 1024) : null,
+            false,
+        );
+        if (!outcome.ok) {
+            throw new Error(
+                `Telegram Bot API ${spec.method} failed (HTTP ${outcome.status}): ${outcome.description}`,
+            );
+        }
+        return typeof outcome.result === "object" &&
+            outcome.result !== null &&
+            isSafeInt(outcome.result.message_id)
+            ? String(outcome.result.message_id)
             : null;
     }
 
@@ -3325,7 +3483,6 @@ export default class TelegramClient implements TelegramTransport {
         | { readonly ok: true; readonly result: T }
         | { readonly ok: false; readonly status: number; readonly description: string }
     > {
-        const endpoint = `${this.#apiOrigin}/bot${this.#botToken}/${method}`;
         const rawChatId = body.chat_id;
         const chatId =
             typeof rawChatId === "string"
@@ -3333,6 +3490,28 @@ export default class TelegramClient implements TelegramTransport {
                 : typeof rawChatId === "number" && Number.isFinite(rawChatId)
                   ? String(rawChatId)
                   : null;
+        return await this.#postPayload<T>(
+            method,
+            chatId,
+            "application/json; charset=utf-8",
+            JSON.stringify(body),
+            signal,
+            priorityOverride,
+        );
+    }
+
+    async #postPayload<T>(
+        method: string,
+        chatId: string | null,
+        contentType: string,
+        serializedBody: string | Uint8Array,
+        signal?: AbortSignal,
+        priorityOverride?: TelegramPriority,
+    ): Promise<
+        | { readonly ok: true; readonly result: T }
+        | { readonly ok: false; readonly status: number; readonly description: string }
+    > {
+        const endpoint = `${this.#apiOrigin}/bot${this.#botToken}/${method}`;
         const globalPaced = GLOBAL_PACED_TELEGRAM_METHODS.has(method);
         const chatPaced = CHAT_PACED_TELEGRAM_METHODS.has(method);
         const priority: TelegramPriority =
@@ -3342,6 +3521,10 @@ export default class TelegramClient implements TelegramTransport {
                 : P2_TELEGRAM_METHODS.has(method)
                   ? "p2"
                   : "p1");
+        const fetchBody: NonNullable<Parameters<typeof globalThis.fetch>[1]>["body"] =
+            typeof serializedBody === "string"
+                ? serializedBody
+                : (serializedBody as Uint8Array<ArrayBuffer>);
 
         for (let attempt = 0; attempt < 2; attempt += 1) {
             if (globalPaced) {
@@ -3361,9 +3544,9 @@ export default class TelegramClient implements TelegramTransport {
                     method: "POST",
                     headers: {
                         Accept: "application/json",
-                        "Content-Type": "application/json; charset=utf-8",
+                        "Content-Type": contentType,
                     },
-                    body: JSON.stringify(body),
+                    body: fetchBody,
                     ...(signal !== undefined ? { signal } : {}),
                 });
             } catch (error) {

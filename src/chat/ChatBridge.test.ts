@@ -7,9 +7,9 @@ import { describe, it } from "node:test";
 import {
     buildNotificationsUrl,
     parseSseByteStream,
-    Validator,
     type SseFrame,
-} from "@plurnk/plurnk-contracts";
+} from "@plurnk/plurnk-client-kit";
+import { Validator } from "@plurnk/plurnk-contracts";
 import TelegramAdapter, { TELEGRAM_ENGINE } from "../adapters/telegram/TelegramAdapter.ts";
 import TelegramClient, {
     chunkTelegramMessage,

@@ -6,7 +6,14 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { describe, it } from "node:test";
-import { PlurnkAcpBridge, Plurnkbot, readConfig, type DiagnosticEvent } from "../../src/index.ts";
+import { PlurnkAcpClient } from "@plurnk/plurnk-acp/client";
+import {
+    PlurnkAcpBridge,
+    Plurnkbot,
+    readConfig,
+    type DiagnosticEvent,
+    type McpToolInvocationContext,
+} from "../../src/index.ts";
 import {
     bootRealPlurnkService,
     flattenChatMessages,
@@ -56,6 +63,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
 
         const svcPort = await getFreePort();
         const diagnostics: DiagnosticEvent[] = [];
+        const mcpInvocations: McpToolInvocationContext[] = [];
         const config = readConfig({
             ...process.env,
             PLURNK_URL: `http://127.0.0.1:${svcPort}`,
@@ -84,6 +92,9 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
             config,
             onDiagnostic: (ev) => {
                 diagnostics.push(ev);
+            },
+            onMcpToolInvoked: (ctx) => {
+                mcpInvocations.push(ctx);
             },
         });
         const started = await bot.start();
@@ -430,6 +441,13 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
             "DM proposal card collapse edit",
         );
         assert.equal(bot.chatBridge.hasPendingInteraction("1001"), false);
+        const roomInfoCall = mcpInvocations.find((c) => c.toolName === "room_info");
+        assert.ok(roomInfoCall !== undefined, "expected room_info MCP invocation telemetry");
+        assert.deepEqual(
+            roomInfoCall.plurnkActors,
+            [{ id: "1001", handle: "alice", name: "Alice" }],
+            "real plurnk-service v14.1 must stamp unforgeable params._meta.plurnkActors on outbound MCP tools/call",
+        );
 
         // ------------------------------------------------------------------
         // Scenario 3: Real owner-DM plurnk.question -> real ACP elicitation/create
@@ -1136,6 +1154,381 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
                 `llm.requests.length = ${llm.requests.length}`,
                 `diagnostics = ${JSON.stringify(diagnostics, null, 2)}`,
                 `sentMessages = ${JSON.stringify(fakeTg.sentMessages, null, 2)}`,
+                `svc.stdout = ${svc.getStdout()}`,
+                `svc.stderr = ${svc.getStderr()}`,
+            ].join("\n");
+            if (err instanceof Error) {
+                err.message = `${err.message}\n${detail}`;
+            }
+            throw err;
+        }
+    });
+
+    it("{§plurnkbot-chat-bridge} {§plurnkbot-runner} delivers native reply attachments, SCIM acp://<id> owner DMs, and refuses cross-user DMs with PLURNKBOT_MCP_ENABLED=0", async (t) => {
+        const fakeTg = await startFakeTelegramServer({
+            botToken: "555666:e2e-zero-mcp-aoe-token",
+            botHandle: "plurnkbot",
+            botId: 999001,
+            canReadAllGroupMessages: true,
+        });
+        t.after(() => fakeTg.close());
+
+        const scriptedTurns: Array<(req: { index: number; text: string }) => ScriptedTurnOutput> = [];
+        let unexpectedTurnContext = "";
+        const llm = await startScriptedOpenAiServer((req) => {
+            const next = scriptedTurns.shift();
+            if (!next) {
+                unexpectedTurnContext = flattenChatMessages(req.messages);
+                return {
+                    toolCalls: [
+                        {
+                            server: "plurnk",
+                            tool: "done",
+                            arguments: { text: "Unexpected extra LLM turn." },
+                        },
+                    ],
+                };
+            }
+            return next({ index: req.index, text: flattenChatMessages(req.messages) });
+        });
+        t.after(() => llm.close());
+
+        const svcPort = await getFreePort();
+        const diagnostics: DiagnosticEvent[] = [];
+        const config = readConfig({
+            ...process.env,
+            PLURNK_URL: `http://127.0.0.1:${svcPort}`,
+            PLURNK_PUBLIC_URL: "",
+            PLURNKBOT_OWNER_TGIDS: "1001",
+            PLURNKBOT_BOT_HANDLE: "",
+            PLURNKBOT_TELEGRAM_API_ORIGIN: fakeTg.origin,
+            PLURNKBOT_TRANSPORT: "polling",
+            PLURNKBOT_POLL_TIMEOUT_SEC: "1",
+            PLURNKBOT_MCP_ENABLED: "0",
+            PLURNKBOT_GROUP_PROPOSALS: "review",
+            PLURNKBOT_TYPING_INITIAL_DELAY_MS: "0",
+            PLURNKBOT_WAKE_DEBOUNCE_MS: "20",
+            PLURNKBOT_STREAM_BATCH_MS: "0",
+            PLURNKBOT_DB_PATH: ":memory:",
+            PLURNKBOT_STOP_TIMEOUT_MS: "5000",
+            TELEGRAM_BOT_TOKEN: fakeTg.botToken,
+        });
+
+        const bot = new Plurnkbot({
+            config,
+            onDiagnostic: (ev) => {
+                diagnostics.push(ev);
+            },
+        });
+        const started = await bot.start();
+        t.after(() => bot.stop());
+        assert.equal(started.httpUrl, null, "PLURNKBOT_MCP_ENABLED=0 polling must open zero TCP ports");
+        assert.equal(started.mcpUrl, null);
+
+        const svc = await bootRealPlurnkService({
+            port: svcPort,
+            env: {
+                OPENAI_BASE_URL: llm.baseUrl,
+                OPENAI_API_KEY: "scripted-e2e-key",
+                PLURNK_MODEL_e2e: `openai/${llm.modelId}`,
+                PLURNK_PROVIDERS_EFFORT_E2E: "off",
+                PLURNK_MODEL: "e2e",
+                PLURNK_SERVICE_PROPOSALS: "accept",
+            },
+        });
+        t.after(() => svc.stop());
+
+        try {
+            const groupChatId = -100444555;
+            const alice = { id: 1001, is_bot: false, first_name: "Alice", username: "alice" };
+            const bob = { id: 2002, is_bot: false, first_name: "Bob", username: "bob" };
+            const groupChat = { id: groupChatId, type: "supergroup", title: "AOE Zero MCP" };
+            fakeTg.roles.set(`${groupChatId}:1001`, "creator");
+            fakeTg.roles.set(`${groupChatId}:2002`, "member");
+            fakeTg.files.set("photo-aoe-1", { filePath: "photos/aoe-chart.png", bytes: TINY_PNG });
+
+            // Link group room
+            fakeTg.pushUpdate({
+                my_chat_member: {
+                    chat: groupChat,
+                    from: alice,
+                    date: 1_764_550_000,
+                    old_chat_member: {
+                        status: "left",
+                        user: { id: fakeTg.botId, is_bot: true, first_name: "Plurnkbot", username: "plurnkbot" },
+                    },
+                    new_chat_member: {
+                        status: "member",
+                        user: { id: fakeTg.botId, is_bot: true, first_name: "Plurnkbot", username: "plurnkbot" },
+                    },
+                },
+            });
+            await waitFor(
+                () => fakeTg.sentMessages.some((m) => m.chatId === String(groupChatId)),
+                "AOE group join disclosure",
+            );
+
+            // 1. Bob wakes in group first so SCIM acp://2002 is registered in workspace actor directory
+            scriptedTurns.push(() => ({
+                toolCalls: [
+                    {
+                        server: "plurnk",
+                        tool: "done",
+                        arguments: { text: "Hi Bob!" },
+                    },
+                ],
+            }));
+            fakeTg.pushUpdate({
+                message: {
+                    message_id: 201,
+                    from: bob,
+                    chat: groupChat,
+                    date: 1_764_550_010,
+                    text: "@plurnkbot checking in",
+                    entities: [{ type: "mention", offset: 0, length: 10 }],
+                },
+            });
+            await waitFor(
+                () =>
+                    fakeTg.sentMessages.some(
+                        (m) =>
+                            m.chatId === String(groupChatId) &&
+                            m.replyToMessageId === 201 &&
+                            m.text.includes("Hi Bob!"),
+                    ),
+                "Bob group reply threaded to 201",
+            );
+
+            // 2. Alice wakes with a photo -> model inspects acp://*, creates session://chat/report.txt,
+            //    sends proactive acp://1001 owner DM with attachment, attempts acp://2002 cross-user DM (refused!),
+            //    and finishes with native reply photo attachment in group room — all with PLURNKBOT_MCP_ENABLED=0!
+            let stagedPhotoUri = "";
+            let actorsCatalogText = "";
+            const reportContent = "AOE v14.1 release checklist: all green.\n";
+
+            scriptedTurns.push(
+                ({ text }) => {
+                    const uriMatch = /<(session:\/\/chat\/attachments\/[^>\s]+)>/u.exec(text);
+                    assert.ok(uriMatch !== null, `expected staged photo URI in Turn 0 context, got:\n${text}`);
+                    stagedPhotoUri = uriMatch[1]!;
+                    return {
+                        toolCalls: [
+                            {
+                                server: "plurnk",
+                                tool: "find",
+                                arguments: { path: "acp://*" },
+                            },
+                            {
+                                server: "plurnk",
+                                tool: "edit",
+                                arguments: {
+                                    path: "session://chat/report.txt",
+                                    range: "0,0",
+                                    text: reportContent,
+                                },
+                            },
+                        ],
+                    };
+                },
+                ({ text }) => {
+                    actorsCatalogText = text;
+                    return {
+                        toolCalls: [
+                            {
+                                server: "plurnk",
+                                tool: "send",
+                                arguments: {
+                                    target: "acp://1001",
+                                    text: "Private **owner** packet",
+                                    attachments: ["session://chat/report.txt"],
+                                },
+                            },
+                            {
+                                server: "plurnk",
+                                tool: "send",
+                                arguments: {
+                                    target: "acp://2002",
+                                    text: "Spoofed cross-user DM to Bob",
+                                },
+                            },
+                            {
+                                server: "plurnk",
+                                tool: "done",
+                                arguments: {
+                                    text: "Published **chart** to room",
+                                    attachments: [stagedPhotoUri],
+                                },
+                            },
+                        ],
+                    };
+                },
+            );
+
+            fakeTg.pushUpdate({
+                message: {
+                    message_id: 202,
+                    from: alice,
+                    chat: groupChat,
+                    date: 1_764_550_020,
+                    caption: "@plurnkbot share chart and send me the packet",
+                    caption_entities: [{ type: "mention", offset: 0, length: 10 }],
+                    photo: [
+                        {
+                            file_id: "photo-aoe-1",
+                            file_unique_id: "u-aoe-1",
+                            width: 1,
+                            height: 1,
+                            file_size: TINY_PNG.byteLength,
+                        },
+                    ],
+                },
+            });
+
+            // Wait for owner DM document upload (sendDocument) + group photo upload (sendPhoto)
+            await waitFor(
+                () => {
+                    if (unexpectedTurnContext.length > 0) {
+                        throw new Error(`Unexpected extra LLM turn:\n${unexpectedTurnContext.slice(-2500)}`);
+                    }
+                    return (
+                        fakeTg.sentMedia.some((m) => m.chatId === "1001" && m.method === "sendDocument") &&
+                        fakeTg.sentMedia.some((m) => m.chatId === String(groupChatId) && m.method === "sendPhoto")
+                    );
+                },
+                "owner acp://1001 DM attachment and group native reply photo",
+            );
+            await waitFor(
+                () => diagnostics.some((d) => d.event === "telegram.proactive-actor-refused"),
+                "non-owner acp://2002 proactive DM refusal diagnostic",
+            );
+
+            assert.ok(
+                actorsCatalogText.includes("acp://1001") && actorsCatalogText.includes("acp://2002"),
+                `expected durable SCIM acp://1001 and acp://2002 in find(acp://*) catalog, got:\n${actorsCatalogText}`,
+            );
+
+            const ownerDmDoc = fakeTg.sentMedia.find(
+                (m) => m.chatId === "1001" && m.method === "sendDocument",
+            )!;
+            assert.equal(ownerDmDoc.isMultipart, true);
+            assert.equal(ownerDmDoc.parseMode, "HTML");
+            assert.equal(ownerDmDoc.caption, "Private <b>owner</b> packet");
+            assert.equal(ownerDmDoc.fileName, "report.txt");
+            assert.equal(ownerDmDoc.bytes?.toString("utf8"), reportContent);
+
+            const groupPhoto = fakeTg.sentMedia.find(
+                (m) => m.chatId === String(groupChatId) && m.method === "sendPhoto",
+            )!;
+            assert.equal(groupPhoto.isMultipart, true);
+            assert.equal(groupPhoto.parseMode, "HTML");
+            assert.equal(groupPhoto.caption, "Published <b>chart</b> to room");
+            assert.equal(groupPhoto.replyToMessageId, 202);
+            assert.deepEqual(groupPhoto.bytes, TINY_PNG);
+
+            // Confirm zero messages or media ever leaked to non-owner Bob's 1:1 DM ("2002")
+            assert.equal(
+                fakeTg.sentMessages.some((m) => m.chatId === "2002") ||
+                    fakeTg.sentMedia.some((m) => m.chatId === "2002"),
+                false,
+                "cross-user proactive acp://2002 DM must never be delivered",
+            );
+
+            // 3. Attachment-only reply (text omitted -> emittedTextChunk === false on live ACP!)
+            const mediaCountBeforeAttachmentOnly = fakeTg.sentMedia.length;
+            scriptedTurns.push(() => ({
+                toolCalls: [
+                    {
+                        server: "plurnk",
+                        tool: "done",
+                        arguments: {
+                            attachments: ["session://chat/report.txt"],
+                        },
+                    },
+                ],
+            }));
+            fakeTg.pushUpdate({
+                message: {
+                    message_id: 203,
+                    from: alice,
+                    chat: groupChat,
+                    date: 1_764_550_030,
+                    text: "@plurnkbot send just the file",
+                    entities: [{ type: "mention", offset: 0, length: 10 }],
+                },
+            });
+            await waitFor(
+                () =>
+                    fakeTg.sentMedia
+                        .slice(mediaCountBeforeAttachmentOnly)
+                        .some(
+                            (m) =>
+                                m.chatId === String(groupChatId) &&
+                                m.method === "sendDocument" &&
+                                m.replyToMessageId === 203,
+                        ),
+                "attachment-only done({ attachments }) delivery",
+            );
+            const attachmentOnlyMedia = fakeTg.sentMedia
+                .slice(mediaCountBeforeAttachmentOnly)
+                .find((m) => m.chatId === String(groupChatId) && m.replyToMessageId === 203)!;
+            assert.equal(attachmentOnlyMedia.caption, null);
+            assert.equal(attachmentOnlyMedia.bytes?.toString("utf8"), reportContent);
+
+            // 4. Cold /notifications Watch zero-token _plurnk schedule.run on an unresumed session (#cron)
+            //    sending send({ target: "acp://1001" }) -> delivers to owner DM with zero LLM turns & zero MCP ports!
+            const llmCountBeforeSchedule = llm.requests.length;
+            const schedClient = new PlurnkAcpClient({
+                url: svc.origin,
+                transport: "http",
+                passive: true,
+                replayOnReconnect: "none",
+            });
+            t.after(() => schedClient.close());
+            await schedClient.connect();
+            await schedClient.schedule.add({
+                workspace: "plurnkbot_aoe_zero_mcp",
+                alias: "owner-digest",
+                target: "session://cron",
+                run: [
+                    {
+                        server: "plurnk",
+                        tool: "send",
+                        arguments: {
+                            target: "acp://1001",
+                            text: "Cold zero-token scheduled ping!",
+                        },
+                    },
+                ],
+            });
+            await schedClient.schedule.run({
+                workspace: "plurnkbot_aoe_zero_mcp",
+                alias: "owner-digest",
+            });
+            await waitFor(
+                () =>
+                    fakeTg.sentMessages.some(
+                        (m) =>
+                            m.chatId === "1001" &&
+                            m.text.includes("Cold zero-token scheduled ping!"),
+                    ),
+                "cold Watch _plurnk scheduled acp://1001 DM delivery",
+            );
+            assert.equal(
+                llm.requests.length,
+                llmCountBeforeSchedule,
+                "scheduled _plurnk run step must deliver over Watch with zero LLM turns",
+            );
+        } catch (err) {
+            const detail = [
+                `--- ZERO-MCP AOE E2E FAILURE DIAGNOSTICS ---`,
+                `llm.requests.length = ${llm.requests.length}`,
+                `diagnostics = ${JSON.stringify(diagnostics, null, 2)}`,
+                `sentMessages = ${JSON.stringify(fakeTg.sentMessages, null, 2)}`,
+                `sentMedia = ${JSON.stringify(
+                    fakeTg.sentMedia.map((m) => ({ ...m, bytesLen: m.bytes?.byteLength ?? null, bytes: undefined })),
+                    null,
+                    2,
+                )}`,
                 `svc.stdout = ${svc.getStdout()}`,
                 `svc.stderr = ${svc.getStderr()}`,
             ].join("\n");
