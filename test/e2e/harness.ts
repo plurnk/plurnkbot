@@ -274,13 +274,17 @@ export function flattenChatMessages(messages: readonly RecordedChatMessage[]): s
     return parts.join("\n");
 }
 
-function readRequestBody(req: IncomingMessage): Promise<string> {
+function readRequestBodyBuffer(req: IncomingMessage): Promise<Buffer> {
     return new Promise((resolveBody, rejectBody) => {
         const chunks: Buffer[] = [];
         req.on("data", (chunk: Buffer) => chunks.push(chunk));
-        req.on("end", () => resolveBody(Buffer.concat(chunks).toString("utf8")));
+        req.on("end", () => resolveBody(Buffer.concat(chunks)));
         req.on("error", rejectBody);
     });
+}
+
+async function readRequestBody(req: IncomingMessage): Promise<string> {
+    return (await readRequestBodyBuffer(req)).toString("utf8");
 }
 
 export async function startScriptedOpenAiServer(
@@ -457,12 +461,28 @@ export interface FakeTelegramCallbackAnswer {
     readonly showAlert: boolean;
 }
 
+export interface FakeTelegramMedia {
+    readonly messageId: number;
+    readonly method: "sendPhoto" | "sendDocument" | "sendAudio" | "sendVideo";
+    readonly chatId: string;
+    readonly threadId: number | null;
+    readonly replyToMessageId: number | null;
+    readonly caption: string | null;
+    readonly parseMode: string | null;
+    readonly isMultipart: boolean;
+    readonly mediaRef: string | null;
+    readonly fileName: string | null;
+    readonly mimeType: string | null;
+    readonly bytes: Buffer | null;
+}
+
 export interface FakeTelegramServer {
     readonly origin: string;
     readonly botToken: string;
     readonly botHandle: string;
     readonly botId: number;
     readonly sentMessages: FakeTelegramMessage[];
+    readonly sentMedia: FakeTelegramMedia[];
     readonly editedMessages: FakeTelegramEdit[];
     readonly inlineAnswers: FakeTelegramInlineAnswer[];
     readonly reactions: FakeTelegramReaction[];
@@ -498,6 +518,7 @@ export async function startFakeTelegramServer(
     let nextMessageId = 1000;
     let nextUpdateId = 1;
     const sentMessages: FakeTelegramMessage[] = [];
+    const sentMedia: FakeTelegramMedia[] = [];
     const editedMessages: FakeTelegramEdit[] = [];
     const inlineAnswers: FakeTelegramInlineAnswer[] = [];
     const reactions: FakeTelegramReaction[] = [];
@@ -555,7 +576,123 @@ export async function startFakeTelegramServer(
                 return;
             }
             const method = url.pathname.slice(apiPrefix.length);
-            const rawBody = req.method === "POST" ? await readRequestBody(req) : "";
+            const contentType = String(req.headers["content-type"] ?? "");
+            const rawBuffer = req.method === "POST" ? await readRequestBodyBuffer(req) : Buffer.alloc(0);
+
+            if (
+                method === "sendPhoto" ||
+                method === "sendDocument" ||
+                method === "sendAudio" ||
+                method === "sendVideo"
+            ) {
+                const fieldMap = {
+                    sendPhoto: "photo",
+                    sendDocument: "document",
+                    sendAudio: "audio",
+                    sendVideo: "video",
+                } as const;
+                const mediaField = fieldMap[method];
+                const messageId = nextMessageId++;
+
+                if (contentType.toLowerCase().includes("multipart/form-data")) {
+                    const formReq = new Request("http://127.0.0.1/", {
+                        method: "POST",
+                        headers: { "content-type": contentType },
+                        body: new Uint8Array(rawBuffer),
+                    });
+                    const form = await formReq.formData();
+                    const chatId = String(form.get("chat_id") ?? "");
+                    const rawThread = form.get("message_thread_id");
+                    const threadId =
+                        typeof rawThread === "string" && /^\d+$/u.test(rawThread)
+                            ? Number(rawThread)
+                            : null;
+                    const rawReplyParams = form.get("reply_parameters");
+                    let replyTo: number | null = null;
+                    if (typeof rawReplyParams === "string" && rawReplyParams.trim().length > 0) {
+                        const parsedReply = JSON.parse(rawReplyParams) as { message_id?: unknown };
+                        if (typeof parsedReply.message_id === "number") {
+                            replyTo = parsedReply.message_id;
+                        }
+                    }
+                    const rawCaption = form.get("caption");
+                    const rawParseMode = form.get("parse_mode");
+                    const uploaded = form.get(mediaField);
+                    let fileName: string | null = null;
+                    let mimeType: string | null = null;
+                    let bytes: Buffer | null = null;
+                    let mediaRef: string | null = null;
+                    if (uploaded instanceof File) {
+                        fileName = uploaded.name;
+                        mimeType = uploaded.type || null;
+                        bytes = Buffer.from(await uploaded.arrayBuffer());
+                    } else if (typeof uploaded === "string") {
+                        mediaRef = uploaded;
+                    }
+                    sentMedia.push({
+                        messageId,
+                        method,
+                        chatId,
+                        threadId,
+                        replyToMessageId: replyTo,
+                        caption: typeof rawCaption === "string" ? rawCaption : null,
+                        parseMode: typeof rawParseMode === "string" ? rawParseMode : null,
+                        isMultipart: true,
+                        mediaRef,
+                        fileName,
+                        mimeType,
+                        bytes,
+                    });
+                    sendOk(res, {
+                        message_id: messageId,
+                        date: Math.floor(Date.now() / 1000),
+                        chat: {
+                            id: Number(chatId),
+                            type: Number(chatId) < 0 ? "supergroup" : "private",
+                        },
+                        ...(typeof rawCaption === "string" ? { caption: rawCaption } : {}),
+                    });
+                    return;
+                }
+
+                const jsonBody =
+                    rawBuffer.byteLength > 0
+                        ? (JSON.parse(rawBuffer.toString("utf8")) as Record<string, unknown>)
+                        : {};
+                const replyParams = jsonBody.reply_parameters as { message_id?: number } | undefined;
+                sentMedia.push({
+                    messageId,
+                    method,
+                    chatId: String(jsonBody.chat_id ?? ""),
+                    threadId:
+                        typeof jsonBody.message_thread_id === "number"
+                            ? jsonBody.message_thread_id
+                            : null,
+                    replyToMessageId:
+                        typeof replyParams?.message_id === "number" ? replyParams.message_id : null,
+                    caption: typeof jsonBody.caption === "string" ? jsonBody.caption : null,
+                    parseMode: typeof jsonBody.parse_mode === "string" ? jsonBody.parse_mode : null,
+                    isMultipart: false,
+                    mediaRef:
+                        typeof jsonBody[mediaField] === "string"
+                            ? (jsonBody[mediaField] as string)
+                            : null,
+                    fileName: null,
+                    mimeType: null,
+                    bytes: null,
+                });
+                sendOk(res, {
+                    message_id: messageId,
+                    date: Math.floor(Date.now() / 1000),
+                    chat: {
+                        id: Number(jsonBody.chat_id),
+                        type: Number(jsonBody.chat_id) < 0 ? "supergroup" : "private",
+                    },
+                });
+                return;
+            }
+
+            const rawBody = rawBuffer.toString("utf8");
             const body =
                 rawBody.trim().length > 0 ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
 
@@ -815,6 +952,7 @@ export async function startFakeTelegramServer(
         botHandle,
         botId,
         sentMessages,
+        sentMedia,
         editedMessages,
         inlineAnswers,
         reactions,

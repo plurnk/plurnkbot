@@ -1,7 +1,7 @@
 // {§plurnkbot-chat-bridge} {§plurnkbot-backend-seam}
 // Engine-neutral ACP v2 + /notifications Watch bridge built directly on @plurnk/plurnk-acp/client
-// (PlurnkAcpClient + GateControllers) and @plurnk/plurnk-contracts (NotificationsClient + WatchState
-// + parseElicitationSchema + projectSessionStatus).
+// (PlurnkAcpClient + GateControllers), @plurnk/plurnk-client-kit (NotificationsClient + WatchState
+// + parseElicitationSchema + projectSessionStatus), and @plurnk/plurnk-contracts.
 import { randomBytes } from "node:crypto";
 import {
     methods,
@@ -17,29 +17,34 @@ import {
     type AcpSessionReferenceBinding,
 } from "@plurnk/plurnk-acp/client";
 import {
-    isRecord,
     NotificationsClient,
     parseElicitationSchema,
-    Problems,
     projectSessionStatus,
-    Validator,
     watchSessionKey,
+    type NotificationsConnectionState,
+    type SessionPhase,
+} from "@plurnk/plurnk-client-kit";
+import {
+    buildMessageAttachmentResourceUri,
+    isRecord,
+    parseExteriorActor,
+    Problems,
+    stripMimetypeParameters,
+    Validator,
     type DaemonNotification,
     type DaemonNotificationEvent,
     type JsonSchema,
-    type NotificationsConnectionState,
     type PassiveStreamResult,
     type ProblemDetails,
     type ServiceHibernatingNotification,
     type ServiceStorageStatus,
-    type SessionPhase,
     type SessionRepliedNotification,
     type StorageBreakdown,
     type StorageChangedNotification,
 } from "@plurnk/plurnk-contracts";
 import { createUnixSocketFetch } from "@plurnk/plurnk-contracts/port";
 import { PACKAGE_VERSION } from "../Version.ts";
-import { isTextMediaMimeType } from "./ChatAdapter.ts";
+import { DEFAULT_MAX_MEDIA_BYTES, isTextMediaMimeType } from "./ChatAdapter.ts";
 
 export type {
     AcpSessionReferenceBinding,
@@ -185,6 +190,13 @@ export interface RefreshWorkspaceMcpRequest extends PlurnkTargetCoords {
     readonly alias: string;
 }
 
+export interface ReplyAttachment {
+    readonly uri: string;
+    readonly name: string;
+    readonly mimeType: string;
+    readonly bytes: Uint8Array;
+}
+
 export interface AgentReplyEvent {
     readonly ownerId: string;
     readonly workspaceId: string;
@@ -192,6 +204,9 @@ export interface AgentReplyEvent {
     readonly sessionName: string;
     readonly text: string;
     readonly data?: unknown;
+    readonly attachments?: readonly ReplyAttachment[];
+    readonly targetActorId?: string;
+    readonly origin?: "model" | "_plurnk";
     readonly op: "send" | "done" | "fail";
     readonly replyToMessageId?: string;
 }
@@ -230,6 +245,7 @@ export type AgentElicitationRequest =
           readonly valueType: "string" | "boolean";
           readonly choices?: readonly ElicitationChoiceOption[];
           readonly replyToMessageId?: string;
+          readonly targetActor?: ExteriorActorPayload;
           readonly signal: AbortSignal;
           accept(content: Readonly<Record<string, ElicitationContentValue>>): boolean;
           decline(): boolean;
@@ -245,6 +261,7 @@ export type AgentElicitationRequest =
           readonly message: string;
           readonly url: string;
           readonly replyToMessageId?: string;
+          readonly targetActor?: ExteriorActorPayload;
           readonly signal: AbortSignal;
           accept(): boolean;
           decline(): boolean;
@@ -316,6 +333,7 @@ export interface PlurnkAcpBridgeOptions {
     readonly onHibernating?: (event: ServiceHibernatingEvent) => Promise<void> | void;
     readonly onError?: (ownerId: string, stage: string, error: unknown) => void;
     readonly fetchImpl?: typeof globalThis.fetch;
+    readonly maxMediaBytes?: number;
     readonly initialReconnectMs?: number;
     readonly maxReconnectMs?: number;
 }
@@ -336,6 +354,103 @@ function isSafeHttpsUrl(rawUrl: string): boolean {
     } catch {
         return false;
     }
+}
+
+export function extractDirectAcpActorId(rawTarget: unknown): string | undefined {
+    if (typeof rawTarget !== "string") {
+        return undefined;
+    }
+    const trimmed = rawTarget.trim();
+    if (!trimmed.toLowerCase().startsWith("acp://")) {
+        return undefined;
+    }
+    const parsed = parseExteriorActor(trimmed);
+    return parsed !== null && parsed.scheme === "acp" ? parsed.id : undefined;
+}
+
+interface RawAttachmentDescriptor {
+    readonly uri: string;
+    readonly name: string;
+    readonly mimeType?: string;
+}
+
+function attachmentBasenameFromUri(uri: string, index: number): string {
+    const stripped = uri.split(/[?#]/u, 1)[0] ?? "";
+    const slashIdx = stripped.lastIndexOf("/");
+    const tail = slashIdx >= 0 ? stripped.slice(slashIdx + 1) : stripped;
+    if (tail.length === 0) return `attachment-${index}`;
+    try {
+        const decoded = decodeURIComponent(tail).trim();
+        return decoded.length > 0 ? decoded : `attachment-${index}`;
+    } catch {
+        return tail;
+    }
+}
+
+function normalizeRawAttachmentDescriptors(
+    rawList: unknown,
+    fallback?: {
+        readonly sessionName: string;
+        readonly loopId: number;
+        readonly entryId: number;
+    },
+): readonly RawAttachmentDescriptor[] {
+    if (!Array.isArray(rawList) || rawList.length === 0) {
+        return [];
+    }
+    const out: RawAttachmentDescriptor[] = [];
+    for (const [index, candidate] of rawList.entries()) {
+        if (!isRecord(candidate)) continue;
+        const explicitName =
+            typeof candidate.name === "string" && candidate.name.trim().length > 0
+                ? candidate.name.trim()
+                : undefined;
+        const directUri =
+            typeof candidate.uri === "string" && candidate.uri.trim().length > 0
+                ? candidate.uri.trim()
+                : undefined;
+        const fallbackUri =
+            fallback !== undefined
+                ? buildMessageAttachmentResourceUri(
+                      fallback.sessionName,
+                      fallback.loopId,
+                      fallback.entryId,
+                      index,
+                      explicitName ?? `attachment-${index}`,
+                  )
+                : typeof candidate.target === "string" && candidate.target.trim().length > 0
+                  ? candidate.target.trim()
+                  : undefined;
+        const uri = directUri ?? fallbackUri;
+        if (uri === undefined) continue;
+        const name = explicitName ?? attachmentBasenameFromUri(uri, index);
+        const rawMime =
+            typeof candidate.mimeType === "string" && candidate.mimeType.trim().length > 0
+                ? stripMimetypeParameters(candidate.mimeType)
+                : typeof candidate.mediaType === "string" && candidate.mediaType.trim().length > 0
+                  ? stripMimetypeParameters(candidate.mediaType)
+                  : "";
+        out.push({
+            uri,
+            name,
+            ...(rawMime.length > 0 ? { mimeType: rawMime } : {}),
+        });
+    }
+    return out;
+}
+
+function extractElicitationTargetActor(
+    gate: ElicitationGateController,
+): ExteriorActorPayload | undefined {
+    const raw = gate.targetActor ?? gate.interaction?.targetActor;
+    if (raw === undefined || raw.id.trim().length === 0) {
+        return undefined;
+    }
+    return {
+        id: raw.id.trim(),
+        ...(raw.handle.trim().length > 0 ? { handle: raw.handle.trim() } : {}),
+        ...(raw.name !== undefined && raw.name.trim().length > 0 ? { name: raw.name.trim() } : {}),
+    };
 }
 
 export function extractPlurnkProblem(
@@ -479,6 +594,7 @@ class ServiceConnection {
     readonly #onStorageChanged: PlurnkAcpBridgeOptions["onStorageChanged"];
     readonly #onHibernating: PlurnkAcpBridgeOptions["onHibernating"];
     readonly #onError: PlurnkAcpBridgeOptions["onError"];
+    readonly #maxMediaBytes: number;
     readonly #notifications: NotificationsClient;
     readonly #client: PlurnkAcpClient;
     readonly #passiveClient: PlurnkAcpClient;
@@ -489,6 +605,7 @@ class ServiceConnection {
     readonly #deliveredReplyIds = new Set<number>();
     readonly #deliveredReplyCoords = new Set<string>();
     readonly #inFlightReplyIds = new Set<number>();
+    readonly #inFlightReplyCoords = new Set<string>();
     readonly #connectWaiters = new Set<() => void>();
 
     #lastIssuedToken: string | null = null;
@@ -516,6 +633,7 @@ class ServiceConnection {
         this.#onStorageChanged = options.onStorageChanged;
         this.#onHibernating = options.onHibernating;
         this.#onError = options.onError;
+        this.#maxMediaBytes = options.maxMediaBytes ?? DEFAULT_MAX_MEDIA_BYTES;
 
         const readAuthToken =
             this.#getAuthToken !== undefined
@@ -974,6 +1092,7 @@ class ServiceConnection {
         this.#deliveredReplyIds.clear();
         this.#deliveredReplyCoords.clear();
         this.#inFlightReplyIds.clear();
+        this.#inFlightReplyCoords.clear();
     }
 
     async #ensureSession(
@@ -1249,6 +1368,7 @@ class ServiceConnection {
             typeof gate.request.message === "string" && gate.request.message.trim().length > 0
                 ? gate.request.message.trim()
                 : "Input requested";
+        const targetActor = extractElicitationTargetActor(gate);
 
         let elicitation: AgentElicitationRequest;
         if (gate.request.mode === "url") {
@@ -1269,6 +1389,7 @@ class ServiceConnection {
                 ...(gate.originMessageId !== undefined
                     ? { replyToMessageId: gate.originMessageId }
                     : {}),
+                ...(targetActor !== undefined ? { targetActor } : {}),
                 signal: abortController.signal,
                 accept: () => gate.accept(),
                 decline: () => gate.decline(),
@@ -1296,6 +1417,7 @@ class ServiceConnection {
                 ...(gate.originMessageId !== undefined
                     ? { replyToMessageId: gate.originMessageId }
                     : {}),
+                ...(targetActor !== undefined ? { targetActor } : {}),
                 signal: abortController.signal,
                 accept: (content) => gate.accept({ ...content }),
                 decline: () => gate.decline(),
@@ -1385,17 +1507,14 @@ class ServiceConnection {
                 replied.reply.coordinate.length > 0
                     ? `${replied.workspaceName}#${replied.sessionName}:${replied.reply.coordinate}`
                     : null;
-            if (
-                this.#hasDeliveredReply(replied.reply.id, coordKey) ||
-                this.#inFlightReplyIds.has(replied.reply.id)
-            ) {
+            if (this.#isReplyHandledOrInFlight(replied.reply.id, coordKey)) {
                 return;
             }
-            this.#inFlightReplyIds.add(replied.reply.id);
+            this.#beginReplyInFlight(replied.reply.id, coordKey);
             try {
                 let text = replied.reply.excerpt;
                 let structuredData: { readonly value: unknown } | null = null;
-                if (replied.reply.continued && wsId !== null) {
+                if ((replied.reply.continued || replied.hasData === true) && wsId !== null) {
                     const full = await this.#readFullReply(wsId, replied);
                     if (full !== null) {
                         text = full.text;
@@ -1404,12 +1523,42 @@ class ServiceConnection {
                         }
                     }
                 }
-                if (structuredData === null && text.trim().length === 0) return;
+                const descriptors = normalizeRawAttachmentDescriptors(replied.attachments, {
+                    sessionName: replied.sessionName,
+                    loopId: replied.loopId,
+                    entryId: replied.reply.id,
+                });
+                const downloaded =
+                    descriptors.length > 0
+                        ? await this.#downloadReplyAttachments(
+                              wsId ?? replied.workspaceName,
+                              replied.sessionName,
+                              descriptors,
+                          )
+                        : { attachments: [], notes: [] };
+                const combinedText =
+                    downloaded.notes.length > 0
+                        ? [text.trim(), ...downloaded.notes].filter((s) => s.length > 0).join("\n")
+                        : text;
+                if (
+                    structuredData === null &&
+                    combinedText.trim().length === 0 &&
+                    downloaded.attachments.length === 0
+                ) {
+                    return;
+                }
                 if (this.#hasDeliveredReply(replied.reply.id, coordKey)) return;
                 this.#rememberDeliveredReply(replied.reply.id, coordKey);
 
+                const targetActorId = extractDirectAcpActorId(replied.target);
+                const origin =
+                    replied.origin === "model" || replied.origin === "_plurnk"
+                        ? replied.origin
+                        : undefined;
                 const replyToMessageId =
-                    replied.originMessageId ?? replied.repliedToMessageIds?.[0];
+                    targetActorId === undefined
+                        ? (replied.originMessageId ?? replied.repliedToMessageIds?.[0])
+                        : undefined;
                 try {
                     await this.#onReply({
                         ownerId: this.#ownerId,
@@ -1417,10 +1566,17 @@ class ServiceConnection {
                         ...(wsId !== null ? { daemonWorkspaceId: wsId } : {}),
                         sessionName: replied.sessionName,
                         text:
-                            text.trim().length > 0
-                                ? text
-                                : JSON.stringify(structuredData?.value, null, 2),
+                            combinedText.trim().length > 0
+                                ? combinedText
+                                : structuredData !== null
+                                  ? JSON.stringify(structuredData.value, null, 2)
+                                  : "",
                         ...(structuredData !== null ? { data: structuredData.value } : {}),
+                        ...(downloaded.attachments.length > 0
+                            ? { attachments: downloaded.attachments }
+                            : {}),
+                        ...(targetActorId !== undefined ? { targetActorId } : {}),
+                        ...(origin !== undefined ? { origin } : {}),
                         op: replied.op,
                         ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
                     });
@@ -1428,7 +1584,7 @@ class ServiceConnection {
                     this.#onError?.(this.#ownerId, "reply-delivery", error);
                 }
             } finally {
-                this.#inFlightReplyIds.delete(replied.reply.id);
+                this.#endReplyInFlight(replied.reply.id, coordKey);
             }
             return;
         }
@@ -1549,16 +1705,68 @@ class ServiceConnection {
         }
     }
 
+    async #downloadReplyAttachments(
+        workspace: string | number,
+        sessionName: string,
+        descriptors: readonly RawAttachmentDescriptor[],
+    ): Promise<{
+        readonly attachments: readonly ReplyAttachment[];
+        readonly notes: readonly string[];
+    }> {
+        const attachments: ReplyAttachment[] = [];
+        const notes: string[] = [];
+        for (const desc of descriptors) {
+            try {
+                const res = await this.#passiveClient.readEntry({
+                    workspace,
+                    sessionId: sessionName,
+                    target: desc.uri,
+                });
+                if (res.status !== 200) {
+                    notes.push(`[Attachment unavailable: ${desc.name}]`);
+                    continue;
+                }
+                if (res.bytes.byteLength === 0) {
+                    notes.push(`[Attachment empty: ${desc.name}]`);
+                    continue;
+                }
+                if (res.bytes.byteLength > this.#maxMediaBytes) {
+                    const sizeKb = Math.max(1, Math.round(res.bytes.byteLength / 1024));
+                    const limitKb = Math.max(1, Math.round(this.#maxMediaBytes / 1024));
+                    notes.push(
+                        `[Attachment omitted: ${desc.name} (${sizeKb}KB) — exceeds ${limitKb}KB limit]`,
+                    );
+                    this.#onError?.(
+                        this.#ownerId,
+                        "reply-attachment",
+                        new Error(
+                            `Reply attachment '${desc.name}' (${res.bytes.byteLength} bytes) exceeds limit (${this.#maxMediaBytes} bytes).`,
+                        ),
+                    );
+                    continue;
+                }
+                const headerMime = stripMimetypeParameters(res.contentType);
+                const resolvedMime =
+                    headerMime.length > 0 && headerMime !== "application/octet-stream"
+                        ? headerMime
+                        : (desc.mimeType ?? (headerMime || "application/octet-stream"));
+                attachments.push({
+                    uri: desc.uri,
+                    name: desc.name,
+                    mimeType: resolvedMime,
+                    bytes: res.bytes,
+                });
+            } catch (error) {
+                this.#onError?.(this.#ownerId, "reply-attachment", error);
+                notes.push(`[Attachment unavailable: ${desc.name}]`);
+            }
+        }
+        return { attachments, notes };
+    }
+
     async #handleSessionUpdate(params: UpdateSessionNotification): Promise<void> {
         const update = params.update;
         if (update.sessionUpdate !== "agent_message_chunk") {
-            return;
-        }
-        if (
-            !isRecord(update.content) ||
-            update.content.type !== "text" ||
-            typeof update.content.text !== "string"
-        ) {
             return;
         }
         const plurnkMeta =
@@ -1566,23 +1774,13 @@ class ServiceConnection {
         if (plurnkMeta !== null && plurnkMeta.state === "proposed") {
             return;
         }
-        const structuredData =
-            plurnkMeta !== null &&
-            Object.hasOwn(plurnkMeta, "data") &&
-            plurnkMeta.data !== undefined
-                ? { value: plurnkMeta.data }
-                : null;
-        const rawText = update.content.text;
-        if (structuredData === null && rawText.trim().length === 0) {
-            return;
-        }
-        const text =
-            rawText.trim().length > 0 ? rawText : JSON.stringify(structuredData?.value, null, 2);
-        const op: "send" | "done" | "fail" =
-            plurnkMeta?.op === "send" || plurnkMeta?.op === "fail" ? plurnkMeta.op : "done";
-
-        const resolved = await this.#resolveSessionFromAcpId(params.sessionId);
-        if (resolved === null) {
+        const isTextContent =
+            isRecord(update.content) &&
+            update.content.type === "text" &&
+            typeof update.content.text === "string";
+        const descriptors =
+            plurnkMeta !== null ? normalizeRawAttachmentDescriptors(plurnkMeta.attachments) : [];
+        if (!isTextContent && descriptors.length === 0) {
             return;
         }
         const entryId =
@@ -1591,6 +1789,30 @@ class ServiceConnection {
             Number.isSafeInteger(plurnkMeta.id)
                 ? plurnkMeta.id
                 : null;
+        if (
+            entryId !== null &&
+            (this.#deliveredReplyIds.has(entryId) || this.#inFlightReplyIds.has(entryId))
+        ) {
+            return;
+        }
+
+        const structuredData =
+            plurnkMeta !== null &&
+            Object.hasOwn(plurnkMeta, "data") &&
+            plurnkMeta.data !== undefined
+                ? { value: plurnkMeta.data }
+                : null;
+        const rawText = isTextContent ? (update.content as { readonly text: string }).text : "";
+        if (structuredData === null && rawText.trim().length === 0 && descriptors.length === 0) {
+            return;
+        }
+        const op: "send" | "done" | "fail" =
+            plurnkMeta?.op === "send" || plurnkMeta?.op === "fail" ? plurnkMeta.op : "done";
+
+        const resolved = await this.#resolveSessionFromAcpId(params.sessionId);
+        if (resolved === null) {
+            return;
+        }
         const coordinate =
             plurnkMeta !== null &&
             typeof plurnkMeta.coordinate === "string" &&
@@ -1603,40 +1825,141 @@ class ServiceConnection {
             coordinate !== null
                 ? `${resolved.workspaceName}#${resolved.sessionName}:${coordinate}`
                 : null;
-        if (this.#hasDeliveredReply(entryId, coordKey)) {
+        if (this.#isReplyHandledOrInFlight(entryId, coordKey)) {
             return;
         }
-        this.#rememberDeliveredReply(entryId, coordKey);
-
-        let replyToMessageId: string | undefined;
-        if (plurnkMeta !== null) {
-            if (typeof plurnkMeta.originMessageId === "string" && plurnkMeta.originMessageId.length > 0) {
-                replyToMessageId = plurnkMeta.originMessageId;
-            } else if (
-                Array.isArray(plurnkMeta.repliedToMessageIds) &&
-                typeof plurnkMeta.repliedToMessageIds[0] === "string" &&
-                plurnkMeta.repliedToMessageIds[0].length > 0
-            ) {
-                replyToMessageId = plurnkMeta.repliedToMessageIds[0];
-            } else if (typeof plurnkMeta.inReplyTo === "string" && plurnkMeta.inReplyTo.length > 0) {
-                replyToMessageId = plurnkMeta.inReplyTo;
-            }
-        } else if (typeof update.messageId === "string" && update.messageId.length > 0) {
-            replyToMessageId = update.messageId;
-        }
-
+        this.#beginReplyInFlight(entryId, coordKey);
         try {
-            await this.#onReply({
-                ownerId: this.#ownerId,
-                workspaceId: resolved.workspaceName,
-                sessionName: resolved.sessionName,
-                text,
-                ...(structuredData !== null ? { data: structuredData.value } : {}),
-                op,
-                ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
-            });
-        } catch (error) {
-            this.#onError?.(this.#ownerId, "reply-delivery", error);
+            const wsTarget =
+                plurnkMeta !== null &&
+                typeof plurnkMeta.workspaceId === "number" &&
+                Number.isSafeInteger(plurnkMeta.workspaceId)
+                    ? plurnkMeta.workspaceId
+                    : resolved.workspaceName;
+            const downloaded =
+                descriptors.length > 0
+                    ? await this.#downloadReplyAttachments(
+                          wsTarget,
+                          resolved.sessionName,
+                          descriptors,
+                      )
+                    : { attachments: [], notes: [] };
+            const combinedText =
+                downloaded.notes.length > 0
+                    ? [rawText.trim(), ...downloaded.notes].filter((s) => s.length > 0).join("\n")
+                    : rawText;
+            if (
+                structuredData === null &&
+                combinedText.trim().length === 0 &&
+                downloaded.attachments.length === 0
+            ) {
+                return;
+            }
+            if (this.#hasDeliveredReply(entryId, coordKey)) {
+                return;
+            }
+            this.#rememberDeliveredReply(entryId, coordKey);
+
+            const receiptRepliedTo =
+                plurnkMeta !== null &&
+                isRecord(plurnkMeta.receipt) &&
+                Array.isArray(plurnkMeta.receipt.repliedTo)
+                    ? plurnkMeta.receipt.repliedTo
+                    : null;
+            const targetActorId =
+                extractDirectAcpActorId(plurnkMeta?.target) ??
+                extractDirectAcpActorId(plurnkMeta?.address) ??
+                (op === "send" && receiptRepliedTo !== null && receiptRepliedTo.length === 1
+                    ? extractDirectAcpActorId(receiptRepliedTo[0])
+                    : undefined);
+            const origin =
+                plurnkMeta?.origin === "model" || plurnkMeta?.origin === "_plurnk"
+                    ? plurnkMeta.origin
+                    : undefined;
+
+            let replyToMessageId: string | undefined;
+            if (targetActorId === undefined) {
+                if (plurnkMeta !== null) {
+                    if (
+                        typeof plurnkMeta.originMessageId === "string" &&
+                        plurnkMeta.originMessageId.length > 0
+                    ) {
+                        replyToMessageId = plurnkMeta.originMessageId;
+                    } else if (
+                        Array.isArray(plurnkMeta.repliedToMessageIds) &&
+                        typeof plurnkMeta.repliedToMessageIds[0] === "string" &&
+                        plurnkMeta.repliedToMessageIds[0].length > 0
+                    ) {
+                        replyToMessageId = plurnkMeta.repliedToMessageIds[0];
+                    } else if (
+                        typeof plurnkMeta.inReplyTo === "string" &&
+                        plurnkMeta.inReplyTo.length > 0
+                    ) {
+                        replyToMessageId = plurnkMeta.inReplyTo;
+                    }
+                } else if (typeof update.messageId === "string" && update.messageId.length > 0) {
+                    replyToMessageId = update.messageId;
+                }
+            }
+
+            const text =
+                combinedText.trim().length > 0
+                    ? combinedText
+                    : structuredData !== null
+                      ? JSON.stringify(structuredData.value, null, 2)
+                      : "";
+
+            try {
+                await this.#onReply({
+                    ownerId: this.#ownerId,
+                    workspaceId: resolved.workspaceName,
+                    sessionName: resolved.sessionName,
+                    text,
+                    ...(structuredData !== null ? { data: structuredData.value } : {}),
+                    ...(downloaded.attachments.length > 0
+                        ? { attachments: downloaded.attachments }
+                        : {}),
+                    ...(targetActorId !== undefined ? { targetActorId } : {}),
+                    ...(origin !== undefined ? { origin } : {}),
+                    op,
+                    ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
+                });
+            } catch (error) {
+                this.#onError?.(this.#ownerId, "reply-delivery", error);
+            }
+        } finally {
+            this.#endReplyInFlight(entryId, coordKey);
+        }
+    }
+
+    #isReplyHandledOrInFlight(replyId: number | null, coordKey: string | null): boolean {
+        if (this.#hasDeliveredReply(replyId, coordKey)) {
+            return true;
+        }
+        if (replyId !== null && this.#inFlightReplyIds.has(replyId)) {
+            return true;
+        }
+        if (coordKey !== null && this.#inFlightReplyCoords.has(coordKey)) {
+            return true;
+        }
+        return false;
+    }
+
+    #beginReplyInFlight(replyId: number | null, coordKey: string | null): void {
+        if (replyId !== null) {
+            this.#inFlightReplyIds.add(replyId);
+        }
+        if (coordKey !== null) {
+            this.#inFlightReplyCoords.add(coordKey);
+        }
+    }
+
+    #endReplyInFlight(replyId: number | null, coordKey: string | null): void {
+        if (replyId !== null) {
+            this.#inFlightReplyIds.delete(replyId);
+        }
+        if (coordKey !== null) {
+            this.#inFlightReplyCoords.delete(coordKey);
         }
     }
 

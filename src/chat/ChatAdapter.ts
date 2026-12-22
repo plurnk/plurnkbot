@@ -2,7 +2,11 @@
 // Engine-neutral chat adapter contract separating Plurnk bridge mechanics from
 // any specific messaging platform (Telegram, Discord, Slack, Matrix, Signal, etc.).
 
-import { isBinaryMimetype, stripMimetypeParameters } from "@plurnk/plurnk-contracts";
+import {
+    isBinaryMimetype,
+    mimetypeForExtension,
+    stripMimetypeParameters,
+} from "@plurnk/plurnk-contracts";
 
 export type ChatEngine = string;
 export type ChatMemberRole = "admin" | "member";
@@ -46,6 +50,36 @@ export function isSupportedMediaMimeType(mimeType: string): boolean {
 export function isTextMediaMimeType(mimeType: string): boolean {
     const clean = stripMimetypeParameters(mimeType);
     return clean.length > 0 && !isBinaryMimetype(clean);
+}
+
+export function classifyOutboundMediaKind(
+    mimeType?: string,
+    fileName?: string,
+    sizeBytes?: number,
+): "photo" | "document" | "audio" | "video" {
+    let clean = typeof mimeType === "string" ? stripMimetypeParameters(mimeType) : "";
+    if (
+        (clean.length === 0 || clean === "application/octet-stream") &&
+        typeof fileName === "string"
+    ) {
+        const dotIdx = fileName.lastIndexOf(".");
+        if (dotIdx >= 0) {
+            clean = mimetypeForExtension(fileName.slice(dotIdx)) ?? clean;
+        }
+    }
+    if (
+        (clean === "image/jpeg" || clean === "image/png" || clean === "image/webp") &&
+        (sizeBytes === undefined || sizeBytes <= DEFAULT_MAX_MEDIA_BYTES)
+    ) {
+        return "photo";
+    }
+    if (clean.startsWith("audio/")) {
+        return "audio";
+    }
+    if (clean.startsWith("video/")) {
+        return "video";
+    }
+    return "document";
 }
 
 export interface ChatParticipant {
@@ -151,9 +185,15 @@ export interface ChatStoppedPoll {
     readonly options: readonly { readonly text: string; readonly voterCount: number }[];
 }
 
+export interface ChatMediaUpload {
+    readonly bytes: Uint8Array;
+    readonly fileName: string;
+    readonly mimeType?: string;
+}
+
 export interface ChatSendMediaOptions {
     readonly kind: "photo" | "document" | "audio" | "video";
-    readonly media: string;
+    readonly media: string | ChatMediaUpload;
     readonly caption?: string;
     readonly format?: "plain" | "markdown";
     readonly threadId?: string;

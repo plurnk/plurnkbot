@@ -23,7 +23,10 @@ import PlurnkAcpBridge, { type AcpBridgePort } from "./chat/PlurnkAcpBridge.ts";
 import { SingleServiceBackend, type PlurnkBackend } from "./chat/PlurnkBackend.ts";
 import type { PlurnkbotConfig } from "./Config.ts";
 import HttpError from "./HttpError.ts";
-import PlurnkbotMcpServer, { MCP_ENDPOINT_PATH } from "./mcp/PlurnkbotMcpServer.ts";
+import PlurnkbotMcpServer, {
+    MCP_ENDPOINT_PATH,
+    type McpToolInvocationContext,
+} from "./mcp/PlurnkbotMcpServer.ts";
 
 export const DEFAULT_MINI_APP_MENU_BUTTON_TEXT = "Open Plurnk";
 
@@ -50,6 +53,7 @@ export interface PlurnkbotOptions {
     readonly acpBridge?: AcpBridgePort;
     readonly fetchImpl?: typeof globalThis.fetch;
     readonly onDiagnostic?: (event: DiagnosticEvent) => void;
+    readonly onMcpToolInvoked?: (context: McpToolInvocationContext) => void;
 }
 
 function writeProblem(res: ServerResponse, error: HttpError): void {
@@ -80,6 +84,7 @@ export default class Plurnkbot {
     readonly #providedAcpBridge: AcpBridgePort | undefined;
     readonly #fetchImpl: typeof globalThis.fetch | undefined;
     readonly #onDiagnostic: ((event: DiagnosticEvent) => void) | undefined;
+    readonly #onMcpToolInvoked: ((context: McpToolInvocationContext) => void) | undefined;
 
     #store: ChatStateStore | null = null;
     #ownsStore = false;
@@ -104,6 +109,7 @@ export default class Plurnkbot {
         this.#providedAcpBridge = options.acpBridge;
         this.#fetchImpl = options.fetchImpl;
         this.#onDiagnostic = options.onDiagnostic;
+        this.#onMcpToolInvoked = options.onMcpToolInvoked;
     }
 
     get httpUrl(): string | null {
@@ -203,6 +209,7 @@ export default class Plurnkbot {
                 this.#providedAcpBridge ??
                 new PlurnkAcpBridge({
                     ...(this.#fetchImpl !== undefined ? { fetchImpl: this.#fetchImpl } : {}),
+                    maxMediaBytes: this.#config.maxMediaBytes,
                     onReply: async (reply) => {
                         await this.#chatBridge?.deliverAcpReply(reply);
                     },
@@ -290,6 +297,9 @@ export default class Plurnkbot {
                             sessionName,
                         );
                     },
+                    ...(this.#onMcpToolInvoked !== undefined
+                        ? { onToolInvoked: this.#onMcpToolInvoked }
+                        : {}),
                 });
             }
 
