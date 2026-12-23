@@ -65,15 +65,15 @@
     "dependencies": {
         "@agentclientprotocol/sdk": "^2.16.0",
         "@modelcontextprotocol/server": "2.6.0",
-        "@plurnk/plurnk-acp": "^14.1.0",
-        "@plurnk/plurnk-client-kit": "^14.1.0",
-        "@plurnk/plurnk-contracts": "^14.1.0",
-        "@plurnk/plurnk-meta": "^14.1.0",
+        "@plurnk/plurnk-acp": "^14.2.0",
+        "@plurnk/plurnk-client-kit": "^14.2.0",
+        "@plurnk/plurnk-contracts": "^14.2.0",
+        "@plurnk/plurnk-meta": "^14.2.0",
         "@possumtech/sqlrite": "^7.0.0"
     },
     "devDependencies": {
         "@eslint/js": "^10.0.1",
-        "@plurnk/plurnk-service": "^14.1.0",
+        "@plurnk/plurnk-service": "^14.2.0",
         "@plurnk/plurnk-spec-check": "^0.3.0",
         "@types/node": "^26.6.12",
         "eslint": "^10.17.0",
