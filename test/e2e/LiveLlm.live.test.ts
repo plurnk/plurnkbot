@@ -139,8 +139,8 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Live real-LLM E2E suite", 
                     fakeTg.sentMessages.some(
                         (m) =>
                             m.chatId === String(groupChatId) &&
-                            m.text.includes("Hello, I'm @plurnkbot") &&
-                            m.text.includes("I will remember everything in here"),
+                            m.text.includes("@plurnkbot linked") &&
+                            m.text.includes("room messages are recorded"),
                     ),
                 "group join disclosure",
             );

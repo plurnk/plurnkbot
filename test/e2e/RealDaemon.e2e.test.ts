@@ -158,8 +158,8 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
                 fakeTg.sentMessages.some(
                     (m) =>
                         m.chatId === String(groupChatId) &&
-                        m.text.includes("Hello, I'm @plurnkbot") &&
-                        m.text.includes("I will remember everything in here"),
+                        m.text.includes("@plurnkbot linked") &&
+                        m.text.includes("room messages are recorded"),
                 ),
             "group join disclosure",
         );
@@ -279,9 +279,10 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
         // Wait briefly to confirm Watch session/replied does NOT double-deliver
         await new Promise((r) => setTimeout(r, 300));
 
-        assert.ok(
-            fakeTg.reactions.some((r) => r.chatId === String(groupChatId) && r.messageId === 12 && r.emoji === "👀"),
-            "must react with 👀 on group wake",
+        assert.equal(
+            fakeTg.reactions.filter((r) => r.chatId === String(groupChatId) && r.messageId === 12).length,
+            0,
+            "must not emit automatic 👀 reaction on group wake",
         );
         assert.ok(
             fakeTg.chatActions.some((a) => a.chatId === String(groupChatId) && a.action === "typing"),
@@ -370,18 +371,14 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
             "lazy MCP resource read must download Bob's photo on demand over HTTP",
         );
 
-        // Verify group received ONLY a neutral button-free placeholder (no Approve buttons in group!)
-        await waitFor(
-            () =>
-                fakeTg.sentMessages
-                    .slice(sentBeforeScenario2)
-                    .some((m) => m.chatId === String(groupChatId) && m.text.includes("Waiting for owner approval")),
-            "neutral group approval placeholder",
+        // Verify group remained uncluttered while approval routed to owner DM
+        assert.equal(
+            fakeTg.sentMessages
+                .slice(sentBeforeScenario2)
+                .filter((m) => m.chatId === String(groupChatId)).length,
+            0,
+            "group room must stay silent while owner reviews proposal in DM",
         );
-        const groupPlaceholder = fakeTg.sentMessages
-            .slice(sentBeforeScenario2)
-            .find((m) => m.chatId === String(groupChatId) && m.text.includes("Waiting for owner approval"))!;
-        assert.equal(groupPlaceholder.inlineKeyboard, null, "group placeholder must have zero buttons");
 
         const dmProposalCard = fakeTg.sentMessages
             .slice(sentBeforeScenario2)
@@ -661,7 +658,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
         assert.equal(groupInlineAnswer.results.length, 1);
         assert.equal(
             groupInlineAnswer.results[0]?.title,
-            "🐹 Quick inline answer (no group memory)",
+            "Ask Plurnk (no room context)",
         );
         assert.equal(
             llm.requests.length,
@@ -713,12 +710,14 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
         assert.ok(inlineFinalEdit !== undefined);
         assert.equal(inlineFinalEdit.parseMode, "HTML");
         assert.ok(
-            inlineFinalEdit.text.includes("<blockquote>🐹 Explain quicksort in one line</blockquote>"),
+            inlineFinalEdit.text.includes("<blockquote>Explain quicksort in one line</blockquote>"),
             `inline reply must preserve echoed prompt blockquote: ${inlineFinalEdit.text}`,
         );
-        assert.deepEqual(inlineFinalEdit.inlineKeyboard, [
-            [{ text: "🐹 web.example.test", url: "https://web.example.test" }],
-        ]);
+        assert.deepEqual(
+            inlineFinalEdit.inlineKeyboard,
+            [],
+            "non-truncated inline reply must clear pending button without permanent website button",
+        );
         assert.ok(
             inlinePacketSystemText.includes("4,096-character hard limit"),
             `real plurnk-service packet must include session://inline/AGENTS.md system-policy hint: ${inlinePacketSystemText.slice(0, 800)}`,
@@ -764,7 +763,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} Real-daemon E2E contract s
         assert.deepEqual(truncatedEdit.inlineKeyboard, [
             [
                 {
-                    text: "🐹 Full reply · web.example.test",
+                    text: "Full reply · web.example.test",
                     url: "https://web.example.test/~/plurnkbot#inline",
                 },
             ],

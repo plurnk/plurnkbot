@@ -284,9 +284,9 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-mcp} {§plurnkbot-runner} Engin
                     (m) =>
                         m.roomId === opsRoom.roomId &&
                         m.text ===
-                            "Hello, I'm @plurnkbot, from https://web.example.test\n\nI will remember everything in here and respond to tagged questions unless removed.",
+                            "@plurnkbot linked (https://web.example.test) — room messages are recorded; mention or reply to prompt.",
                 ),
-                "expected two-paragraph human room join greeting",
+                "expected single-line room join status disclosure",
             );
 
             // 2. Untagged chatter + media in an opaque non-numeric thread ("$thread_root_9") -> zero LLM wake, zero download

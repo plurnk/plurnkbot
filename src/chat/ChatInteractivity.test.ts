@@ -41,6 +41,7 @@ import {
 import ChatBridge, {
     DEFAULT_GROUP_BOT_COMMANDS,
     DEFAULT_PRIVATE_BOT_COMMANDS,
+    resolveGroupBotCommands,
     fenceJsonCodeBlock,
     formatAgentReplyMarkdown,
     GROUP_SESSION_NAME,
@@ -316,6 +317,10 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         assert.equal(telegram.commands.length, 2);
         assert.deepEqual(telegram.commands[0].commands, DEFAULT_PRIVATE_BOT_COMMANDS);
         assert.deepEqual(telegram.commands[1].commands, DEFAULT_GROUP_BOT_COMMANDS);
+        assert.deepEqual(
+            resolveGroupBotCommands({ discoverRemoteWorkspaces: false }).map((c) => c.command),
+            ["status", "help"],
+        );
 
         const postUpdate = async (payload: unknown): Promise<void> => {
             const res = await fetch(`${summary.httpUrl}${TELEGRAM_WEBHOOK_PATH}`, {
@@ -363,7 +368,7 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         await app.chatBridge.drain();
         assert.equal(acpBridge.prompts.length, 0);
 
-        // Tagged message in topic 42 wakes #topic-42 with topic title + typing + 👀
+        // Tagged message in topic 42 wakes #topic-42 with topic title + typing (no automatic 👀 spam)
         await postUpdate({
             update_id: 3,
             message: {
@@ -390,7 +395,7 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             "forum topic title must sync via session/set_title",
         );
         assert.equal(telegram.actions[0].options?.threadId, 42);
-        assert.equal(telegram.reactions[0].emoji, "👀");
+        assert.equal(telegram.reactions.length, 0);
 
         // Reply routes back to topic 42 in markdown format
         await app.chatBridge.deliverAcpReply({
@@ -405,7 +410,9 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         assert.equal(replyMsg.options?.threadId, 42);
         assert.equal(replyMsg.options?.format, "markdown");
 
-        // Local-only setup (PLURNK_PUBLIC_URL empty) omits "Review in Web" button on proposal cards!
+        // Local-only setup (PLURNK_PUBLIC_URL empty) omits "Review in Web" button on proposal cards
+        // and posts zero approval clutter into the group room when DM delivery succeeds!
+        const sentBeforeProp = telegram.sent.length;
         const ac = new AbortController();
         await app.chatBridge.deliverProposal({
             requestId: "local-prop-1",
@@ -423,14 +430,16 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         const dmCard = telegram.sent.find(
             (m) => m.chatId === "1001" && m.text.includes("Approval requested"),
         )!;
-        const groupPlaceholder = telegram.sent.at(-1)!;
         assert.equal(
             dmCard.options?.inlineKeyboard?.length,
             1,
             "local-only DM card omits Review in Web row",
         );
-        assert.equal(groupPlaceholder.chatId, "-100555");
-        assert.equal(groupPlaceholder.options?.inlineKeyboard, undefined);
+        assert.equal(
+            telegram.sent.slice(sentBeforeProp).filter((m) => m.chatId === "-100555").length,
+            0,
+            "group room must stay uncluttered when owner DM card delivers cleanly",
+        );
         assert.equal(GROUP_SESSION_NAME, "chat");
     });
 
@@ -625,7 +634,8 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         assert.ok(conn !== null);
 
         // 1. Daemon requests permission -> sends Approve / Reject / Review in Web card ONLY to owner DM,
-        //    and posts a neutral button-free placeholder in the group topic.
+        //    leaving the group room uncluttered when DM delivery succeeds.
+        const sentBeforePerm = telegram.sent.length;
         const permPromise = conn.client.request(methods.client.session.requestPermission, {
             sessionId: "1#topic-42",
             title: "Run git push",
@@ -642,27 +652,19 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         });
 
         await waitFor(
-            () =>
-                telegram.sent.some((m) => m.chatId === "1001" && m.text.includes("Approval requested")) &&
-                telegram.sent.some(
-                    (m) => m.chatId === "-100777" && m.text.includes("Waiting for owner approval"),
-                ),
-            "DM proposal card and neutral group placeholder",
+            () => telegram.sent.some((m) => m.chatId === "1001" && m.text.includes("Approval requested")),
+            "DM proposal card",
         );
         const card = telegram.sent.find(
             (m) => m.chatId === "1001" && m.text.includes("Approval requested"),
         )!;
-        const groupPlaceholder = telegram.sent.find(
-            (m) => m.chatId === "-100777" && m.text.includes("Waiting for owner approval"),
-        )!;
+        assert.equal(
+            telegram.sent.slice(sentBeforePerm).filter((m) => m.chatId === "-100777").length,
+            0,
+            "group room must receive zero approval status messages when owner DM succeeds",
+        );
         assert.match(card.text, /Approval Group/u);
         assert.equal(card.options?.threadId, undefined);
-        assert.equal(groupPlaceholder.options?.threadId, 42);
-        assert.equal(groupPlaceholder.options?.inlineKeyboard, undefined);
-        assert.ok(
-            !groupPlaceholder.text.includes("git push"),
-            "group placeholder must not leak proposal details",
-        );
         const approveBtn = card.options!.inlineKeyboard![0][0];
         const webBtn = card.options!.inlineKeyboard![1][0];
         assert.ok("callbackData" in approveBtn && approveBtn.callbackData.startsWith("prop:a:"));
@@ -708,7 +710,7 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         });
         assert.equal(telegram.answers.at(-1)?.options?.showAlert, true);
 
-        // Owner tap from private DM approves and collapses BOTH DM card and group placeholder
+        // Owner tap from private DM approves and collapses DM card without posting to group
         await bridge.processEvent({
             kind: "interaction",
             engine: TELEGRAM_ENGINE,
@@ -734,17 +736,13 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             telegram.edits.some((e) => e.chatId === "1001" && /Approved/u.test(e.text)),
             "DM card must collapse to Approved",
         );
-        assert.ok(
-            telegram.edits.some(
-                (e) =>
-                    e.chatId === "-100777" &&
-                    e.messageId === groupPlaceholder.messageId &&
-                    /Approved by owner/u.test(e.text),
-            ),
-            "group placeholder must update on owner approval",
+        assert.equal(
+            telegram.edits.filter((e) => e.chatId === "-100777").length,
+            0,
+            "group room must receive zero approval edits",
         );
 
-        // 2. Second proposal aborted by daemon -> BOTH DM card and group placeholder collapse cleanly
+        // 2. Second proposal aborted by daemon -> DM card collapses cleanly
         const ac = new AbortController();
         const secondPerm = conn.client
             .request(
@@ -776,13 +774,8 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             () =>
                 telegram.edits.some(
                     (e) => e.chatId === "1001" && e.text.includes("Resolved elsewhere or expired"),
-                ) &&
-                telegram.edits.some(
-                    (e) =>
-                        e.chatId === "-100777" &&
-                        e.text.includes("Approval resolved elsewhere or expired"),
                 ),
-            "aborted DM card and group notice collapse",
+            "aborted DM card collapse",
         );
 
         // 3. When owner DM initiation fails (e.g., Telegram 403 before /start), fail closed with button-free hint in group

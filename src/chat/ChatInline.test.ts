@@ -267,11 +267,11 @@ describe("Telegram inline mode formatting, transport, and ChatBridge orchestrati
             [
                 {
                     id: "ask_1",
-                    title: "🐹 Ask Plurnk",
+                    title: "Ask Plurnk",
                     description: "what is tcp?",
-                    messageText: "> 🐹 what is tcp?\n\n_Thinking…_",
+                    messageText: "> what is tcp?\n\n_Thinking…_",
                     format: "markdown",
-                    buttons: [[{ text: "🐹 Thinking…", callbackData: INLINE_PENDING_CALLBACK_DATA }]],
+                    buttons: [[{ text: "Thinking…", callbackData: INLINE_PENDING_CALLBACK_DATA }]],
                 },
             ],
             { cacheTimeSec: 0, isPersonal: true },
@@ -282,9 +282,9 @@ describe("Telegram inline mode formatting, transport, and ChatBridge orchestrati
         assert.equal(answerCall.body.cache_time, 0);
         assert.equal(answerCall.body.is_personal, true);
 
-        await adapter.editInlineMessage("inl_abc_123", "> 🐹 what is tcp?\n\n**TCP** is reliable.", {
+        await adapter.editInlineMessage("inl_abc_123", "> what is tcp?\n\n**TCP** is reliable.", {
             format: "markdown",
-            buttons: [[{ text: "🐹 plurnk.ai", url: "https://plurnk.ai" }]],
+            buttons: [],
         });
         const editCall = calls.find((c) => c.method === "editMessageText");
         assert.ok(editCall !== undefined);
@@ -292,7 +292,7 @@ describe("Telegram inline mode formatting, transport, and ChatBridge orchestrati
         assert.equal(editCall.body.parse_mode, "HTML");
         assert.equal(
             editCall.body.text,
-            "<blockquote>🐹 what is tcp?</blockquote>\n\n<b>TCP</b> is reliable.",
+            "<blockquote>what is tcp?</blockquote>\n\n<b>TCP</b> is reliable.",
         );
     });
 
@@ -362,11 +362,11 @@ describe("Telegram inline mode formatting, transport, and ChatBridge orchestrati
         });
         assert.equal(adapter.inlineAnswers.at(-1)?.results.length, 0);
         assert.deepEqual(adapter.inlineAnswers.at(-1)?.options?.button, {
-            text: "🐹 Open @plurnkbot",
+            text: "Open @plurnkbot",
             startParameter: "inline",
         });
 
-        // 3. group chat_type clearly warns no group memory; private chat_type uses crisp title
+        // 3. group chat_type clearly warns no room context; private chat_type uses crisp title
         await bridge.processEvent({
             kind: "inline_query",
             engine: "telegram",
@@ -378,7 +378,7 @@ describe("Telegram inline mode formatting, transport, and ChatBridge orchestrati
         });
         assert.equal(
             adapter.inlineAnswers.at(-1)?.results[0]?.title,
-            "🐹 Quick inline answer (no group memory)",
+            "Ask Plurnk (no room context)",
         );
 
         await bridge.processEvent({
@@ -390,7 +390,7 @@ describe("Telegram inline mode formatting, transport, and ChatBridge orchestrati
             offset: "",
             chatType: "private",
         });
-        assert.equal(adapter.inlineAnswers.at(-1)?.results[0]?.title, "🐹 Ask Plurnk");
+        assert.equal(adapter.inlineAnswers.at(-1)?.results[0]?.title, "Ask Plurnk");
 
         // Zero auth / daemon wakes on all 4 inline_query events
         assert.equal(authCalls, 0);
@@ -409,7 +409,7 @@ describe("Telegram inline mode formatting, transport, and ChatBridge orchestrati
             threadId: null,
             data: INLINE_PENDING_CALLBACK_DATA,
         });
-        assert.equal(adapter.interactionAnswers.at(-1)?.options?.text, "🐹 Plurnk is still thinking…");
+        assert.equal(adapter.interactionAnswers.at(-1)?.options?.text, "Still thinking…");
 
         // 5. Unauthorized user in standalone mode gets a clean refusal edited into placeholder
         await bridge.processEvent({
@@ -465,10 +465,10 @@ describe("Telegram inline mode formatting, transport, and ChatBridge orchestrati
         });
         assert.equal(adapter.inlineEdits.at(-1)?.inlineMessageId, "inl_1");
         assert.deepEqual(adapter.inlineEdits.at(-1)?.options?.buttons, [
-            [{ text: "🐹 Thinking…", callbackData: INLINE_PENDING_CALLBACK_DATA }],
+            [{ text: "Thinking…", callbackData: INLINE_PENDING_CALLBACK_DATA }],
         ]);
 
-        // Terminal done replaces button with website CTA
+        // Terminal non-truncated done clears pending button without attaching permanent branding
         await bridge.deliverAcpReply({
             ownerId: "owner_42",
             workspaceId: "plurnkbot",
@@ -481,11 +481,9 @@ describe("Telegram inline mode formatting, transport, and ChatBridge orchestrati
         assert.equal(finalEdit?.inlineMessageId, "inl_1");
         assert.equal(
             finalEdit?.text,
-            "> 🐹 summarize rust lifetimes\n\nLifetimes prove references never outlive their owners at compile time.",
+            "> summarize rust lifetimes\n\nLifetimes prove references never outlive their owners at compile time.",
         );
-        assert.deepEqual(finalEdit?.options?.buttons, [
-            [{ text: "🐹 plurnk.ai", url: "https://plurnk.ai" }],
-        ]);
+        assert.deepEqual(finalEdit?.options?.buttons, []);
 
         // 7. Prompt dispatch failure edits placeholder cleanly instead of hanging
         acpBridge.failNextPrompt = new Error("upstream unavailable");

@@ -777,20 +777,19 @@ export default class TelegramAdapter implements ChatAdapter {
 
     formatJoinDisclosure(context: ChatJoinDisclosureContext): string {
         const webHomeUrl = context.webHomeUrl?.trim() ?? "";
-        const originClause = webHomeUrl.length > 0 ? `, from ${webHomeUrl}` : "";
-        const intro = `Hello, I'm @${context.botHandle}${originClause}`;
+        const prefix =
+            webHomeUrl.length > 0
+                ? `@${context.botHandle} linked (${webHomeUrl})`
+                : `@${context.botHandle} linked`;
         const hasFullVisibility = this.#canReadAllGroupMessages || context.botRole === "admin";
         if (!hasFullVisibility) {
-            return (
-                `${intro}\n\n` +
-                "Privacy Mode is enabled and I'm not an admin yet, so I can only see replies and /commands until promoted or Privacy Mode is disabled."
-            );
+            return `${prefix} — promote to admin for room context (currently sees only replies and /commands).`;
         }
-        const body =
+        const wakeClause =
             context.groupWake === "owners"
-                ? "I will remember everything in here and respond to tagged questions from the workspace owner unless removed."
-                : "I will remember everything in here and respond to tagged questions unless removed.";
-        return `${intro}\n\n${body}`;
+                ? "owner mentions or replies prompt."
+                : "mention or reply to prompt.";
+        return `${prefix} — room messages are recorded; ${wakeClause}`;
     }
 
     formatBotRoleChangeNotice(
@@ -802,8 +801,8 @@ export default class TelegramAdapter implements ChatAdapter {
             return null;
         }
         return newRole === "admin"
-            ? `@${botHandle} now has full group message visibility (admin role) — room messages are remembered in the transcript and @${botHandle} mentions work.`
-            : `@${botHandle} is now a regular member with Telegram Privacy Mode enabled — I can only see /commands and direct replies to my messages (not untagged messages or plain @${botHandle} mentions).`;
+            ? `@${botHandle} admin visibility enabled — room messages are now recorded and @${botHandle} mentions work.`
+            : `@${botHandle} admin removed — Privacy Mode restricts visibility to replies and /commands.`;
     }
 
     parseUpdate(payload: unknown): {

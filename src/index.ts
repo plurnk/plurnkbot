@@ -145,6 +145,7 @@ export {
     INLINE_SESSION_SYSTEM_PROMPT,
     isGroupSessionName,
     isStandaloneJsonPayload,
+    resolveGroupBotCommands,
     sessionNameForThread,
     slugifyWorkspaceSegment,
     threadIdFromSessionName,

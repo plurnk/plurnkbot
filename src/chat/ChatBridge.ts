@@ -77,17 +77,28 @@ export function formatTopicSessionPrompt(topicTitle: string): string {
 }
 export const DEFAULT_PERSONAL_WORKSPACE_ID = "personal";
 export const DEFAULT_PRIVATE_BOT_COMMANDS: readonly ChatCommand[] = Object.freeze([
-    { command: "workspaces", description: "List and switch active DM workspace" },
-    { command: "sessions", description: "List and switch active DM session" },
-    { command: "new", description: "Create a workspace (/new <id> [label])" },
+    { command: "workspaces", description: "Switch active DM workspace" },
+    { command: "sessions", description: "Switch active DM session" },
+    { command: "new", description: "Create workspace (/new <id> [label])" },
     { command: "status", description: "Show active workspace and session" },
-    { command: "help", description: "Show Plurnkbot commands and status" },
+    { command: "help", description: "Show commands and status" },
 ]);
 export const DEFAULT_GROUP_BOT_COMMANDS: readonly ChatCommand[] = Object.freeze([
     { command: "bind", description: "Bind this room to a Plurnk workspace" },
     { command: "status", description: "Show bound workspace and thread session" },
-    { command: "help", description: "Show Plurnkbot room commands" },
+    { command: "help", description: "Show room commands" },
 ]);
+const NO_REBIND_GROUP_BOT_COMMANDS: readonly ChatCommand[] = Object.freeze(
+    DEFAULT_GROUP_BOT_COMMANDS.filter((item) => item.command !== "bind"),
+);
+
+export function resolveGroupBotCommands(options?: {
+    readonly discoverRemoteWorkspaces?: boolean;
+}): readonly ChatCommand[] {
+    return options?.discoverRemoteWorkspaces === false
+        ? NO_REBIND_GROUP_BOT_COMMANDS
+        : DEFAULT_GROUP_BOT_COMMANDS;
+}
 
 const TOPIC_SESSION_PREFIX = "topic-";
 const TOPIC_ENCODED_PREFIX = "topic-u_";
@@ -363,7 +374,6 @@ interface PendingProposalRecord {
     readonly roomId: string;
     readonly messageId: string;
     readonly summaryMarkdown: string;
-    readonly groupNotice?: { readonly roomId: string; readonly messageId: string };
     proposal: AgentProposalRequest;
     disconnected: boolean;
     settled: boolean;
@@ -536,7 +546,7 @@ function mergeRoomMessageEvents(events: readonly RoomMessageEvent[]): RoomMessag
 
 function formatInlineQuote(query: string): string {
     const singleLine = query.replace(/\s+/gu, " ").trim();
-    return `> 🐹 ${singleLine}`;
+    return `> ${singleLine}`;
 }
 
 function formatInlinePlaceholder(query: string): string {
@@ -1119,16 +1129,6 @@ export default class ChatBridge {
                         { format: "markdown", buttons: [] },
                     )
                     .catch(() => undefined);
-                if (record.groupNotice !== undefined) {
-                    void adapter
-                        ?.editMessage?.(
-                            record.groupNotice.roomId,
-                            record.groupNotice.messageId,
-                            "*Approval resolved elsewhere or expired.*",
-                            { format: "markdown", buttons: [] },
-                        )
-                        .catch(() => undefined);
-                }
             }
         }
         for (const [reqId, record] of [...this.#pendingElicitations]) {
@@ -1179,10 +1179,14 @@ export default class ChatBridge {
         }
         if (deleted !== null && deleted.kind === "group" && deleted.active && deleted.roomId !== null) {
             const adapter = this.#adapterFor(deleted.engine);
+            const recoveryHint =
+                this.#backend.discoverRemoteWorkspaces === true
+                    ? "Run /bind to attach another workspace."
+                    : `Remove and re-add @${this.#botHandle} to link a new workspace.`;
             await adapter
                 ?.sendMessage(
                     deleted.roomId,
-                    `Plurnk workspace "${deleted.workspaceId}" was deleted, so @${this.#botHandle} has unlinked this room. Run /bind to attach another workspace.`,
+                    `Unlinked: workspace "${deleted.workspaceId}" was deleted. ${recoveryHint}`,
                 )
                 .catch(() => undefined);
         }
@@ -1338,21 +1342,6 @@ export default class ChatBridge {
             throw new Error("Chat adapter did not return a messageId for proposal card.");
         }
 
-        let groupNotice: PendingProposalRecord["groupNotice"];
-        if (isGroupTarget) {
-            const noticeId = await adapter
-                .sendMessage(target.roomId, "⏳ Waiting for owner approval in private DM…", {
-                    ...(target.threadId !== null ? { threadId: target.threadId } : {}),
-                    ...(proposal.replyToMessageId !== undefined
-                        ? { replyToMessageId: proposal.replyToMessageId }
-                        : {}),
-                })
-                .catch(() => null);
-            if (noticeId !== null) {
-                groupNotice = { roomId: target.roomId, messageId: noticeId };
-            }
-        }
-
         const record: PendingProposalRecord = {
             ownerId: proposal.ownerId,
             ownerChatUserId,
@@ -1360,7 +1349,6 @@ export default class ChatBridge {
             roomId: dmSent.roomId,
             messageId: dmSent.messageId,
             summaryMarkdown,
-            ...(groupNotice !== undefined ? { groupNotice } : {}),
             proposal,
             disconnected: false,
             settled: false,
@@ -1391,16 +1379,6 @@ export default class ChatBridge {
                     { format: "markdown", buttons: [] },
                 )
                 .catch(() => undefined);
-            if (record.groupNotice !== undefined) {
-                void adapter
-                    .editMessage?.(
-                        record.groupNotice.roomId,
-                        record.groupNotice.messageId,
-                        "*Approval resolved elsewhere or expired.*",
-                        { format: "markdown", buttons: [] },
-                    )
-                    .catch(() => undefined);
-            }
         };
         if (currentProposal.signal.aborted) {
             onAbort();
@@ -2097,9 +2075,8 @@ export default class ChatBridge {
 
         if (event.room.roomType === "channel") {
             const channelNotice =
-                `📢 Broadcast channel "${event.room.title}" is now linked to Plurnk workspace "${workspaceId}". ` +
-                "Channel posts stream into the workspace transcript; use /use " +
-                `${workspaceId} here in DM to draft, publish, or manage the channel.`;
+                `Broadcast channel "${event.room.title}" linked to workspace "${workspaceId}". ` +
+                `Posts stream to the workspace; run /use ${workspaceId} here to manage it.`;
             await this.#notifyOwnerOrRoom(ownerId, event.room, channelNotice);
             return;
         }
@@ -2120,13 +2097,15 @@ export default class ChatBridge {
 
     #defaultJoinDisclosure(): string {
         const webHomeUrl = this.#backend.webHomeUrl?.trim() ?? "";
-        const originClause = webHomeUrl.length > 0 ? `, from ${webHomeUrl}` : "";
-        const intro = `Hello, I'm @${this.#botHandle}${originClause}`;
-        const body =
+        const prefix =
+            webHomeUrl.length > 0
+                ? `@${this.#botHandle} linked (${webHomeUrl})`
+                : `@${this.#botHandle} linked`;
+        const wakeClause =
             this.#groupWake === "owners"
-                ? "I will remember everything in here and respond to tagged questions from the workspace owner unless removed."
-                : "I will remember everything in here and respond to tagged questions unless removed.";
-        return `${intro}\n\n${body}`;
+                ? "owner mentions or replies prompt."
+                : "mention or reply to prompt.";
+        return `${prefix} — room messages are recorded; ${wakeClause}`;
     }
 
     async #onBotRoomLeft(engine: ChatEngine, roomId: string): Promise<void> {
@@ -2149,9 +2128,8 @@ export default class ChatBridge {
         const adapter = this.#adapterFor(engine);
         if (adapter !== null) {
             const text =
-                `The deploying admin is no longer an administrator in "${existing?.label ?? roomId}", so @${this.#botHandle} ` +
-                "has paused live delivery for this room (the previous workspace remains safely preserved). " +
-                `Another room admin may remove and re-add @${this.#botHandle} to link a fresh workspace.`;
+                `Paused @${this.#botHandle} in "${existing?.label ?? roomId}": workspace owner is no longer a room admin. ` +
+                `Remove and re-add @${this.#botHandle} to link a new workspace.`;
             if (roomType === "channel") {
                 if (existing !== null) {
                     await this.#notifyOwnerOrRoom(
@@ -2328,24 +2306,19 @@ export default class ChatBridge {
             const ws = await this.#store.getWorkspaceByRoom(event.room.engine, event.room.roomId);
             const sessionName = sessionNameForThread(event.threadId);
             const boundSummary = ws
-                ? `Linked workspace: ${ws.workspaceId} (${ws.active ? "active" : "paused"}) → session #${sessionName}`
-                : "This room is not linked to a Plurnk workspace yet.";
+                ? `Workspace: ${ws.workspaceId} (${ws.active ? "active" : "paused"}) · #${sessionName}`
+                : "Not linked to a workspace.";
             const bindLine =
                 this.#backend.discoverRemoteWorkspaces === true
-                    ? "/bind [workspaceId] — bind this room to an existing Plurnk workspace\n"
+                    ? "/bind [workspaceId] — link workspace\n"
                     : "";
             const wakeHelpLine =
                 this.#groupWake === "owners"
-                    ? `Workspace owner: mention @${this.#botHandle} or reply to one of my messages to prompt Plurnk.`
-                    : `Mention @${this.#botHandle} or reply to one of my messages to prompt Plurnk.`;
+                    ? `Owner mentions or replies prompt @${this.#botHandle}.`
+                    : `Mention @${this.#botHandle} or reply to prompt.`;
             await adapter.sendMessage(
                 event.room.roomId,
-                `${boundSummary}\n\n` +
-                    "Room commands:\n" +
-                    bindLine +
-                    "/status — show current workspace and thread session\n" +
-                    "/help — show this message\n\n" +
-                    wakeHelpLine,
+                `${boundSummary}\n\n${bindLine}/status — room target\n${wakeHelpLine}`,
                 { replyToMessageId: event.messageId, ...threadSendOpt },
             );
             return;
@@ -2917,11 +2890,6 @@ export default class ChatBridge {
 
         const typingKey = `${workspace.ownerId}:${workspace.workspaceId}:${sessionName}`;
         this.#startTyping(typingKey, event.room.engine, event.room.roomId, event.threadId);
-        if (adapter?.react !== undefined) {
-            void adapter
-                .react(event.room.roomId, event.messageId, "👀", { cosmetic: true })
-                .catch(() => undefined);
-        }
 
         let service: ResolvedPlurnkService;
         try {
@@ -3072,7 +3040,7 @@ export default class ChatBridge {
 
         if (event.data === INLINE_PENDING_CALLBACK_DATA) {
             await adapter.answerInteraction?.(event.interactionId, {
-                text: "🐹 Plurnk is still thinking…",
+                text: "Still thinking…",
             });
             return;
         }
@@ -3144,18 +3112,6 @@ export default class ChatBridge {
                     { format: "markdown", buttons: [] },
                 )
                 .catch(() => undefined);
-            if (record.groupNotice !== undefined) {
-                const groupStatus =
-                    decision === "reject" ? "❌ Rejected by owner." : "✅ Approved by owner.";
-                await adapter
-                    .editMessage?.(
-                        record.groupNotice.roomId,
-                        record.groupNotice.messageId,
-                        groupStatus,
-                        { buttons: [] },
-                    )
-                    .catch(() => undefined);
-            }
             return;
         }
 
@@ -3485,22 +3441,20 @@ export default class ChatBridge {
         if (slash !== null && (slash.command === "start" || slash.command === "help")) {
             const active = await this.#resolveActiveDmWorkspace(ownerId, event.engine);
             const activeSession = await this.#resolveActiveDmSession(ownerId);
-            const webLine = this.#backend.webHomeUrl
-                ? `\n\nWeb UI: ${this.#backend.webHomeUrl}`
-                : "";
+            const webUrl =
+                this.#backend.buildWebSessionUrl?.(active.workspaceId, activeSession) ??
+                this.#backend.webHomeUrl ??
+                null;
+            const webLine = webUrl ? `\nWeb: ${webUrl}` : "";
             await adapter?.sendMessage(
                 event.roomId,
-                `Welcome to @${this.#botHandle}.\n` +
-                    `Active DM workspace: ${active.workspaceId} (${active.label}) → session #${activeSession}\n\n` +
-                    "Commands:\n" +
-                    "/workspaces — list and switch workspaces\n" +
-                    "/use <workspaceId> — switch which workspace this DM addresses\n" +
-                    "/sessions — list and switch sessions on the active workspace\n" +
-                    "/session <name> — target a specific session (default: dm)\n" +
-                    "/new <workspaceId> [label] — create a workspace\n" +
-                    "/status — show current DM target\n" +
-                    `Inline: type @${this.#botHandle} <question> in any chat` +
-                    webLine,
+                `Workspace: ${active.workspaceId} (${active.label}) · #${activeSession}` +
+                    webLine +
+                    "\n\n" +
+                    "/workspaces — switch workspace (/new <id> to create)\n" +
+                    "/sessions — switch session\n" +
+                    "/storage — usage & quota\n" +
+                    "/status — current target",
             );
             return;
         }
@@ -4192,22 +4146,23 @@ export default class ChatBridge {
         activeWorkspaceId: string,
         activeSessionName: string,
     ): { readonly text: string; readonly buttons: ChatButtonGrid } {
-        const lines = list.map(
-            (ws) =>
-                `${ws.workspaceId === activeWorkspaceId ? "* " : "  "}${ws.workspaceId} (${ws.kind}${ws.active ? "" : ", paused"}): ${ws.label}`,
-        );
         const rows: Array<Array<{ readonly text: string; readonly callbackData: string }>> = [];
         const limited = list.slice(0, 20);
         for (let i = 0; i < limited.length; i += 2) {
             const pair = limited.slice(i, i + 2).map((ws) => {
                 const prefix = ws.workspaceId === activeWorkspaceId ? "✓ " : "";
-                const label = `${prefix}${ws.label}`.slice(0, 32);
+                const pausedSuffix = ws.active ? "" : " (paused)";
+                const label = `${prefix}${ws.label}${pausedSuffix}`.slice(0, 32);
                 return { text: label, callbackData: `ws:${ws.workspaceId}` };
             });
             rows.push(pair);
         }
+        const overflow =
+            list.length > limited.length
+                ? `\n(+${list.length - limited.length} more — /use <workspaceId>)`
+                : "";
         return {
-            text: `Your workspaces (DM targets #${activeSessionName}):\n${lines.join("\n")}\n\nTap a workspace below or use /use <workspaceId> to switch.`,
+            text: `Active: ${activeWorkspaceId} · #${activeSessionName}${overflow}`,
             buttons: rows,
         };
     }
@@ -4217,9 +4172,6 @@ export default class ChatBridge {
         sessions: readonly string[],
         activeSessionName: string,
     ): { readonly text: string; readonly buttons: ChatButtonGrid } {
-        const lines = sessions.map(
-            (name) => `${name === activeSessionName ? "* " : "  "}#${name}`,
-        );
         const rows: Array<Array<{ readonly text: string; readonly callbackData: string }>> = [];
         const limited = sessions.slice(0, 20);
         for (let i = 0; i < limited.length; i += 2) {
@@ -4230,8 +4182,12 @@ export default class ChatBridge {
                 })),
             );
         }
+        const overflow =
+            sessions.length > limited.length
+                ? `\n(+${sessions.length - limited.length} more — /session <name>)`
+                : "";
         return {
-            text: `Sessions on workspace "${workspaceId}":\n${lines.join("\n")}\n\nTap a session below or use /session <name> to switch.`,
+            text: `Active: ${workspaceId} · #${activeSessionName}${overflow}`,
             buttons: rows,
         };
     }
@@ -4312,10 +4268,7 @@ export default class ChatBridge {
 
     #publicRoomRefusalMessage(handle: string | null): string {
         const label = handle !== null ? ` (@${handle})` : "";
-        return (
-            `Public rooms${label} are disabled on @${this.#botHandle} ` +
-            "(PLURNKBOT_ALLOW_PUBLIC_ROOMS=0). Use a private room instead, or opt in explicitly on a hardened daemon."
-        );
+        return `Public rooms${label} are not supported on @${this.#botHandle}. Use a private group.`;
     }
 
     async #pauseRoomForPublicVisibility(room: ChatRoomProfile): Promise<void> {
@@ -4328,8 +4281,8 @@ export default class ChatBridge {
         const handle = this.#publicRoomHandle(room);
         const label = handle !== null ? ` (@${handle})` : "";
         const text =
-            `This room now has a public handle${label}, so @${this.#botHandle} has paused live delivery ` +
-            "(PLURNKBOT_ALLOW_PUBLIC_ROOMS=0). Remove the public handle or opt in explicitly on a hardened daemon to resume.";
+            `Paused: this room now has a public handle${label}, which is not supported on @${this.#botHandle}. ` +
+            "Remove the public handle to resume.";
         await this.#notifyOwnerOrRoom(existing?.ownerId ?? null, room, text);
     }
 
@@ -4564,7 +4517,7 @@ export default class ChatBridge {
                 cacheTimeSec: 0,
                 isPersonal: true,
                 button: {
-                    text: `🐹 Open @${this.#botHandle}`,
+                    text: `Open @${this.#botHandle}`,
                     startParameter: "inline",
                 },
             });
@@ -4574,8 +4527,8 @@ export default class ChatBridge {
         const resultId = `ask_${createHash("sha256").update(query).digest("base64url").slice(0, 16)}`;
         const isGroupChat = event.chatType === "group" || event.chatType === "supergroup";
         const title = isGroupChat
-            ? "🐹 Quick inline answer (no group memory)"
-            : "🐹 Ask Plurnk";
+            ? "Ask Plurnk (no room context)"
+            : "Ask Plurnk";
         await adapter.answerInlineQuery(
             event.queryId,
             [
@@ -4586,7 +4539,7 @@ export default class ChatBridge {
                     messageText: formatInlinePlaceholder(query),
                     format: "markdown",
                     buttons: [
-                        [{ text: "🐹 Thinking…", callbackData: INLINE_PENDING_CALLBACK_DATA }],
+                        [{ text: "Thinking…", callbackData: INLINE_PENDING_CALLBACK_DATA }],
                     ],
                 },
             ],
@@ -4621,7 +4574,7 @@ export default class ChatBridge {
             await adapter
                 .editInlineMessage(
                     inlineMessageId,
-                    `${formatInlineQuote(query)}\n\n🐹 @${this.#botHandle} is private to its owner.`,
+                    `${formatInlineQuote(query)}\n\n@${this.#botHandle} is private to its owner.`,
                     { format: "markdown", buttons: [] },
                 )
                 .catch(() => undefined);
@@ -4635,7 +4588,7 @@ export default class ChatBridge {
                 await adapter
                     .editInlineMessage(
                         inlineMessageId,
-                        `${formatInlineQuote(query)}\n\n🐹 ${quota.message ?? "Usage quota reached."}`,
+                        `${formatInlineQuote(query)}\n\n${quota.message ?? "Usage quota reached."}`,
                         {
                             format: "markdown",
                             buttons: this.#websiteInlineButtons(defaultWorkspaceId, false),
@@ -4696,7 +4649,7 @@ export default class ChatBridge {
                 "Could not reach Plurnk right now. Try again shortly.",
                 "inline",
             );
-            const raw = `${formatInlineQuote(query)}\n\n🐹 ${failure}`;
+            const raw = `${formatInlineQuote(query)}\n\n${failure}`;
             const fitted = adapter.fitInlineMessage?.(raw, "markdown") ?? {
                 text: raw,
                 truncated: false,
@@ -4805,7 +4758,7 @@ export default class ChatBridge {
                 .editInlineMessage(pending.inlineMessageId, fitted.text, {
                     format: "markdown",
                     buttons: [
-                        [{ text: "🐹 Thinking…", callbackData: INLINE_PENDING_CALLBACK_DATA }],
+                        [{ text: "Thinking…", callbackData: INLINE_PENDING_CALLBACK_DATA }],
                     ],
                 })
                 .catch(() => undefined);
@@ -4827,18 +4780,14 @@ export default class ChatBridge {
     }
 
     #websiteInlineButtons(workspaceId: string, truncated: boolean): ChatButtonGrid {
-        if (truncated) {
-            const sessionUrl =
-                this.#backend.buildWebSessionUrl?.(workspaceId, INLINE_SESSION_NAME) ?? null;
-            const sessionHost = hostnameLabelForHttpsUrl(sessionUrl);
-            if (sessionUrl !== null && sessionHost !== null) {
-                return [[{ text: `🐹 Full reply · ${sessionHost}`, url: sessionUrl }]];
-            }
+        if (!truncated) {
+            return [];
         }
-        const homeUrl = this.#backend.webHomeUrl ?? null;
-        const homeHost = hostnameLabelForHttpsUrl(homeUrl);
-        if (homeUrl !== null && homeHost !== null) {
-            return [[{ text: `🐹 ${homeHost}`, url: homeUrl }]];
+        const sessionUrl =
+            this.#backend.buildWebSessionUrl?.(workspaceId, INLINE_SESSION_NAME) ?? null;
+        const sessionHost = hostnameLabelForHttpsUrl(sessionUrl);
+        if (sessionUrl !== null && sessionHost !== null) {
+            return [[{ text: `Full reply · ${sessionHost}`, url: sessionUrl }]];
         }
         return [];
     }

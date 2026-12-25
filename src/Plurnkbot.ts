@@ -15,8 +15,8 @@ import TelegramClient, {
 import TelegramPoller from "./adapters/telegram/TelegramPoller.ts";
 import type { ChatAdapter } from "./chat/ChatAdapter.ts";
 import ChatBridge, {
-    DEFAULT_GROUP_BOT_COMMANDS,
     DEFAULT_PRIVATE_BOT_COMMANDS,
+    resolveGroupBotCommands,
 } from "./chat/ChatBridge.ts";
 import { SqliteChatStateStore, type ChatStateStore } from "./chat/ChatStateStore.ts";
 import PlurnkAcpBridge, { type AcpBridgePort } from "./chat/PlurnkAcpBridge.ts";
@@ -348,7 +348,12 @@ export default class Plurnkbot {
                         });
                     });
                 await adapter
-                    .registerCommands(DEFAULT_GROUP_BOT_COMMANDS, "group")
+                    .registerCommands(
+                        resolveGroupBotCommands({
+                            discoverRemoteWorkspaces: backend.discoverRemoteWorkspaces === true,
+                        }),
+                        "group",
+                    )
                     .catch((error: unknown) => {
                         this.#onDiagnostic?.({
                             level: "warn",

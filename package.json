@@ -1,6 +1,6 @@
 {
     "name": "@plurnk/plurnkbot",
-    "version": "0.7.1",
+    "version": "0.7.2",
     "description": "Self-hosted Telegram bot and embeddable Telegram-to-Plurnk ACP bridge.",
     "keywords": [
         "plurnk",
@@ -63,7 +63,7 @@
         "prepublishOnly": "npm test && npm run deps:drift"
     },
     "dependencies": {
-        "@agentclientprotocol/sdk": "^2.16.0",
+        "@agentclientprotocol/sdk": "^2.16.1",
         "@modelcontextprotocol/server": "2.6.0",
         "@plurnk/plurnk-acp": "^14.2.0",
         "@plurnk/plurnk-client-kit": "^14.2.0",

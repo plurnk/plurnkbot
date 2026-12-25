@@ -539,8 +539,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
             text: "/workspaces",
         });
         const wsMsg = telegram.sent.at(-1)!;
-        assert.match(wsMsg.text, /plurnkbot/u);
-        assert.match(wsMsg.text, /notes/u);
+        assert.equal(wsMsg.text, "Active: plurnkbot · #dm");
         assert.ok(
             wsMsg.options?.inlineKeyboard
                 ?.flat()
@@ -830,7 +829,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
         assert.equal(telegram.sent.length, 1);
         assert.equal(
             telegram.sent[0]?.text,
-            "Hello, I'm @plurnkbot\n\nI will remember everything in here and respond to tagged questions unless removed.",
+            "@plurnkbot linked — room messages are recorded; mention or reply to prompt.",
         );
     });
 
@@ -914,7 +913,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
         );
         assert.equal(
             telegram.sent.at(-1)?.text,
-            "Hello, I'm @PlurnkDevBot, from https://plurnk.example.com\n\nI will remember everything in here and respond to tagged questions unless removed.",
+            "@PlurnkDevBot linked (https://plurnk.example.com) — room messages are recorded; mention or reply to prompt.",
         );
 
         await bridge.processEvent({
@@ -1147,7 +1146,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
         });
         assert.equal(
             telegram.sent.at(-1)?.text,
-            "Hello, I'm @plurnkbot\n\nPrivacy Mode is enabled and I'm not an admin yet, so I can only see replies and /commands until promoted or Privacy Mode is disabled.",
+            "@plurnkbot linked — promote to admin for room context (currently sees only replies and /commands).",
         );
 
         // In-place promotion to admin (even by another admin) announces upgraded visibility without re-linking or refusing
@@ -1158,7 +1157,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
             botRole: "admin",
             previousBotRole: "member",
         });
-        assert.match(telegram.sent.at(-1)?.text ?? "", /now has full group message visibility/u);
+        assert.match(telegram.sent.at(-1)?.text ?? "", /admin visibility enabled/u);
 
         // In-place demotion back to regular member announces privacy restriction cleanly
         await bridge.processEvent({
@@ -1170,7 +1169,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
         });
         assert.match(
             telegram.sent.at(-1)?.text ?? "",
-            /now a regular member with Telegram Privacy Mode enabled/u,
+            /admin removed — Privacy Mode restricts visibility/u,
         );
 
         // When Privacy Mode is OFF, in-place bot promotion stays silent (no noisy spam)
@@ -1196,7 +1195,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
         });
         assert.equal(
             telegram.sent.at(-1)?.text,
-            "Hello, I'm @plurnkbot\n\nI will remember everything in here and respond to tagged questions unless removed.",
+            "@plurnkbot linked — room messages are recorded; mention or reply to prompt.",
         );
 
         // 3. Cached lazy owner-admin check on room wakes
@@ -1243,7 +1242,10 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
             "must not react 👀 after owner demotion",
         );
         assert.equal((await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100500"))?.active, false);
-        assert.match(telegram.sent.at(-1)?.text ?? "", /paused live delivery/u);
+        assert.match(
+            telegram.sent.at(-1)?.text ?? "",
+            /Paused @plurnkbot.*workspace owner is no longer a room admin/u,
+        );
     });
 
     it("{§plurnkbot-chat-bridge} parses photos, voice notes, audio, PDFs, static stickers, and reply media; enforces streaming download limits and redacts tokens", async () => {
@@ -1715,7 +1717,11 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
             previousBotRole: null,
         });
         assert.equal(await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100555"), null);
-        assert.match(telegram.sent.at(-1)!.text, /Public rooms \(@public_town_hall\) are disabled/u);
+        assert.match(
+            telegram.sent.at(-1)!.text,
+            /Public rooms \(@public_town_hall\) are not supported/u,
+        );
+        assert.doesNotMatch(telegram.sent.at(-1)!.text, /PLURNKBOT_ALLOW_PUBLIC_ROOMS/u);
 
         await bridge.processEvent({
             kind: "room_message",
@@ -1733,7 +1739,11 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
             promptText: "",
         });
         assert.equal(await store.getWorkspaceByRoom(TELEGRAM_ENGINE, "-100555"), null);
-        assert.match(telegram.sent.at(-1)!.text, /PLURNKBOT_ALLOW_PUBLIC_ROOMS=0/u);
+        assert.match(
+            telegram.sent.at(-1)!.text,
+            /Public rooms \(@public_town_hall\) are not supported/u,
+        );
+        assert.doesNotMatch(telegram.sent.at(-1)!.text, /PLURNKBOT_ALLOW_PUBLIC_ROOMS/u);
 
         await bridge.processEvent({
             kind: "interaction",
@@ -1763,7 +1773,7 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
         });
         assert.equal(
             telegram.sent.at(-1)!.text,
-            "Hello, I'm @plurnkbot\n\nI will remember everything in here and respond to tagged questions from the workspace owner unless removed.",
+            "@plurnkbot linked — room messages are recorded; owner mentions or replies prompt.",
         );
 
         // Non-owner @mention is hoovered silently with zero wakes or reactions
@@ -1888,8 +1898,9 @@ describe("{§plurnkbot-chat-bridge} {§plurnkbot-backend-seam} Single-user owner
         assert.equal(pausedRow?.active, false);
         assert.match(
             telegram.sent.at(-1)!.text,
-            /public handle \(@leaked_public_ops\).*paused.*PLURNKBOT_ALLOW_PUBLIC_ROOMS=0/u,
+            /Paused: this room now has a public handle \(@leaked_public_ops\)/u,
         );
+        assert.doesNotMatch(telegram.sent.at(-1)!.text, /PLURNKBOT_ALLOW_PUBLIC_ROOMS/u);
 
         // 5. TelegramClient.parseUpdate captures chat.username on group message and callback_query
         const client = new TelegramClient({
