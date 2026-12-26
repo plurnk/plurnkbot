@@ -1,6 +1,6 @@
 # Plurnkbot
 
-> Self-hosted Telegram bridge and embeddable chat-to-ACPv2 library for [`plurnk-service`](https://github.com/plurnk/plurnk-service).
+> Self-hosted Telegram bridge and embeddable chat-to-ACPv2 library for [`plurnk-service`](https://github.com/plurnk/plurnk-service). Hosted multi-tenant instance: [`@plurnkbot`](https://plurnk.ai).
 
 - **No public ingress required.** Connects to your local `plurnk-service` (`http://127.0.0.1:1066`) over outbound Telegram long-polling (`getUpdates`) or optional webhooks.
 - **Rooms, topics, and inline queries.** Bind DMs and private groups to Plurnk workspaces (`/workspaces`, `/bind`, `/sessions`), map Forum Topics 1:1 to sessions, and query `@yourbot` inline from any chat.

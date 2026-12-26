@@ -1099,10 +1099,17 @@ export default class ChatBridge {
         await adapter
             .sendDirectMessage(
                 ownerChatUserId,
-                `⚠️ **Storage quota reached**${usagePart} — room stream recording and new workspace writes are paused until space is freed.`,
+                this.#appendOwnerStorageHint(
+                    `⚠️ **Storage quota reached**${usagePart} — room stream recording and new workspace writes are paused until space is freed.`,
+                ),
                 { format: "markdown" },
             )
             .catch(() => undefined);
+    }
+
+    #appendOwnerStorageHint(message: string): string {
+        const hint = this.#backend.ownerStorageExceededHint?.trim() ?? "";
+        return hint.length > 0 ? `${message}\n${hint}` : message;
     }
 
     #settleDisconnectedGatesForSession(
@@ -4315,7 +4322,10 @@ export default class ChatBridge {
                 error.status === 507) &&
             error.message.trim().length > 0
         ) {
-            return error.message.trim();
+            const trimmed = error.message.trim();
+            return error.status === 507 && audience === "owner"
+                ? this.#appendOwnerStorageHint(trimmed)
+                : trimmed;
         }
         const problem = extractPlurnkProblem(error);
         if (problem !== null) {
@@ -4327,10 +4337,11 @@ export default class ChatBridge {
                     return "Storage quota reached. Free space in your Plurnk workspace to continue.";
                 }
                 const summary = formatProblemSummary(problem);
-                if (summary.length > 0) {
-                    return summary;
-                }
-                return "Storage quota reached. Remove unneeded files or sessions in this workspace, or manage storage in Web Settings.";
+                return this.#appendOwnerStorageHint(
+                    summary.length > 0
+                        ? summary
+                        : "Storage quota reached. Remove unneeded files or sessions in this workspace, or manage storage in Web Settings.",
+                );
             }
             if (problem.status === 401 || problem.status === 403) {
                 if (audience === "room") {
@@ -4357,7 +4368,9 @@ export default class ChatBridge {
             if (audience === "inline") {
                 return "Storage quota reached. Free space in your Plurnk workspace to continue.";
             }
-            return "Storage quota reached. Remove unneeded files or sessions in this workspace, or manage storage in Web Settings.";
+            return this.#appendOwnerStorageHint(
+                "Storage quota reached. Remove unneeded files or sessions in this workspace, or manage storage in Web Settings.",
+            );
         }
         return fallback;
     }

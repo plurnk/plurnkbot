@@ -59,6 +59,12 @@ export interface PlurnkBackend {
     readonly webHomeUrl?: string | null;
 
     /**
+     * Optional recovery hint appended strictly to owner-only storage-quota-exceeded (507) notices.
+     * Unset on single-user backends; never shown in group rooms or inline replies.
+     */
+    readonly ownerStorageExceededHint?: string | null;
+
+    /**
      * Authenticate an inbound loopback `/mcp` Bearer token, returning the owning ownerId or null.
      */
     authenticateMcpToken?(token: string): Promise<string | null>;

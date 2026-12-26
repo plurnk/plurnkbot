@@ -61,7 +61,7 @@ import PlurnkAcpBridge, {
     type SetSessionTitleRequest,
 } from "./PlurnkAcpBridge.ts";
 import { extractPlurnkActors } from "../mcp/PlurnkbotMcpServer.ts";
-import { SingleServiceBackend } from "./PlurnkBackend.ts";
+import { SingleServiceBackend, type PlurnkBackend } from "./PlurnkBackend.ts";
 
 class InteractiveMockTelegram implements TelegramTransport {
     readonly #parser: TelegramClient;
@@ -2093,11 +2093,28 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
         const telegram = new InteractiveMockTelegram("plurnkbot");
         telegram.roles.set("-100991:1001", "admin");
         const adapter = new TelegramAdapter({ telegram, botHandle: "plurnkbot" });
-        const backend = new SingleServiceBackend({
+        const baseBackend = new SingleServiceBackend({
             plurnkUrl: "http://127.0.0.1:1066",
             ownerIds: ["1001"],
             discoverRemoteWorkspaces: true,
         });
+        let storageHint: string | null = null;
+        const backend: PlurnkBackend = {
+            get webHomeUrl() {
+                return baseBackend.webHomeUrl;
+            },
+            get discoverRemoteWorkspaces() {
+                return baseBackend.discoverRemoteWorkspaces;
+            },
+            get ownerStorageExceededHint() {
+                return storageHint;
+            },
+            authorizeOwner: (p) => baseBackend.authorizeOwner(p),
+            ensureService: (id) => baseBackend.ensureService(id),
+            validateWorkspaceId: (id) => baseBackend.validateWorkspaceId(id),
+            buildWebSessionUrl: (ws, s) => baseBackend.buildWebSessionUrl(ws, s),
+            authenticateMcpToken: (tok) => baseBackend.authenticateMcpToken(tok),
+        };
 
         const closedStreams: Array<{ workspaceId: string; target: string }> = [];
         const unboundRefs: Array<{ namespace: string; reference: string }> = [];
@@ -2415,7 +2432,8 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             dmBeforeWarn + 1,
             "rate limiter suppresses duplicate 507 DM warning inside cooldown",
         );
-        // Resetting to normal clears cooldown so next exceeded warns again
+        // Resetting to normal clears cooldown so next exceeded warns again (and appends optional ownerStorageExceededHint strictly to owner DMs)
+        storageHint = "Manage storage in https://example.test/settings";
         await bridge.handleStorageChanged({
             ownerId: "1001",
             state: "normal",
@@ -2435,9 +2453,14 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             workspaceId: 1,
         });
         assert.equal(telegram.sent.filter((m) => m.chatId === "1001").length, dmBeforeWarn + 2);
+        const warnedWithHint = telegram.sent.findLast((m) => m.chatId === "1001");
+        assert.ok(
+            warnedWithHint?.text.includes("https://example.test/settings"),
+            `expected ownerStorageExceededHint in owner DM warning, got: ${warnedWithHint?.text}`,
+        );
         failPassiveAppend507 = false;
 
-        // Audience-safe 507 in room vs detailed unwrapped Problem in owner DM
+        // Audience-safe 507 in room (never leaks ownerStorageExceededHint) vs detailed unwrapped Problem + hint in owner DM
         failPrompt507 = true;
         await bridge.processEvent({
             kind: "room_message",
@@ -2474,9 +2497,11 @@ describe("{§plurnkbot-chat-bridge} Chat interactivity: HTML formatting, Forum T
             ownerErr !== undefined &&
                 ownerErr.text.includes("10.1 MiB") &&
                 ownerErr.text.includes("Remove unused files or sessions.") &&
+                ownerErr.text.includes("https://example.test/settings") &&
                 !ownerErr.text.includes("/storage reclaim"),
-            `expected unwrapped 507 Problem detail + recovery in owner DM, got: ${ownerErr?.text}`,
+            `expected unwrapped 507 Problem detail + recovery + hint in owner DM, got: ${ownerErr?.text}`,
         );
+        failPrompt507 = false;
 
         // 5. getStorageStatus failure is caught and replies cleanly
         failStorageStatus = true;
