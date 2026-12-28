@@ -35,7 +35,7 @@ export PLURNKBOT_MCP_TOKEN="replace-with-random-token"
 Register the server in `plurnk-service` (e.g. `~/.config/plurnk/mcp.d/10-plurnkbot.json` or `PLURNK_MCP_plurnkbot`):
 
 ```sh
-PLURNK_MCP_plurnkbot='{"type":"streamable-http","url":"http://127.0.0.1:3500/mcp","headers":{"Authorization":"Bearer YOUR_MCP_TOKEN","X-Plurnk-Workspace":"${PLURNK_WORKSPACE}"}}'
+PLURNK_MCP_plurnkbot='{"type":"streamable-http","url":"http://127.0.0.1:3500/mcp","headers":{"Authorization":"Bearer ${PLURNKBOT_MCP_TOKEN}","X-Plurnk-Workspace":"${PLURNK_WORKSPACE}"}}'
 ```
 
 ## Security boundaries
@@ -49,6 +49,8 @@ PLURNK_MCP_plurnkbot='{"type":"streamable-http","url":"http://127.0.0.1:3500/mcp
 | Private-DM approvals | Proposal details and approval buttons deliver only to the owner's private DM, never to group chats. |
 | Group proposal override | `PLURNKBOT_GROUP_PROPOSALS=review` overrides daemon-wide `accept` on group-bound workspaces (`reject` for read-only; avoid workspaces with standing `allow_always` rules). |
 | Group wake policy | `PLURNKBOT_GROUP_WAKE=all` (`owners` restricts model wakes to owners while keeping passive transcripts; treat room transcripts as untrusted input since `read` effects run ungated). |
+
+When room admins configure workspace-scoped BYOK model or MCP credentials on a shared daemon, confine the host `plurnk-service` environment with `PLURNK_PROVIDERS_PUBLIC_ONLY=1`, `PLURNK_PROVIDERS_HTTPS_ONLY=1`, `PLURNK_MCP_PUBLIC_ONLY=1`, `PLURNK_MCP_HTTPS_ONLY=1`, `PLURNK_MCP_WORKSPACE_TRANSPORTS=streamable-http`, and `!<HOST_DEFAULT_KEY>` exclusions in `PLURNK_SERVICE_CLIENT_CONFIG` (host-tier `PLURNK_MCP_plurnkbot` on loopback remains exempt).
 
 ## Configuration & documentation
 
